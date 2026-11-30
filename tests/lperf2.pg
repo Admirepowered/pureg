@@ -1,0 +1,30 @@
+struct E {
+	public string name
+	public int v
+}
+var items: E[:] = []
+fn int find(string n){
+	var i = 0
+	while i < items.len() {
+		if items[i].name.eq(n) { return i }
+		i = i + 1
+	}
+	return -1
+}
+fn void main(){
+	var k = 0
+	while k < 300 {
+		var e = E.new()
+		e.name = "n" + k.str()
+		e.v = k
+		items.push(e)
+		k = k + 1
+	}
+	var j = 0
+	var hits = 0
+	while j < 3000 {
+		if find("n299") >= 0 { hits = hits + 1 }
+		j = j + 1
+	}
+	os.printInt(hits)
+}

@@ -1,0 +1,26 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.compile_program("main_linux.pg")
+	os.printInt(1)
+	emit_linux.lpool_reset()
+	emit_linux.lfn_reset()
+	emit_linux.lcollect_strings_all()
+	os.printInt(2)
+	var img = elf.elf_new()
+	var a = asm.asm_new_mode(elf.elf_imgbase(64) + elf.ELF_TEXT_RVA, 64)
+	var c = emit_linux.lctx_new(a, img)
+	var mi = 0
+	var n = 0
+	while mi < pgc.mods.items.len() {
+		var m = pgc.mods.items[mi]
+		var i = 0
+		while i < pgc.nkids(m.ast) {
+			var d = pgc.kid(m.ast, i)
+			if d.kind == pgc.N_FUNC { n = n + 1 }
+			i = i + 1
+		}
+		mi = mi + 1
+	}
+	os.printInt(n)
+	os.printInt(3)
+}

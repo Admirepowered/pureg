@@ -55,7 +55,7 @@ fn void lfn_add(string mod, string name){
 fn void lfn_bind(string mod, string name, int lbl){
 	var i = 0
 	while i < LFN_ITEMS.len() {
-		if LFN_ITEMS[i].mod == mod && LFN_ITEMS[i].name == name {
+		if LFN_ITEMS[i].mod.eq(mod) && LFN_ITEMS[i].name.eq(name) {
 			LFN_ITEMS[i].label = lbl
 			return
 		}
@@ -64,10 +64,13 @@ fn void lfn_bind(string mod, string name, int lbl){
 }
 
 fn int lfn_label(string mod, string name){
+	// 必须用 .eq —— == 在部分后端会退化成指针比较，
+	// 查找于是永远不命中，调用点全部落到兜底的 mov rax,0。
 	var i = 0
 	while i < LFN_ITEMS.len() {
-		if LFN_ITEMS[i].mod == mod && LFN_ITEMS[i].name == name {
-			return LFN_ITEMS[i].label
+		var e = LFN_ITEMS[i]
+		if e.mod.eq(mod) && e.name.eq(name) {
+			return e.label
 		}
 		i = i + 1
 	}
@@ -185,7 +188,7 @@ fn void lslot_release(int mark){
 fn int lslot_find(string name){
 	var i = LSLOTS.items.len() - 1
 	while i >= 0 {
-		if LSLOTS.items[i].name == name { return LSLOTS.items[i].off }
+		if LSLOTS.items[i].name.eq(name) { return LSLOTS.items[i].off }
 		i = i - 1
 	}
 	return 0x7FFFFFFF

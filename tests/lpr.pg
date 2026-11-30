@@ -1,0 +1,17 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.compile_program("src/core/pgc.pg")
+	os.printInt(pgc.fns.items.len())
+	emit_linux.lpool_reset()
+	emit_linux.lfn_reset()
+	var img = elf.elf_new()
+	var a = asm.asm_new_mode(elf.elf_imgbase(64) + elf.ELF_TEXT_RVA, 64)
+	var c = emit_linux.lctx_new(a, img)
+	# 只生成前 20 个函数，看单函数耗时
+	var mi = 0
+	var done = 0
+	while mi < pgc.mods.items.len {
+		mi = mi + 1
+	}
+	os.printInt(99)
+}

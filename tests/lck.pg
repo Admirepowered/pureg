@@ -1,0 +1,22 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.load_module("main_linux.pg")
+	var mi = 0
+	while mi < pgc.mods.items.len() {
+		var m = pgc.mods.items[mi]
+		var i = 0
+		while i < pgc.nkids(m.ast) {
+			var d = pgc.kid(m.ast, i)
+			if d.kind == pgc.N_FUNC {
+				os.print(m.name)
+				os.print(".")
+				os.print(d.sval)
+				os.print(" ")
+				pgc.check_function(m.name, d)
+			}
+			i = i + 1
+		}
+		mi = mi + 1
+	}
+	os.printInt(99)
+}
