@@ -186,6 +186,28 @@ fn void mov_ra(Asm a, int dst, int disp){
 	b32(a, disp)
 }
 
+// movzx eax, byte [eax]   （0x0F 0xB6 /r）
+fn void mov_bai_deref(Asm a){
+	// movzx eax, byte ptr [eax]
+	b8(a, 0x0F)
+	b8(a, 0xB6)
+	b8(a, 0x00)
+}
+
+// movzx eax, byte ptr [rdx]
+fn void mov_bai_deref_at(Asm a, int reg){
+	b8(a, 0x0F)
+	b8(a, 0xB6)
+	b8(a, reg)
+}
+
+// movzx eax, byte [reg]  —— reg 由参数给出（不能是 eax 自身）
+fn void movzx_r_mem(Asm a, int dst, int base){
+	b8(a, 0x0F)
+	b8(a, 0xB6)
+	b8(a, 0x00 + (dst << 3) + base)
+}
+
 // mov byte [base+disp], r8   (0x88 /r)
 fn void mov_br(Asm a, int base, int disp, int src){
 	b8(a, 0x88)

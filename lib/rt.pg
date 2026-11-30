@@ -94,7 +94,7 @@ fn void rt_emit_exit(Asm a, PeImage p, RtImports r){
 fn void rt_emit_alloc(Asm a, PeImage p, RtImports r){
 	asm.mov_rr(a, asm.RBX, asm.RAX)                 // size
 	asm.push_r(a, asm.RBX)
-	asm.push_i(a, 0)                                // HEAP_ZERO_MEMORY=0
+	asm.push_i(a, 8)                                // HEAP_ZERO_MEMORY
 	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_HEAP))
 	asm.push_r(a, asm.RCX)
 	asm.call_ea(a, pe.pe_iat_addr(p, r.heap_alloc))

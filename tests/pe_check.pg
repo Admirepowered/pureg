@@ -1,72 +1,71 @@
-import asm
 import pe
 
-// 我自己的 PE 结构自检：把生成的文件头解析一遍，暴露布局错误
+// PE 结构自检：生成一个最小镜像，逐字段验证布局自洽。
+// 断言全部通过则退出 0，否则打印 FAIL 并退出 1。
+
+var fails: int = 0
+
+fn void chk(string name, bool ok){
+	if ok {
+		os.print("PASS " + name)
+	} else {
+		os.print("FAIL " + name)
+		fails = fails + 1
+	}
+}
+
+fn int rd32(int[:] b, int off){
+	return b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)
+}
+
+fn int rd16(int[:] b, int off){
+	return b[off] | (b[off + 1] << 8)
+}
+
 fn void main(){
 	var p = pe.pe_new()
-	pe.pe_import(p, "WriteFile")
 	pe.pe_import(p, "ExitProcess")
-	pe.pe_import(p, "GetStdHandle")
+	pe.pe_import(p, "WriteFile")
 
-	var a = asm.asm_new(pe.IMAGE_BASE + pe.TEXT_RVA)
-	asm.push_i(a, -11)
-	asm.call_ea(a, pe.pe_iat_addr(2))
-	asm.push_i(a, 0)
-	asm.mov_ri(a, asm.RAX, 0x403000)
-	asm.push_r(a, asm.RAX)
-	asm.mov_ri(a, asm.RAX, 3)
-	asm.push_r(a, asm.RAX)
-	asm.mov_ri(a, asm.RAX, 0x402200)
-	asm.push_r(a, asm.RAX)
-	asm.mov_ri(a, asm.RAX, 0xFFFFFFF5)
-	asm.push_r(a, asm.RAX)
-	asm.call_ea(a, pe.pe_iat_addr(0))
-	asm.push_i(a, 0)
-	asm.call_ea(a, pe.pe_iat_addr(1))
-	while asm.asm_len(a) < 0x200 { asm.b8(a, 0) }
-	asm.b8(a, 104)
-	asm.b8(a, 105)
-	asm.b8(a, 10)
-	while asm.asm_len(a) < 0x400 { asm.b8(a, 0) }
-	asm.asm_finish(a)
-	p.text = a.buf
-
+	var code: int[:] = [0xC3]
+	p.text = code
+	p.entry_rva = pe.TEXT_RVA
 	var bytes = pe.pe_build(p)
-	os.print("size=" + bytes.len().str())
 
-	// 解析校验
-	os.print("MZ   = " + (bytes[0]).str() + "," + (bytes[1]).str())
-	var lfanew = bytes[0x3C] | (bytes[0x3D] << 8) | (bytes[0x3E] << 16) | (bytes[0x3F] << 24)
-	os.print("lfanew = 0x" + lfanew.str())
-	os.print("sig  = " + bytes[lfanew].str() + "," + bytes[lfanew + 1].str())
-	os.print("machine = 0x" + ((bytes[lfanew + 4] | (bytes[lfanew + 5] << 8))).str())
-	os.print("nsec = " + (bytes[lfanew + 6] | (bytes[lfanew + 7] << 8)).str())
-	os.print("optsz = " + (bytes[lfanew + 20] | (bytes[lfanew + 21] << 8)).str())
-	var opt = lfanew + 24
-	os.print("magic = 0x" + (bytes[opt] | (bytes[opt + 1] << 8)).str())
-	os.print("entry = 0x" + (bytes[opt + 16] | (bytes[opt + 17] << 8) | (bytes[opt + 18] << 16) | (bytes[opt + 19] << 24)).str())
-	os.print("imgbase = 0x" + (bytes[opt + 28] | (bytes[opt + 29] << 8) | (bytes[opt + 30] << 16) | (bytes[opt + 31] << 24)).str())
-	os.print("sizeimg = " + (bytes[opt + 56] | (bytes[opt + 57] << 8) | (bytes[opt + 58] << 16) | (bytes[opt + 59] << 24)).str())
-	os.print("sizehdr = " + (bytes[opt + 60] | (bytes[opt + 61] << 8) | (bytes[opt + 62] << 16) | (bytes[opt + 63] << 24)).str())
-	os.print("subsys = " + (bytes[opt + 68] | (bytes[opt + 69] << 8)).str())
-	var dd = opt + 96
-	os.print("imp.rva = 0x" + (bytes[dd + 8] | (bytes[dd + 9] << 8) | (bytes[dd + 10] << 16) | (bytes[dd + 11] << 24)).str())
-	os.print("imp.sz  = " + (bytes[dd + 12] | (bytes[dd + 13] << 8) | (bytes[dd + 14] << 16) | (bytes[dd + 15] << 24)).str())
-	var sec = opt + 0xE0
-	var k = 0
-	while k < 3 {
-		var s = sec + k * 40
-		var nm = ""
-		var j = 0
-		while j < 8 && bytes[s + j] != 0 {
-			nm = nm + os.str(bytes[s + j])
-			j = j + 1
-		}
-		os.print("sec " + nm + " vsize=" + (bytes[s + 8] | (bytes[s + 9] << 8) | (bytes[s + 10] << 16) | (bytes[s + 11] << 24)).str() +
-		         " rva=0x" + (bytes[s + 12] | (bytes[s + 13] << 8) | (bytes[s + 14] << 16) | (bytes[s + 15] << 24)).str() +
-		         " rawsz=" + (bytes[s + 16] | (bytes[s + 17] << 8) | (bytes[s + 18] << 16) | (bytes[s + 19] << 24)).str() +
-		         " rawptr=" + (bytes[s + 20] | (bytes[s + 21] << 8) | (bytes[s + 22] << 16) | (bytes[s + 23] << 24)).str())
-		k = k + 1
+	chk("MZ", bytes[0] == 0x4D && bytes[1] == 0x5A)
+	var lf = rd32(bytes, 0x3C)
+	chk("PE sig", bytes[lf] == 0x50 && bytes[lf + 1] == 0x45)
+	chk("Machine i386", rd16(bytes, lf + 4) == 0x014C)
+	chk("3 sections", rd16(bytes, lf + 6) == 3)
+
+	var opt = lf + 24
+	chk("PE32 magic", rd16(bytes, opt) == 0x010B)
+	chk("entry = TEXT_RVA", rd32(bytes, opt + 16) == pe.TEXT_RVA)
+	chk("ImageBase", rd32(bytes, opt + 28) == pe.IMAGE_BASE)
+	chk("Subsystem CUI", rd16(bytes, opt + 68) == 3)
+
+	// 导入目录必须指向 .idata
+	chk("import dir rva", rd32(bytes, opt + 96 + 8) == pe.IDATA_RVA)
+
+	// 节表：三节的 va 必须递增且无重叠
+	var sect = opt + rd16(bytes, lf + 20)
+	var va0 = rd32(bytes, sect + 12)
+	var vs0 = rd32(bytes, sect + 8)
+	var va1 = rd32(bytes, sect + 40 + 12)
+	var va2 = rd32(bytes, sect + 80 + 12)
+	chk("sections ordered", va0 < va1 && va1 < va2)
+	chk("no overlap 0->1", va0 + pe.align_up(vs0, pe.SEC_ALIGN) <= va1)
+
+	// raw 偏移也必须递增
+	var rp0 = rd32(bytes, sect + 20)
+	var rp1 = rd32(bytes, sect + 40 + 20)
+	var rp2 = rd32(bytes, sect + 80 + 20)
+	chk("raw ordered", rp0 < rp1 && rp1 < rp2)
+	chk("SizeOfHeaders covers table", rd32(bytes, opt + 60) >= sect + 120)
+
+	if fails > 0 {
+		os.print("--- " + fails.str() + " check(s) failed ---")
+		os.exit(1)
 	}
-	os.writeBytes("build\\hello_pe2.exe", bytes)
+	os.print("--- PE structure OK ---")
 }

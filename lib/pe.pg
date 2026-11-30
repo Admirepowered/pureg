@@ -411,6 +411,8 @@ fn int[:] pe_build(PeImage p){
 	pb(w, 0)
 
 	// ---------------- .text ----------------
+	// 先补齐 .idata 到它的 raw 边界，再定位到 .text 起点
+	pfill(w, raw_idata + idata_raw)
 	pfill(w, raw_text)
 	i = 0
 	while i < p.text.len() {

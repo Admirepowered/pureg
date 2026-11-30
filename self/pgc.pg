@@ -1252,6 +1252,8 @@ fn string builtin_os_ret(string name){
 	if name == "now" { return "int" }
 	if name == "sb" { return "sb" }
 	if name == "writeBytes" { return "bool" }
+	if name == "printInt" { return "void" }
+	if name == "printChar" { return "void" }
 	return ""
 }
 
@@ -1363,8 +1365,13 @@ fn string check_expr(Node e, string hint){
 	if e.kind == N_INDEX {
 		var bt = check_expr(kid(e, 0), "")
 		var it = check_expr(kid(e, 1), "int")
+		if it != "int" { die_at(e.line, "index must be int") }
+		// 字符串按字节索引，返回 int
+		if bt == "string" {
+			e.tname = "int"
+			return e.tname
+		}
 		if !is_arr(bt) { die_at(e.line, "indexing a non-array value") }
-		if it != "int" { die_at(e.line, "array index must be int") }
 		e.tname = arr_elem(bt)
 		return e.tname
 	}
@@ -2948,7 +2955,55 @@ fn void compile_program(string entry){
 	// loaded 里保留已载入的库模块（含本编译器自身），避免重复解析
 	cur_file = ""
 	load_module(entry)
+	// 解析之后必须做一遍类型检查：
+	// 后端的代码生成完全依赖节点上的 tname（字段偏移、数组元素宽度等），
+	// 只 parse 不 check 会让 tname 全空，生成出全零偏移的代码。
+	check_all()
 	compiling = false
+}
+
+// 对所有已加载模块的函数体做类型检查
+fn void check_all(){
+	var mi = 0
+	while mi < mods.items.len() {
+		var m = mods.items[mi]
+		var i = 0
+		while i < nkids(m.ast) {
+			var d = kid(m.ast, i)
+			if d.kind == N_FUNC { check_function(m.name, d) }
+			i = i + 1
+		}
+		mi = mi + 1
+	}
+}
+
+fn void check_function(string mod, Node fnode){
+	var fsig = find_fn(mod, fnode.sval)
+	var body = kid(fnode, nkids(fnode) - 1)
+	cur_mod = mod
+	cur_ret = fnode.tname
+	scope_push()
+	var i = 0
+	while i < fsig.pnames.items.len() {
+		scope_add(fsig.pnames.items[i], fsig.ptypes.items[i], 1, fnode.line)
+		i = i + 1
+	}
+	var mark = scope_mark()
+	i = 0
+	while i < nkids(body) {
+		check_stmt(kid(body, i))
+		i = i + 1
+	}
+	scope_restore(mark)
+}
+
+// 结构体查询（供后端计算字段偏移）
+fn StructSig struct_lookup(string name){ return find_struct(name) }
+fn bool struct_exists(string name){ return has_struct(name) }
+fn int struct_field_count(string name){
+	var s = find_struct(name)
+	if s.name.len() == 0 { return 0 }
+	return s.fnames.items.len()
 }
 
 // AST 访问辅助（供后端使用）
