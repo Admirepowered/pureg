@@ -11,7 +11,7 @@ PureG 是一门小型静态类型语言。它有两条独立的编译链：
 
 | 链 | 输入 | 输出 | 依赖外部工具链？ |
 |---|---|---|---|
-| **Phase A** 自举 | `self/pgc.pg` | C 源码 | 需要 gcc（编译 C） |
+| **Phase A** 自举 | `src/pgc.pg` | C 源码 | 需要 gcc（编译 C） |
 | **Phase B** 原生 | 任意 `.pg` | Windows PE32 | **不需要**，纯手写机器码 |
 
 Phase B 是项目的核心价值：`pg.exe` 自己拼 x86 指令、自己拼 PE 头、自己不依赖 CRT。
@@ -21,19 +21,26 @@ Phase B 是项目的核心价值：`pg.exe` 自己拼 x86 指令、自己拼 PE 
 ## 目录职责
 
 ```
-stage0/pg0.c        C 写的第一代编译器（只用于把 pgc.pg 变成 pg1.exe）
-self/pgc.pg         PureG 写的编译器（Phase A 主体，输出 C）
-bin/pg.pg           Phase B 驱动：命令行、入口发现、依赖递归
-lib/asm.pg          x86-32 机器码编码器（标签 + 前向回填）
-lib/pe.pg           PE32 文件生成器
-lib/rt.pg           无 libc 运行时（print/printInt/字符串/文件 IO，全手写汇编）
-lib/emit.pg         AST → 机器码
-lib/x86.pg          表达式代码生成原语
-lib/ntsys.pg        int 0x2E 系统调用层（含实测结论）
-runtime/pg_runtime.h  Phase A 两个 stage 共用的 C 运行时
-tests/              语言测试 + 各层自检
-demo/               示例程序
-build.ps1           一键构建
+main.pg              ★ 编译器本体（驱动 + 前端 + 后端 + PE 打包）
+                     编译它得到 pg.exe；它也能编译自己
+src/pgc.pg           PureG 写的编译器前端（词法/语法/类型检查），输出 C
+src/emit.pg          AST → x86 机器码
+src/asm.pg           x86-32 机器码编码器（标签 + 前向回填）
+src/pe.pg            PE32 文件生成器
+src/rt.pg            无 libc 运行时（print/printInt/字符串/文件 IO，全手写汇编）
+src/x86.pg           表达式代码生成原语
+src/ntsys.pg         int 0x2E 系统调用层（含实测结论）
+src/boot/pg0.c       C 写的第一代编译器（只用于把 pgc.pg 变成 pg1）
+runtime/pg_runtime.h Phase A 各 stage 共用的 C 运行时
+examples/main.pg     示例程序（结构体/数组/字符串/控制流全覆盖）
+examples/lib/        示例模块：suanshu.pg、geom.pg
+tests/               语言测试 + 各层自检
+tools/win/           Windows 构建脚本与开发工具
+tools/linux/         Linux/POSIX 构建脚本
+build.ps1            根目录薄入口，转发到 tools/win/build.ps1
+```
+
+**根目录只有一个 `.pg` 文件：`main.pg`，它就是编译器。**
 ```
 
 ---
@@ -77,8 +84,8 @@ pwsh build.ps1 -Test      # 完整构建 + fixpoint + 测试
 
 ### 2.5 跨模块常量必须写 `mod.NAME`（**已踩坑两次**）
 
-`lib/rt.pg` 引用 `lib/emit.pg` 的 `ARR_DATA_OFF` 而没 import → 解析成 0。
-`lib/emit.pg` 引用 `lib/rt.pg` 的 `RT_SCRATCH` 而漏写 `rt.` 前缀 → 解析成 0，
+`src/rt.pg` 引用 `src/emit.pg` 的 `ARR_DATA_OFF` 而没 import → 解析成 0。
+`src/emit.pg` 引用 `src/rt.pg` 的 `RT_SCRATCH` 而漏写 `rt.` 前缀 → 解析成 0，
 导致 `rt_slot(0)` 命中 `RT_STDOUT`，每次数组扩容都把 stdout 句柄写成 cap 值，
 表现为「程序能跑但什么都不打印」。
 
@@ -220,7 +227,7 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
 | x86-32（当前） | kernel32 导入 —— 稳定、已验证 |
 | x64（计划） | 原生 `syscall` + 版本化 SSDT 表 |
 
-索引表与探测代码保留在 `lib/ntsys.pg`，x64 阶段复用。
+索引表与探测代码保留在 `src/ntsys.pg`，x64 阶段复用。
 
 ---
 
@@ -258,8 +265,8 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
 以下全部满足即视为闭环完成：
 
 1. `pwsh build.ps1` 全部 OK（Phase A fixpoint + Phase B）
-2. `pg.exe -I lib -I self -I bin -o self.exe bin/pg.pg` 成功
-3. `self.exe` 编译 `bin/pg.pg` 得到 `self2.exe`
+2. `pg.exe -I src -o self.exe src/pg.pg` 成功
+3. `self.exe` 编译 `src/pg.pg` 得到 `self2.exe`
 4. **`self.exe` 与 `self2.exe` 的 SHA256 完全相同**
 5. `self.exe` 编译的普通程序能运行且输出正确
 

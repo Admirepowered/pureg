@@ -925,7 +925,14 @@ fn Node parse_module(string name){
 		if is_kw("import") {
 			var im = mknode(N_IMPORT)
 			tp = tp + 1
-			im.sval = expect_id()
+			// 支持 import a.b.c —— 点号分隔的模块路径，内部转成 a/b/c。
+			// 例如根目录的 main.pg 写 `import src.suanshu` 会加载 src/suanshu.pg。
+			var acc = expect_id()
+			while is_punct(".") {
+				tp = tp + 1
+				acc = acc + "/" + expect_id()
+			}
+			im.sval = acc
 			addk(m, im)
 			continue
 		}
@@ -2632,16 +2639,50 @@ fn string strip_ext(string path){
 	return path.sub(slash, path.len())
 }
 
+// name 是否以 prefix 开头（只用后端已支持的 len/sub/eq 实现）
+fn bool has_prefix(string name, string prefix){
+	if name.len() < prefix.len() { return false }
+	return name.sub(0, prefix.len()) == prefix
+}
+
+// name 里是否含有 '/'（跨目录导入）
+fn bool has_slash(string name){
+	var i = 0
+	while i < name.len() {
+		if name.at(i) == 47 { return true }
+		i = i + 1
+	}
+	return false
+}
+
+// import 查找顺序：
+//   1) 带路径的名字（a/b）：先按「项目根相对」找，即 a/b.pg
+//      这样根目录的 main.pg 写 `import src.suanshu` 直接命中 src/suanshu.pg
+//   2) 同级目录：发起 import 的文件所在目录下的 <name>.pg
+//   3) src/ 目录：标准库（asm/pe/rt/x86/emit/pgc 等），
+//      让 src/ 内的文件可以互相 `import asm`
+//   4) -I 追加的目录，按命令行顺序
 fn string resolve_import(string from_file, string name){
-	var cand = dirname_of(from_file) + "/" + name + ".pg"
+	var cand = ""
+	// 1) 带路径 -> 项目根相对
+	if has_slash(name) {
+		cand = name + ".pg"
+		if os.exists(cand) { return cand }
+	}
+	// 2) 同级
+	cand = dirname_of(from_file) + "/" + name + ".pg"
 	if os.exists(cand) { return cand }
+	// 3) src/
+	cand = "src/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	// 4) -I
 	var i = 0
 	while i < include_dirs.items.len() {
 		cand = include_dirs.items[i] + "/" + name + ".pg"
 		if os.exists(cand) { return cand }
 		i = i + 1
 	}
-	die("cannot find module '" + name + "' (looked for " + name + ".pg)")
+	die("cannot find module '" + name + "' (looked for " + name + ".pg in project root, same dir, src/, and -I dirs)")
 	return ""
 }
 

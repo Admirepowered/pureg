@@ -12,10 +12,10 @@
 ### Phase A — 编译器自举（输出 C）
 
 ```
-stage0/pg0.c  (C)                ──> pg0.exe
-                     │ 编译 self/pgc.pg
+src/boot/pg0.c  (C)                ──> pg0.exe
+                     │ 编译 src/pgc.pg
                      ▼
-self/pgc.pg  ──(pg0)──> pg1.c ──gcc──> pg1.exe     PureG 编译器（第一次由 C 造出）
+src/pgc.pg  ──(pg0)──> pg1.c ──gcc──> pg1.exe     PureG 编译器（第一次由 C 造出）
                      │ 编译自己
                      ▼
              ──(pg1)──> pg2.c ──gcc──> pg2.exe     纯自举编译器
@@ -29,7 +29,7 @@ self/pgc.pg  ──(pg0)──> pg1.c ──gcc──> pg1.exe     PureG 编译�
 ### Phase B — 原生后端（输出 exe，不经过任何外部工具链）
 
 ```
-bin/pg.pg  ──(pg2)──> pg_native.c ──gcc──> pg.exe
+src/pg.pg  ──(pg2)──> pg_native.c ──gcc──> pg.exe
                                               │
                                               │ 直接生成 PE32 机器码
                                               ▼
@@ -40,12 +40,12 @@ bin/pg.pg  ──(pg2)──> pg_native.c ──gcc──> pg.exe
 
 | 组件 | 文件 | 作用 |
 |---|---|---|
-| 机器码编码器 | [lib/asm.pg](lib/asm.pg) | x86-32 指令编码，标签与前向回填 |
-| PE 生成器 | [lib/pe.pg](lib/pe.pg) | DOS 头 / COFF / 可选头 / 节表 / 导入表 |
-| 运行时 | [lib/rt.pg](lib/rt.pg) | 无 libc：print / printInt / alloc，全部手写汇编 |
-| 系统调用 | [lib/ntsys.pg](lib/ntsys.pg) | int 0x2E 与 SSDT 索引表（含实测结论） |
-| 代码生成 | [lib/emit.pg](lib/emit.pg) | AST → 机器码 |
-| 驱动 | [bin/pg.pg](bin/pg.pg) | 命令行、入口发现、依赖递归 |
+| 机器码编码器 | [src/asm.pg](src/asm.pg) | x86-32 指令编码，标签与前向回填 |
+| PE 生成器 | [src/pe.pg](src/pe.pg) | DOS 头 / COFF / 可选头 / 节表 / 导入表 |
+| 运行时 | [src/rt.pg](src/rt.pg) | 无 libc：print / printInt / alloc，全部手写汇编 |
+| 系统调用 | [src/ntsys.pg](src/ntsys.pg) | int 0x2E 与 SSDT 索引表（含实测结论） |
+| 代码生成 | [src/emit.pg](src/emit.pg) | AST → 机器码 |
+| 驱动 | [src/pg.pg](src/pg.pg) | 命令行、入口发现、依赖递归 |
 
 ---
 
@@ -122,7 +122,7 @@ fn void main(){
 | x86-32（当前） | kernel32 导入 —— 稳定、已验证 |
 | x64（计划） | 原生 `syscall` 指令 + 版本化 SSDT 表 |
 
-索引表与探测代码保留在 [lib/ntsys.pg](lib/ntsys.pg)，供 x64 阶段复用。
+索引表与探测代码保留在 [src/ntsys.pg](src/ntsys.pg)，供 x64 阶段复用。
 
 ---
 
@@ -139,25 +139,79 @@ fn void main(){
 
 ---
 
-## 目录
+## 仓库结构
 
 ```
-stage0/pg0.c      C 引导编译器
-self/pgc.pg       PureG 写的编译器（输出 C）
-bin/pg.pg         原生后端编译器（输出 exe）
-lib/              asm / pe / rt / ntsys / x86 / emit
-runtime/          两个 stage 共用的 C 运行时
-tests/            语言测试与各层自检
-demo/             示例程序
-build.ps1         完整构建
+main.pg               ★ 编译器本体（前端 + 后端 + PE 打包）
+                       编译它得到 pg.exe。它也能编译自己。
+src/pgc.pg            编译器前端（词法/语法/类型检查），输出 C
+src/emit.pg           AST → x86 机器码
+src/asm.pg            x86-32 机器码编码器（标签 + 前向回填）
+src/pe.pg             PE32 文件生成器
+src/rt.pg             无 libc 运行时（print / printInt / 字符串 / 文件 IO）
+src/x86.pg            表达式代码生成原语
+src/ntsys.pg          int 0x2E 系统调用层（含 WOW64 实测结论）
+src/boot/pg0.c        C 写的第一代编译器，只用于把 pgc.pg 变成 pg1
+runtime/pg_runtime.h  Phase A 各 stage 共用的 C 运行时
+examples/main.pg      示例程序（结构体 / 数组 / 字符串 / 控制流全覆盖）
+examples/lib/         示例模块：suanshu.pg、geom.pg
+tests/                语言测试与各层自检
+tools/win/            Windows 构建脚本与开发工具
+tools/linux/          Linux/POSIX 构建脚本
+build.ps1             根目录薄入口，转发到 tools/win/build.ps1
 ```
+
+**根目录只有一个 `.pg` 文件：`main.pg`，它就是编译器。**
+
+---
+
+## 构建
+
+```powershell
+pwsh build.ps1 -Test          # Windows
+```
+```bash
+./tools/linux/build.sh --test # Linux / POSIX
+```
+
+产物：
+
+| 文件 | 说明 |
+|---|---|
+| `build/pg0.exe` | C 引导编译器 |
+| `build/pg1.exe` | pg0 编出的 PureG 编译器 |
+| `build/pg2.exe` | 纯自举编译器（Phase A fixpoint） |
+| `build/pg.exe` | **编译器本体**，直接产 exe，不需要 gcc |
+
+### 用法
+
+```bash
+build/pg.exe                            当前目录找 main.pg 并编译
+build/pg.exe examples/main.pg           编译指定入口
+build/pg.exe examples                   在该目录找 main.pg
+build/pg.exe -o out.exe examples/main.pg
+build/pg.exe -I examples examples/main.pg   追加 import 搜索目录
+```
+
+### import 规则
+
+`import` 用点号表示目录层级，查找顺序：
+
+1. **带路径的名字按项目根相对解析** —— `import src.asm` → `src/asm.pg`
+2. **同级目录** —— `src/emit.pg` 里写 `import asm` → `src/asm.pg`
+3. **`src/` 兜底** —— 标准库总能在 `src/` 下找到
+4. **`-I` 目录** —— 按命令行顺序
+
+所以 `main.pg` 在根目录，`src/` 内的模块互相用裸名导入；示例写 `import lib.suanshu`，编译时需 `-I examples`。
 
 ---
 
 ## 当前状态
 
 - ✅ Phase A 自举 fixpoint（`pg2.c == pg3.c`）
-- ✅ Phase B 直接产 exe（2.5 KB，无 CRT）
-- ✅ `pg.exe` 能编译自身源码并运行
-- 🚧 原生后端子集目前覆盖 `int` / 函数调用 / 控制流 / `print` / `printInt`；
-  结构体、数组、字符串方法尚未在后端实现，因此 `pg.exe` 还不能编译出功能对等的自己
+- ✅ Phase B 直接产 exe（最小 2.5 KB，无 CRT，仅导入 kernel32）
+- ✅ **编译器本体 `main.pg` 能编译自己**（`self.exe == self2.exe`）
+- 🚧 `float` 目前按整数截断，浮点运算未实现
+- 🚧 网络交互（socket）尚未实现
+- 🚧 Phase B 只实现 Windows PE32 目标；Linux 上 Phase A 完整可用，
+  Phase B 产物需 Wine 运行，原生 ELF 后端是后续工作
