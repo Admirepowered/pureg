@@ -130,7 +130,13 @@ fn int[:] elf_build(ElfImage e){
 
 	var text_len = e.text.len()
 	var data_len = e.data.len()
-	var seg_len = text_len + data_len
+	// .data 的 RVA 固定为 ELF_DATA_RVA（0x2000），代码必须补齐到那里，
+	// 否则代码里用绝对地址引用 .data 会落到代码之后，越出映射范围。
+	var data_pad = 0
+	if text_len < ELF_DATA_RVA - ELF_TEXT_RVA {
+		data_pad = (ELF_DATA_RVA - ELF_TEXT_RVA) - text_len
+	}
+	var seg_len = text_len + data_pad + data_len
 
 	// ---- ELF64 头 ----
 	// e_ident[16]
@@ -179,6 +185,12 @@ fn int[:] elf_build(ElfImage e){
 	var i = 0
 	while i < text_len {
 		w.b.push(e.text[i] & 0xFF)
+		i = i + 1
+	}
+	// 补齐到 .data 的固定 RVA
+	i = 0
+	while i < data_pad {
+		w.b.push(0)
 		i = i + 1
 	}
 	i = 0

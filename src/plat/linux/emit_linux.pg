@@ -1,0 +1,837 @@
+// ===================================================================
+// plat/linux/emit_linux.pg — Linux x86-64 的代码生成
+//
+// 这是 emit.pg（Windows 后端）的 Linux 对应版本。
+// 结构上刻意保持相似：同样的 AST 遍历、同样的槽位分配，
+// 差异集中在
+//   - 运行时调用（Windows: IAT + shadow space / Linux: 寄存器 + syscall）
+//   - 二进制格式（PE32+ / ELF64）
+//   - 寻址基址（都固定，所以绝对地址寻址可复用）
+//
+// 目前支持的语言子集：
+//   fn / return / var / 赋值 / 整数与字符串字面量
+//   四则运算、比较、逻辑运算
+//   while / if / break / continue
+//   os.print / os.printInt / os.exit
+//   函数调用（≤6 个参数走寄存器）
+// ===================================================================
+
+import arch.asm
+import arch.elf
+import plat.linux.rt
+import core.pgc
+import arch.codegen
+
+// ------------------------------------------------------------------
+// 上下文
+// ------------------------------------------------------------------
+struct LCtx {
+	public Asm a
+	public ElfImage img
+	public int pool_base
+	public string cur_mod
+}
+
+struct LFnEntry {
+	public string mod
+	public string name
+	public int label
+}
+
+var LFN_ITEMS: LFnEntry[:] = []
+
+fn void lfn_reset(){
+	LFN_ITEMS = []
+}
+
+fn void lfn_add(string mod, string name){
+	var e = LFnEntry.new()
+	e.mod = mod
+	e.name = name
+	e.label = -1
+	LFN_ITEMS.push(e)
+}
+
+fn void lfn_bind(string mod, string name, int lbl){
+	var i = 0
+	while i < LFN_ITEMS.len() {
+		if LFN_ITEMS[i].mod == mod && LFN_ITEMS[i].name == name {
+			LFN_ITEMS[i].label = lbl
+			return
+		}
+		i = i + 1
+	}
+}
+
+fn int lfn_label(string mod, string name){
+	var i = 0
+	while i < LFN_ITEMS.len() {
+		if LFN_ITEMS[i].mod == mod && LFN_ITEMS[i].name == name {
+			return LFN_ITEMS[i].label
+		}
+		i = i + 1
+	}
+	return -1
+}
+
+fn LCtx lctx_new(Asm a, ElfImage img){
+	var c = LCtx.new()
+	c.a = a
+	c.img = img
+	c.pool_base = 0
+	c.cur_mod = ""
+	return c
+}
+
+// ------------------------------------------------------------------
+// 字符串常量池：写在代码之前，后面代码直接引用绝对地址
+// ------------------------------------------------------------------
+var LPool: int[:] = []
+var LPoolOffs: int[:] = []
+var LPoolStrs: string[:] = []
+
+fn void lpool_reset(){
+	LPool = []
+	LPoolOffs = []
+	LPoolStrs = []
+}
+
+// 登记一个字符串，返回它在池里的序号（同一字符串只存一份）
+fn int lpool_add(string s){
+	var i = 0
+	while i < LPoolStrs.len() {
+		if LPoolStrs[i] == s { return i }
+		i = i + 1
+	}
+	LPoolStrs.push(s)
+	LPoolOffs.push(LPool.len())
+	var j = 0
+	while j < s.len() {
+		LPool.push(s.at(j))
+		j = j + 1
+	}
+	LPool.push(0)
+	return LPoolStrs.len() - 1
+}
+
+// 池内序号 -> 目标代码里的绝对地址
+fn int lpool_addr(LCtx c, int id){
+	return elf.elf_imgbase(64) + elf.ELF_TEXT_RVA + c.pool_base + LPoolOffs[id]
+}
+
+// ------------------------------------------------------------------
+// 函数标签表
+// ------------------------------------------------------------------
+
+
+// ------------------------------------------------------------------
+// 局部槽
+//
+// 与 Windows 侧不同，Linux 的 System V ABI 参数走寄存器，
+// 局部变量全部放栈上相对 rbp 的负偏移。
+// ------------------------------------------------------------------
+struct LSlot {
+	public string name
+	public int off
+}
+
+struct LSlotList {
+	public LSlot[:] items
+}
+
+var LSLOTS: LSlotList = LSlotList.new()
+var LNEXT_OFF: int = 0
+
+fn void lslot_reset(){
+	LSLOTS = LSlotList.new()
+	LNEXT_OFF = 8
+}
+
+fn int lslot_add(string name){
+	var s = LSlot.new()
+	s.name = name
+	LNEXT_OFF = LNEXT_OFF + 8
+	s.off = 0 - LNEXT_OFF
+	LSLOTS.items.push(s)
+	return s.off
+}
+
+fn int lslot_find(string name){
+	var i = LSLOTS.items.len() - 1
+	while i >= 0 {
+		if LSLOTS.items[i].name == name { return LSLOTS.items[i].off }
+		i = i - 1
+	}
+	return 0x7FFFFFFF
+}
+
+fn bool lslot_exists(string name){
+	return lslot_find(name) != 0x7FFFFFFF
+}
+
+// ------------------------------------------------------------------
+// 全局变量
+// ------------------------------------------------------------------
+var LGLOBS: int[:] = []       // 符号 -> .data 偏移
+var LGLOB_SYMS: string[:] = []
+
+var LGLOBAL_BASE: int = 512
+
+fn int lglob_add(string sym){
+	var i = 0
+	while i < LGLOB_SYMS.len() {
+		if LGLOB_SYMS[i] == sym { return LGLOBS[i] }
+		i = i + 1
+	}
+	var off = LGLOBAL_BASE + LGLOB_SYMS.len() * 8
+	LGLOB_SYMS.push(sym)
+	LGLOBS.push(off)
+	return off
+}
+
+fn int lglob_find(string sym){
+	var i = 0
+	while i < LGLOB_SYMS.len() {
+		if LGLOB_SYMS[i] == sym { return LGLOBS[i] }
+		i = i + 1
+	}
+	return -1
+}
+
+fn int lglobal_addr(string sym){
+	var off = lglob_find(sym)
+	if off < 0 { return 0 }
+	return elf.elf_imgbase(64) + elf.ELF_DATA_RVA + off
+}
+
+// ------------------------------------------------------------------
+// 内置打印：整数 -> 十进制 + 换行，走 write(1, buf, len)
+// ------------------------------------------------------------------
+var LRT_NUMBUF: int = 32
+
+fn void lgen_print_int(LCtx c){
+	var a = c.a
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+
+	// rbx = 缓冲区末尾（.data 里一段可写区）
+	asm.mov_ri(a, asm.RBX, elf.elf_imgbase(64) + elf.ELF_DATA_RVA + LRT_NUMBUF + 24)
+
+	// 换行
+	asm.dec_r(a, asm.RBX)
+	asm.mov_ri(a, asm.RDX, 10)
+	asm.mov_br(a, asm.RBX, 0, asm.RDX)
+
+	// rsi = 负数标记
+	asm.mov_ri(a, asm.RSI, 0)
+	asm.cmp_ri(a, asm.RAX, 0)
+	var lbl_pos = asm.asm_label(a)
+	asm.jcc(a, asm.CC_GE, lbl_pos, 0)
+	asm.neg_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RSI, 1)
+	asm.asm_bind(a, lbl_pos)
+
+	// 逐位取余（idiv）
+	asm.mov_ri(a, asm.RDI, 10)
+	var lbl_loop = asm.asm_label(a)
+	asm.asm_bind(a, lbl_loop)
+	asm.mov_ri(a, asm.RDX, 0)
+	asm.idiv(a, asm.RDI)
+	asm.add_ri(a, asm.RDX, 48)
+	asm.dec_r(a, asm.RBX)
+	asm.mov_br(a, asm.RBX, 0, asm.RDX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_NE, lbl_loop, 0)
+
+	// 负号
+	var lbl_nosign = asm.asm_label(a)
+	asm.cmp_ri(a, asm.RSI, 0)
+	asm.jcc(a, asm.CC_E, lbl_nosign, 0)
+	asm.dec_r(a, asm.RBX)
+	asm.mov_ri(a, asm.RDX, 45)
+	asm.mov_br(a, asm.RBX, 0, asm.RDX)
+	asm.asm_bind(a, lbl_nosign)
+
+	// write(1, rbx, end - rbx)
+	asm.mov_ri(a, asm.RDX, elf.elf_imgbase(64) + elf.ELF_DATA_RVA + LRT_NUMBUF + 24)
+	asm.sub_rr(a, asm.RDX, asm.RBX)
+	asm.mov_rr(a, asm.RSI, asm.RBX)
+	asm.mov_ri(a, asm.RDI, 1)
+	plat_linux_rt_write(c)
+
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// 转发到 linux 运行时的 write
+fn void plat_linux_rt_write(LCtx c){
+	rt.lrt_emit_write(c.a)
+}
+// ------------------------------------------------------------------
+// 表达式求值 -> rax
+// ------------------------------------------------------------------
+fn void lgen_expr(LCtx c, pgc.Node e){
+	var a = c.a
+	var k = pgc.node_kind(e)
+
+	if k == pgc.N_INT {
+		asm.mov_ri(a, asm.RAX, e.ival)
+		return
+	}
+	if k == pgc.N_BOOL {
+		asm.mov_ri(a, asm.RAX, e.ival)
+		return
+	}
+	if k == pgc.N_STR {
+		var id = lpool_add(e.sval)
+		asm.mov_ri(a, asm.RAX, lpool_addr(c, id))
+		return
+	}
+	if k == pgc.N_IDENT {
+		var off = lslot_find(e.sval)
+		if off != 0x7FFFFFFF {
+			asm.mov_rm(a, asm.RAX, asm.RBP, off)
+			return
+		}
+		if lglob_find(e.sval) >= 0 {
+			asm.mov_r_ea(a, asm.RAX, lglobal_addr(e.sval))
+			return
+		}
+		asm.mov_ri(a, asm.RAX, 0)
+		return
+	}
+	if k == pgc.N_BIN {
+		lgen_bin(c, e)
+		return
+	}
+	if k == pgc.N_UN {
+		lgen_un(c, e)
+		return
+	}
+	if k == pgc.N_CALL {
+		lgen_call(c, e)
+		return
+	}
+	asm.mov_ri(a, asm.RAX, 0)
+}
+
+fn void lgen_bin(LCtx c, pgc.Node e){
+	var a = c.a
+	var op = e.sval
+
+	// 字符串拼接暂不支持：先按整数处理
+	lgen_expr(c, pgc.node_kid(e, 0))
+	asm.push_r(a, asm.RAX)
+	lgen_expr(c, pgc.node_kid(e, 1))
+	asm.mov_rr(a, asm.RCX, asm.RAX)
+	asm.pop_r(a, asm.RAX)
+
+	if op == "+" { asm.add_rr(a, asm.RAX, asm.RCX) return }
+	if op == "-" { asm.sub_rr(a, asm.RAX, asm.RCX) return }
+	if op == "*" { asm.imul_rr(a, asm.RAX, asm.RCX) return }
+	if op == "/" {
+		asm.push_r(a, asm.RCX)
+		asm.cdq(a)
+		asm.pop_r(a, asm.RCX)
+		asm.idiv(a, asm.RCX)
+		return
+	}
+	if op == "%" {
+		asm.push_r(a, asm.RCX)
+		asm.cdq(a)
+		asm.pop_r(a, asm.RCX)
+		asm.idiv(a, asm.RCX)
+		asm.mov_rr(a, asm.RAX, asm.RDX)
+		return
+	}
+	// 比较：结果归一成 0/1
+	var lbl = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	if op == "==" {
+		asm.cmp_rr(a, asm.RAX, asm.RCX)
+		asm.jcc(a, asm.CC_E, lbl, 0)
+	} else if op == "!=" {
+		asm.cmp_rr(a, asm.RAX, asm.RCX)
+		asm.jcc(a, asm.CC_NE, lbl, 0)
+	} else if op == "<" {
+		asm.cmp_rr(a, asm.RAX, asm.RCX)
+		asm.jcc(a, asm.CC_L, lbl, 0)
+	} else if op == "<=" {
+		asm.cmp_rr(a, asm.RAX, asm.RCX)
+		asm.jcc(a, asm.CC_LE, lbl, 0)
+	} else if op == ">" {
+		asm.cmp_rr(a, asm.RAX, asm.RCX)
+		asm.jcc(a, asm.CC_G, lbl, 0)
+	} else if op == ">=" {
+		asm.cmp_rr(a, asm.RAX, asm.RCX)
+		asm.jcc(a, asm.CC_GE, lbl, 0)
+	}
+	else if op == "&&" {
+		// 两边都非零
+		asm.test_rr(a, asm.RAX, asm.RAX)
+		var l2 = asm.asm_label(a)
+		asm.jcc(a, asm.CC_E, done, 0)
+		asm.test_rr(a, asm.RCX, asm.RCX)
+		asm.jcc(a, asm.CC_NE, lbl, 0)
+		asm.asm_bind(a, done)
+		asm.mov_ri(a, asm.RAX, 0)
+		var f2 = asm.asm_label(a)
+		asm.jmp_rel32(a, f2, 0)
+		asm.asm_bind(a, lbl)
+		asm.mov_ri(a, asm.RAX, 1)
+		asm.asm_bind(a, f2)
+		return
+	} else if op == "||" {
+		asm.test_rr(a, asm.RAX, asm.RAX)
+		asm.jcc(a, asm.CC_NE, lbl, 0)
+		asm.test_rr(a, asm.RCX, asm.RCX)
+		asm.jcc(a, asm.CC_NE, lbl, 0)
+		asm.mov_ri(a, asm.RAX, 0)
+		var f3 = asm.asm_label(a)
+		asm.jmp_rel32(a, f3, 0)
+		asm.asm_bind(a, lbl)
+		asm.mov_ri(a, asm.RAX, 1)
+		asm.asm_bind(a, f3)
+		return
+	} else {
+		return
+	}
+	asm.mov_ri(a, asm.RAX, 0)
+	var f = asm.asm_label(a)
+	asm.jmp_rel32(a, f, 0)
+	asm.asm_bind(a, lbl)
+	asm.mov_ri(a, asm.RAX, 1)
+	asm.asm_bind(a, f)
+}
+
+fn void lgen_un(LCtx c, pgc.Node e){
+	var a = c.a
+	lgen_expr(c, pgc.node_kid(e, 0))
+	if e.sval == "-" { asm.neg_r(a, asm.RAX) return }
+	if e.sval == "!" {
+		var lbl = asm.asm_label(a)
+		var done = asm.asm_label(a)
+		asm.test_rr(a, asm.RAX, asm.RAX)
+		asm.jcc(a, asm.CC_E, lbl, 0)
+		asm.mov_ri(a, asm.RAX, 0)
+		asm.jmp_rel32(a, done, 0)
+		asm.asm_bind(a, lbl)
+		asm.mov_ri(a, asm.RAX, 1)
+		asm.asm_bind(a, done)
+	}
+}
+// ------------------------------------------------------------------
+// 函数调用
+//
+// System V AMD64：前 6 个参数进 rdi/rsi/rdx/rcx/r8/r9。
+// 实参压栈暂存（支持重入），再按顺序装寄存器。
+// ------------------------------------------------------------------
+fn void lgen_call(LCtx c, pgc.Node e){
+	var a = c.a
+	var callee = pgc.node_kid(e, 0)
+	var argc = pgc.nkids(e) - 1
+
+	// os.* 内置
+	if pgc.node_kind(callee) == pgc.N_FIELDACC {
+		var base = pgc.node_kid(callee, 0)
+		if pgc.node_kind(base) == pgc.N_IDENT && base.sval == "os" && !lslot_exists("os") {
+			var m = callee.sval
+			if m == "exit" {
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				rt.lrt_emit_exit(a)
+				return
+			}
+			if m == "printInt" {
+				lgen_expr(c, pgc.node_kid(e, 1))
+				lgen_print_int(c)
+				return
+			}
+			if m == "print" {
+				lgen_expr(c, pgc.node_kid(e, 1))
+				lgen_print_str(c)
+				return
+			}
+			if m == "argc" {
+				asm.mov_ri(a, asm.RAX, 0)
+				return
+			}
+			asm.mov_ri(a, asm.RAX, 0)
+			return
+		}
+	}
+
+	// 用户函数
+	var mod = c.cur_mod
+	var name = callee.sval
+	if pgc.node_kind(callee) == pgc.N_FIELDACC {
+		mod = pgc.node_kid(callee, 0).sval
+	}
+	var lbl = lfn_label(mod, name)
+	if lbl < 0 { lbl = lfn_label(c.cur_mod, name) }
+	if lbl < 0 {
+		asm.mov_ri(a, asm.RAX, 0)
+		return
+	}
+
+	// 实参压栈
+	var i = 1
+	while i <= argc {
+		lgen_expr(c, pgc.node_kid(e, i))
+		asm.push_r(a, asm.RAX)
+		i = i + 1
+	}
+	// 装寄存器：arg1 在栈顶
+	var ri = 0
+	while ri < argc && ri < 6 {
+		asm.mov_rm(a, lsysv_arg_reg(ri), asm.RSP, ri * 8)
+		ri = ri + 1
+	}
+	asm.call_rel32(a, lbl, 0)
+	if argc > 0 { asm.add_ri(a, asm.RSP, argc * 8) }
+}
+
+// System V 第 idx 个整型参数寄存器
+fn int lsysv_arg_reg(int idx){
+	if idx == 0 { return asm.RDI }
+	if idx == 1 { return asm.RSI }
+	if idx == 2 { return asm.RDX }
+	if idx == 3 { return asm.RCX }
+	if idx == 4 { return asm.R8 }
+	return asm.R9
+}
+
+// 打印字符串：先求长度，再 write
+fn void lgen_print_str(LCtx c){
+	var a = c.a
+	asm.push_r(a, asm.RBX)
+	asm.mov_rr(a, asm.RBX, asm.RAX)       // rbx = str
+	asm.mov_ri(a, asm.RCX, 0)
+	var lbl = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	asm.asm_bind(a, lbl)
+	asm.mov_rr(a, asm.RDX, asm.RBX)
+	asm.add_rr(a, asm.RDX, asm.RCX)
+	asm.movzx_mem(a, asm.RAX, asm.RDX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, done, 0)
+	asm.inc_r(a, asm.RCX)
+	asm.jmp_rel32(a, lbl, 0)
+	asm.asm_bind(a, done)
+	asm.mov_rr(a, asm.RDX, asm.RCX)       // len
+	asm.mov_rr(a, asm.RSI, asm.RBX)       // buf
+	asm.mov_ri(a, asm.RDI, 1)             // fd = stdout
+	rt.lrt_emit_write(a)
+	asm.pop_r(a, asm.RBX)
+}
+
+// ------------------------------------------------------------------
+// 语句
+// ------------------------------------------------------------------
+var LLOOP_START: int[:] = []
+var LLOOP_END: int[:] = []
+
+fn void lgen_block(LCtx c, pgc.Node b){
+	var i = 0
+	while i < pgc.nkids(b) {
+		lgen_stmt(c, pgc.node_kid(b, i))
+		i = i + 1
+	}
+}
+
+fn void lgen_stmt(LCtx c, pgc.Node s){
+	var a = c.a
+	var k = pgc.node_kind(s)
+
+	if k == pgc.N_LET {
+		var nm = s.sval
+		var off = lslot_add(nm)
+		if pgc.nkids(s) > 0 {
+			lgen_expr(c, pgc.node_kid(s, 0))
+		} else {
+			asm.mov_ri(a, asm.RAX, 0)
+		}
+		asm.mov_mr(a, asm.RBP, off, asm.RAX)
+		return
+	}
+	if k == pgc.N_ASSIGN {
+		var lhs = pgc.node_kid(s, 0)
+		lgen_expr(c, pgc.node_kid(s, 1))
+		if pgc.node_kind(lhs) == pgc.N_IDENT {
+			var off = lslot_find(lhs.sval)
+			if off != 0x7FFFFFFF {
+				asm.mov_mr(a, asm.RBP, off, asm.RAX)
+				return
+			}
+			if lglob_find(lhs.sval) >= 0 {
+				asm.mov_ea_r(a, lglobal_addr(lhs.sval), asm.RAX)
+				return
+			}
+		}
+		return
+	}
+	if k == pgc.N_EXPRSTMT {
+		if pgc.nkids(s) > 0 { lgen_expr(c, pgc.node_kid(s, 0)) }
+		return
+	}
+	if k == pgc.N_RET {
+		if pgc.nkids(s) > 0 {
+			lgen_expr(c, pgc.node_kid(s, 0))
+		} else {
+			asm.mov_ri(a, asm.RAX, 0)
+		}
+		asm.mov_rr(a, asm.RSP, asm.RBP)
+		asm.pop_r(a, asm.RBP)
+		asm.ret(a)
+		return
+	}
+	if k == pgc.N_BLOCK {
+		lgen_block(c, s)
+		return
+	}
+	if k == pgc.N_IF {
+		var lbl_else = asm.asm_label(a)
+		var lbl_end = asm.asm_label(a)
+		lgen_expr(c, pgc.node_kid(s, 0))
+		asm.test_rr(a, asm.RAX, asm.RAX)
+		asm.jcc(a, asm.CC_E, lbl_else, 0)
+		lgen_stmt(c, pgc.node_kid(s, 1))
+		asm.jmp_rel32(a, lbl_end, 0)
+		asm.asm_bind(a, lbl_else)
+		if pgc.nkids(s) > 2 { lgen_stmt(c, pgc.node_kid(s, 2)) }
+		asm.asm_bind(a, lbl_end)
+		return
+	}
+	if k == pgc.N_WHILE {
+		var lbl_top = asm.asm_label(a)
+		var lbl_end = asm.asm_label(a)
+		LLOOP_START.push(lbl_top)
+		LLOOP_END.push(lbl_end)
+		var lsdepth = LLOOP_START.len()
+		asm.asm_bind(a, lbl_top)
+		lgen_expr(c, pgc.node_kid(s, 0))
+		asm.test_rr(a, asm.RAX, asm.RAX)
+		asm.jcc(a, asm.CC_E, lbl_end, 0)
+		lgen_stmt(c, pgc.node_kid(s, 1))
+		asm.jmp_rel32(a, lbl_top, 0)
+		asm.asm_bind(a, lbl_end)
+		LLOOP_START.truncate(lsdepth - 1)
+		LLOOP_END.truncate(lsdepth - 1)
+		return
+	}
+	if k == pgc.N_BREAK {
+		if LLOOP_END.len() > 0 {
+			asm.jmp_rel32(a, LLOOP_END[LLOOP_END.len() - 1], 0)
+		}
+		return
+	}
+	if k == pgc.N_CONTINUE {
+		if LLOOP_START.len() > 0 {
+			asm.jmp_rel32(a, LLOOP_START[LLOOP_START.len() - 1], 0)
+		}
+		return
+	}
+}
+// ------------------------------------------------------------------
+// 函数体
+// ------------------------------------------------------------------
+fn void lgen_function(LCtx c, pgc.Node fnode, string mod){
+	var a = c.a
+	var body = pgc.node_kid(fnode, pgc.nkids(fnode) - 1)
+
+	lslot_reset()
+	c.cur_mod = mod
+
+	var lbl = lfn_label(mod, fnode.sval)
+	if lbl >= 0 { asm.asm_bind(a, lbl) }
+
+	asm.push_r(a, asm.RBP)
+	asm.mov_rr(a, asm.RBP, asm.RSP)
+
+	// 参数入槽：前 6 个来自寄存器
+	var np = pgc.nkids(fnode) - 1
+	var i = 0
+	while i < np {
+		var pn = pgc.node_kid(fnode, i)
+		var off = lslot_add(pn.sval)
+		if i < 6 {
+			asm.mov_mr(a, asm.RBP, off, lsysv_arg_reg(i))
+		}
+		i = i + 1
+	}
+
+	// 帧：按实际槽数 + 余量，16 对齐
+	var frame = (LNEXT_OFF + 64 + 15) & 0xFFFFFFF0
+	asm.sub_ri(a, asm.RSP, frame)
+
+	lgen_block(c, body)
+
+	// 尾声（无显式 return 时）
+	asm.mov_rr(a, asm.RSP, asm.RBP)
+	asm.pop_r(a, asm.RBP)
+	asm.ret(a)
+}
+
+// ------------------------------------------------------------------
+// 构建
+// ------------------------------------------------------------------
+fn int linux_build(string entry, string out_path){
+	pgc.compile_program(entry)
+
+	lpool_reset()
+	lfn_reset()
+	LGLOBS = []
+	LGLOB_SYMS = []
+	LLOOP_START = []
+	LLOOP_END = []
+
+	var img = elf.elf_new()
+	var a = asm.asm_new_mode(elf.elf_imgbase(64) + elf.ELF_TEXT_RVA, 64)
+	var c = lctx_new(a, img)
+
+	// 1) 预分配函数标签
+	var mi = 0
+	while mi < pgc.mods.items.len() {
+		var m = pgc.mods.items[mi]
+		var i = 0
+		while i < pgc.nkids(m.ast) {
+			var d = pgc.node_kid(m.ast, i)
+			if pgc.node_kind(d) == pgc.N_FUNC {
+				lfn_add(m.name, d.sval)
+				lfn_bind(m.name, d.sval, asm.asm_label(a))
+			}
+			i = i + 1
+		}
+		mi = mi + 1
+	}
+
+	// 2) 登记全局
+	mi = 0
+	while mi < pgc.mods.items.len() {
+		var mg = pgc.mods.items[mi]
+		var ig = 0
+		while ig < pgc.nkids(mg.ast) {
+			var dg = pgc.node_kid(mg.ast, ig)
+			if pgc.node_kind(dg) == pgc.N_GLOBAL {
+				lglob_add(pgc.node_csym_of(mg.name, dg.sval))
+			}
+			ig = ig + 1
+		}
+		mi = mi + 1
+	}
+
+	// 3) 收集字符串常量，算池大小
+	mi = 0
+	while mi < pgc.mods.items.len() {
+		var m2 = pgc.mods.items[mi]
+		var j = 0
+		while j < pgc.nkids(m2.ast) {
+			lcollect_strings(pgc.node_kid(m2.ast, j))
+			j = j + 1
+		}
+		mi = mi + 1
+	}
+
+	// 池放在代码最前，先占位
+	c.pool_base = 0
+	var pi = 0
+	while pi < LPool.len() {
+		asm.b8(a, LPool[pi])
+		pi = pi + 1
+	}
+
+	// 4) 入口桩
+	// 入口桩
+	lgen_entry(c)
+
+	// 5) 全局初始化
+	mi = 0
+	while mi < pgc.mods.items.len() {
+		var mg2 = pgc.mods.items[mi]
+		var ig2 = 0
+		while ig2 < pgc.nkids(mg2.ast) {
+			var dg2 = pgc.node_kid(mg2.ast, ig2)
+			if pgc.node_kind(dg2) == pgc.N_GLOBAL && pgc.nkids(dg2) > 0 {
+				lgen_expr(c, pgc.node_kid(dg2, 0))
+				asm.mov_ea_r(a, lglobal_addr(pgc.node_csym_of(mg2.name, dg2.sval)), asm.RAX)
+			}
+			ig2 = ig2 + 1
+		}
+		mi = mi + 1
+	}
+
+	// 6) 函数体
+	mi = 0
+	while mi < pgc.mods.items.len() {
+		var m4 = pgc.mods.items[mi]
+		var n = 0
+		while n < pgc.nkids(m4.ast) {
+			var d4 = pgc.node_kid(m4.ast, n)
+			if pgc.node_kind(d4) == pgc.N_FUNC {
+				lgen_function(c, d4, m4.name)
+			}
+			n = n + 1
+		}
+		mi = mi + 1
+	}
+
+	asm.asm_finish(a)
+	img.text = a.buf
+
+	// .data 补足到全局区之后
+	var need = LGLOBAL_BASE + LGLOB_SYMS.len() * 8 + 64
+	while img.data.len() < need {
+		img.data.push(0)
+	}
+
+	var out = elf.elf_build(img)
+	os.writeBytes(out_path, out)
+	return out.len()
+}
+
+fn void lcollect_strings(pgc.Node d){
+	if pgc.node_kind(d) == pgc.N_STR {
+		lpool_add(d.sval)
+		return
+	}
+	var i = 0
+	while i < pgc.nkids(d) {
+		lcollect_strings(pgc.node_kid(d, i))
+		i = i + 1
+	}
+}
+// ------------------------------------------------------------------
+// 入口桩
+//
+// Linux 的 _start 没有调用者：rsp 指向 argc，进程退出用 exit syscall。
+// 结构：初始化运行时 -> call main -> exit(0)
+// ------------------------------------------------------------------
+fn void lgen_entry(LCtx c){
+	var a = c.a
+
+	// 找 main
+	var main_mod = ""
+	var mi = 0
+	while mi < pgc.mods.items.len() {
+		var m = pgc.mods.items[mi]
+		var k = 0
+		while k < pgc.nkids(m.ast) {
+			var d = pgc.node_kid(m.ast, k)
+			if pgc.node_kind(d) == pgc.N_FUNC && d.sval == "main" {
+				main_mod = m.name
+			}
+			k = k + 1
+		}
+		mi = mi + 1
+	}
+
+	var lbl_main = lfn_label(main_mod, "main")
+	if lbl_main >= 0 {
+		asm.call_rel32(a, lbl_main, 0)
+	}
+	// exit(0)
+	asm.mov_ri(a, asm.RDI, 0)
+	rt.lrt_emit_exit(a)
+}
