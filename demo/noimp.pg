@@ -1,3 +1,0 @@
-fn void main(){
-	os.printInt(1)
-}

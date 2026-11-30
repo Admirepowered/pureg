@@ -36,6 +36,8 @@ struct RtImports {
 // rt.pg 不 import emit，所以这里独立定义一份。
 var RT_ARR_LEN_OFF: int = 0
 var RT_ARR_CAP_OFF: int = 4
+var RT_ARR_PTR_OFF: int = 8
+var RT_ARR_HDR_SIZE: int = 12
 var RT_ARR_DATA_OFF: int = 8
 
 var RT_STDOUT: int = 0        // dword  hStdOut
@@ -733,7 +735,7 @@ fn void rt_emit_write_bytes(Asm a, PeImage p, RtImports r){
 	asm.jcc(a, asm.CC_GE, packdone, 0)
 	// 元素地址 = 句柄 + 8 + i*4；注意要用 lea 取地址，
 	// mov_rm 是 mov reg,[base+disp]，直接写会读到元素值而不是地址。
-	asm.lea(a, asm.RDX, asm.RBX, RT_ARR_DATA_OFF)
+	asm.mov_rm(a, asm.RDX, asm.RBX, RT_ARR_PTR_OFF)
 	asm.mov_rr(a, asm.RAX, asm.RDI)
 	asm.shl_ri(a, asm.RAX, 2)
 	asm.add_rr(a, asm.RDX, asm.RAX)
@@ -978,8 +980,7 @@ fn void rt_emit_sb_push_byte(Asm a, PeImage p, RtImports r){
 
 	asm.asm_bind(a, no_grow)
 	asm.mov_rm(a, asm.RCX, asm.RBX, RT_ARR_LEN_OFF) // rcx = len
-	asm.mov_rr(a, asm.RDI, asm.RBX)
-	asm.add_ri(a, asm.RDI, RT_ARR_DATA_OFF)
+	asm.mov_rm(a, asm.RDI, asm.RBX, RT_ARR_PTR_OFF) // rdi = data
 	asm.add_rr(a, asm.RDI, asm.RCX)
 	asm.mov_br(a, asm.RDI, 0, asm.RDX)           // data[len] = dl
 	asm.mov_rr(a, asm.RAX, asm.RCX)
@@ -995,14 +996,10 @@ fn void rt_emit_sb_str(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RBX)
 	asm.mov_rr(a, asm.RBX, asm.RAX)              // rbx = sb
 	asm.mov_rm(a, asm.RCX, asm.RBX, RT_ARR_LEN_OFF)
-	// data[len] = 0
-	asm.mov_rr(a, asm.RDX, asm.RBX)
-	asm.add_ri(a, asm.RDX, RT_ARR_DATA_OFF)
+	asm.mov_rm(a, asm.RDX, asm.RBX, RT_ARR_PTR_OFF)
 	asm.add_rr(a, asm.RDX, asm.RCX)
 	asm.mov_bai_at(a, asm.RDX, 0)
-	// 返回 &data[0]
-	asm.mov_rr(a, asm.RAX, asm.RBX)
-	asm.add_ri(a, asm.RAX, RT_ARR_DATA_OFF)
+	asm.mov_rm(a, asm.RAX, asm.RBX, RT_ARR_PTR_OFF)
 	asm.pop_r(a, asm.RBX)
 }
 
@@ -1015,37 +1012,41 @@ fn void gen_arr_grow_bytes(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RSI)
 	asm.push_r(a, asm.RDI)
 
-	asm.mov_rr(a, asm.RBX, asm.RAX)              // rbx = 旧句柄
+	asm.mov_rr(a, asm.RBX, asm.RAX)              // rbx = 头
 	asm.mov_rm(a, asm.RCX, asm.RBX, RT_ARR_CAP_OFF)
 	asm.shl_ri(a, asm.RCX, 1)                    // newcap
-	asm.mov_rr(a, asm.RAX, asm.RCX)
-	asm.add_ri(a, asm.RAX, RT_ARR_DATA_OFF)
 	asm.push_r(a, asm.RCX)
+	asm.mov_rr(a, asm.RAX, asm.RCX)
 	rt_emit_alloc(a, p, r)
-	asm.pop_r(a, asm.RCX)
-	asm.mov_rr(a, asm.RDI, asm.RAX)              // rdi = 新块
+	asm.mov_rr(a, asm.RDI, asm.RAX)              // rdi = newdata
 
 	asm.mov_rm(a, asm.RDX, asm.RBX, RT_ARR_LEN_OFF)
-	asm.mov_mr(a, asm.RDI, RT_ARR_LEN_OFF, asm.RDX)
-	asm.mov_mr(a, asm.RDI, RT_ARR_CAP_OFF, asm.RCX)
-
-	asm.mov_ri(a, asm.RSI, 0)
+	asm.mov_rm(a, asm.RSI, asm.RBX, RT_ARR_PTR_OFF)
+	asm.mov_ri(a, asm.RAX, 0)
 	asm.asm_bind(a, l)
-	asm.cmp_rr(a, asm.RSI, asm.RDX)
+	asm.cmp_rr(a, asm.RAX, asm.RDX)
 	asm.jcc(a, asm.CC_GE, d, 0)
-	asm.mov_rr(a, asm.RCX, asm.RBX)
-	asm.add_ri(a, asm.RCX, RT_ARR_DATA_OFF)
+	asm.push_r(a, asm.RCX)
+	asm.mov_rr(a, asm.RCX, asm.RAX)
 	asm.add_rr(a, asm.RCX, asm.RSI)
 	asm.movzx_mem(a, asm.RCX, asm.RCX)
-	asm.mov_rr(a, asm.RAX, asm.RDI)
-	asm.add_ri(a, asm.RAX, RT_ARR_DATA_OFF)
-	asm.add_rr(a, asm.RAX, asm.RSI)
-	asm.mov_br(a, asm.RAX, 0, asm.RCX)
-	asm.inc_r(a, asm.RSI)
+	asm.push_r(a, asm.RDX)
+	asm.mov_rr(a, asm.RDX, asm.RAX)
+	asm.add_rr(a, asm.RDX, asm.RDI)
+	asm.mov_br(a, asm.RDX, 0, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RCX)
+	asm.inc_r(a, asm.RAX)
 	asm.jmp_rel32(a, l, 0)
 
 	asm.asm_bind(a, d)
-	asm.mov_rr(a, asm.RAX, asm.RDI)
+	asm.pop_r(a, asm.RCX)
+	asm.mov_mr(a, asm.RBX, RT_ARR_PTR_OFF, asm.RDI)
+	asm.mov_mr(a, asm.RBX, RT_ARR_CAP_OFF, asm.RCX)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 // eax = sb 句柄，rcx = 字符串指针：整串追加。返回 eax = 句柄

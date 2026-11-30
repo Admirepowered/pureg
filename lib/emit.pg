@@ -484,6 +484,20 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			asm.mov_rm(a, asm.RAX, asm.RAX, ARR_LEN_OFF)
 			return
 		}
+		if callee.sval == "truncate" && argc == 1 {
+			// arr.truncate(n)：头.len = n（只支持缩短）
+			gen_expr(c, ft, recv)
+			if !pgc.is_arr(recv.tname) {
+				asm.mov_rm(a, asm.RAX, asm.RAX, 0)
+			}
+			asm.push_r(a, asm.RAX)
+			gen_expr(c, ft, pgc.kid(e, 1))
+			asm.mov_rr(a, asm.RCX, asm.RAX)
+			asm.pop_r(a, asm.RAX)
+			asm.mov_mr(a, asm.RAX, ARR_LEN_OFF, asm.RCX)
+			asm.mov_ri(a, asm.RAX, 0)
+			return
+		}
 	}
 
 	// Type.new() —— 堆上分配 nfields*4 字节；
@@ -663,9 +677,9 @@ fn void gen_index(Ctx c, FnTable ft, pgc.Node e){
 		asm.mov_bai_deref(a)
 		return
 	}
-	asm.shl_ri(a, asm.RAX, 2)
-	asm.add_ri(a, asm.RAX, ARR_DATA_OFF)
 	asm.pop_r(a, asm.RCX)
+	asm.shl_ri(a, asm.RAX, 2)
+	asm.mov_rm(a, asm.RCX, asm.RCX, ARR_PTR_OFF)
 	asm.add_rr(a, asm.RAX, asm.RCX)
 	asm.mov_rm(a, asm.RAX, asm.RAX, 0)
 }
@@ -724,8 +738,8 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 			asm.push_r(a, asm.RAX)
 			gen_expr(c, ft, pgc.kid(lhs, 1))
 			asm.shl_ri(a, asm.RAX, 2)
-			asm.add_ri(a, asm.RAX, ARR_DATA_OFF)
 			asm.pop_r(a, asm.RCX)
+			asm.mov_rm(a, asm.RCX, asm.RCX, ARR_PTR_OFF)
 			asm.add_rr(a, asm.RAX, asm.RCX)
 			asm.pop_r(a, asm.RCX)
 			asm.mov_mr(a, asm.RAX, 0, asm.RCX)
@@ -1089,16 +1103,29 @@ fn void collect_strings(Ctx c, pgc.Node n){
 // 之所以自建而不复用 lib/rt.pg 的 PgIVec，是因为目标程序没有 C 运行时，
 // 一切都要自己用 HeapAlloc 管理。
 // ------------------------------------------------------------------
+// 固定头 + 可搬移数据：
+//
+//   变量 ──► [ len ][ cap ][ data_ptr ] ──► [ elem0 ][ elem1 ]...
+//             ↑ 头地址恒定        ↑ 扩容只换这里
+//
+// 头不移动，所以「扩容后调用方持有旧句柄」不再是问题。
 var ARR_LEN_OFF: int = 0
 var ARR_CAP_OFF: int = 4
-var ARR_DATA_OFF: int = 8
-var ARR_INIT_CAP: int = 4096
+var ARR_PTR_OFF: int = 8
+var ARR_HDR_SIZE: int = 12
+var ARR_INIT_CAP: int = 8
 
-// 新建空数组：eax = 句柄
+// 新建空数组：eax = 头地址
 fn void gen_arr_new(Ctx c){
 	var a = c.a
-	asm.mov_ri(a, asm.RAX, ARR_DATA_OFF + ARR_INIT_CAP * 4)
+	asm.mov_ri(a, asm.RAX, ARR_HDR_SIZE)
 	rt.rt_emit_alloc(a, c.img, c.rti)
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, ARR_INIT_CAP * 4)
+	rt.rt_emit_alloc(a, c.img, c.rti)
+	asm.mov_rr(a, asm.RCX, asm.RAX)
+	asm.pop_r(a, asm.RAX)
+	asm.mov_mr(a, asm.RAX, ARR_PTR_OFF, asm.RCX)
 	asm.mov_ri(a, asm.RCX, ARR_INIT_CAP)
 	asm.mov_mr(a, asm.RAX, ARR_CAP_OFF, asm.RCX)
 	asm.mov_ri(a, asm.RCX, 0)
@@ -1112,127 +1139,94 @@ fn void gen_arr_new(Ctx c){
 fn void gen_arrlit(Ctx c, FnTable ft, pgc.Node e){
 	var a = c.a
 	gen_arr_new(c)
-	asm.push_r(a, asm.RAX)                  // 句柄存在栈上
 	var i = 0
 	while i < pgc.nkids(e) {
-		gen_expr(c, ft, pgc.kid(e, i))      // eax = 元素值
-		asm.push_r(a, asm.RAX)              // 压值
-		asm.mov_rr(a, asm.RAX, asm.RSP)
-		asm.add_ri(a, asm.RAX, 4)
-		asm.mov_rm(a, asm.RAX, asm.RAX, 0)  // eax = 句柄（在栈上 +4 处）
-		gen_arr_push_value(c)               // 消费值，更新数组
-		asm.add_ri(a, asm.RSP, 4)           // 丢掉句柄槽
-		asm.push_r(a, asm.RAX)              // 句柄重新入栈
+		asm.push_r(a, asm.RAX)
+		gen_expr(c, ft, pgc.kid(e, i))
+		asm.mov_rr(a, asm.RCX, asm.RAX)
+		asm.pop_r(a, asm.RAX)
+		gen_arr_push_reg(c, asm.RCX)
 		i = i + 1
 	}
-	asm.pop_r(a, asm.RAX)
 }
 
-// eax = 数组句柄，rcx = 值：追加
-//
-// 布局：[len][cap][data...]；容量不足时先扩容。
-// 全程只用 ebx/esi/edi 与 eax/ecx/edx，且每步都从内存重读 len/cap，
-// 避免跨调用持有寄存器。
+// eax = 头地址，rcx = 值：追加。返回 eax = 头（不变）
 fn void gen_arr_push_reg(Ctx c, int valreg){
 	var a = c.a
 	var no_grow = asm.asm_label(a)
 
-	asm.mov_rr(a, asm.RBX, asm.RAX)              // rbx = arr
-	asm.mov_rm(a, asm.RDX, asm.RBX, ARR_LEN_OFF) // len
-	asm.mov_rm(a, asm.RDI, asm.RBX, ARR_CAP_OFF) // cap
+	asm.mov_rr(a, asm.RBX, asm.RAX)                // rbx = 头
+	asm.mov_rm(a, asm.RDX, asm.RBX, ARR_LEN_OFF)
+	asm.mov_rm(a, asm.RDI, asm.RBX, ARR_CAP_OFF)
 	asm.cmp_rr(a, asm.RDX, asm.RDI)
 	asm.jcc(a, asm.CC_L, no_grow, 0)
-
 	asm.push_r(a, valreg)
-	asm.push_r(a, asm.RBX)
 	asm.mov_rr(a, asm.RAX, asm.RBX)
 	gen_arr_grow(c)
-	asm.mov_rr(a, asm.RBX, asm.RAX)              // 扩容后新句柄
-	asm.pop_r(a, asm.RCX)                        // 旧句柄（丢弃）
 	asm.pop_r(a, valreg)
-	asm.mov_rr(a, asm.RAX, asm.RBX)
 
 	asm.asm_bind(a, no_grow)
 	asm.mov_rm(a, asm.RDX, asm.RBX, ARR_LEN_OFF)
-	asm.mov_rr(a, asm.RSI, asm.RDX)
-	asm.shl_ri(a, asm.RSI, 2)
-	asm.add_ri(a, asm.RSI, ARR_DATA_OFF)
-	asm.add_rr(a, asm.RSI, asm.RBX)
+	asm.mov_rm(a, asm.RSI, asm.RBX, ARR_PTR_OFF)
+	asm.mov_rr(a, asm.RDI, asm.RDX)
+	asm.shl_ri(a, asm.RDI, 2)
+	asm.add_rr(a, asm.RSI, asm.RDI)
 	asm.mov_mr(a, asm.RSI, 0, valreg)
 	asm.inc_r(a, asm.RDX)
 	asm.mov_mr(a, asm.RBX, ARR_LEN_OFF, asm.RDX)
 	asm.mov_rr(a, asm.RAX, asm.RBX)
 }
-// 栈顶是值，eax 是数组句柄；把值追加到末尾
-fn void gen_arr_push_value(Ctx c){
-	var a = c.a
-	// [esp] = value, eax = arr
-	asm.pop_r(a, asm.RCX)                   // rcx = value
-	asm.push_r(a, asm.RAX)                  // 保存 arr
-	asm.mov_rm(a, asm.RDX, asm.RAX, ARR_LEN_OFF)   // len
-	asm.mov_rm(a, asm.RDI, asm.RAX, ARR_CAP_OFF)   // cap
-	// 需要扩容？
-	var no_grow = asm.asm_label(a)
-	asm.cmp_rr(a, asm.RDX, asm.RDI)
-	asm.jcc(a, asm.CC_L, no_grow, 0)
-	gen_arr_grow(c)
-	asm.asm_bind(a, no_grow)
-	asm.pop_r(a, asm.RAX)                   // arr
-	asm.mov_rm(a, asm.RDX, asm.RAX, ARR_LEN_OFF)
-	// arr[len] = value
-	asm.mov_rr(a, asm.RSI, asm.RDX)
-	asm.shl_ri(a, asm.RSI, 2)
-	asm.add_ri(a, asm.RSI, ARR_DATA_OFF)
-	asm.add_rr(a, asm.RSI, asm.RAX)
-	asm.mov_mr(a, asm.RSI, 0, asm.RCX)
-	asm.inc_r(a, asm.RDX)
-	asm.mov_mr(a, asm.RAX, ARR_LEN_OFF, asm.RDX)
-}
 
-// eax = arr（会被破坏），扩容到 cap*2
+// eax = 头地址：扩容数据块并把新地址写回头。返回 eax = 头（不变）
 fn void gen_arr_grow(Ctx c){
 	var a = c.a
-	// 简化：直接分配一个新块并拷贝（不做倍增，够用即可）
-	// 新容量 = cap*2
-	asm.push_r(a, asm.RAX)
-	asm.mov_rm(a, asm.RCX, asm.RAX, ARR_CAP_OFF)
-	asm.shl_ri(a, asm.RCX, 1)
-	asm.mov_rr(a, asm.RDI, asm.RCX)          // newcap
-	// size = 8 + newcap*4
-	asm.mov_ri(a, asm.RSI, ARR_DATA_OFF)
-	asm.mov_rr(a, asm.RDX, asm.RCX)
-	asm.shl_ri(a, asm.RDX, 2)
-	asm.add_rr(a, asm.RSI, asm.RDX)
-	asm.mov_rr(a, asm.RAX, asm.RSI)
-	rt.rt_emit_alloc(a, c.img, c.rti)
-	// rax = new block；rcx 可能被破坏，重新取
-	asm.pop_r(a, asm.RBX)                    // rbx = old arr
-	asm.mov_rm(a, asm.RCX, asm.RBX, ARR_LEN_OFF)
-	asm.mov_mr(a, asm.RAX, ARR_LEN_OFF, asm.RCX)
+	var l = asm.asm_label(a)
+	var d = asm.asm_label(a)
+
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+
+	asm.mov_rr(a, asm.RBX, asm.RAX)
 	asm.mov_rm(a, asm.RCX, asm.RBX, ARR_CAP_OFF)
 	asm.shl_ri(a, asm.RCX, 1)
-	asm.mov_mr(a, asm.RAX, ARR_CAP_OFF, asm.RCX)
-	// 拷贝旧数据
-	asm.mov_rm(a, asm.RCX, asm.RBX, ARR_LEN_OFF)   // 计数
-	var lbl = asm.asm_label(a)
-	var done = asm.asm_label(a)
-	asm.mov_ri(a, asm.RSI, 0)
-	asm.asm_bind(a, lbl)
-	asm.cmp_rr(a, asm.RSI, asm.RCX)
-	asm.jcc(a, asm.CC_GE, done, 0)
-	asm.mov_rr(a, asm.RDX, asm.RSI)
-	asm.shl_ri(a, asm.RDX, 2)
-	asm.add_ri(a, asm.RDX, ARR_DATA_OFF)
-	asm.mov_rr(a, asm.RDI, asm.RDX)
-	asm.add_rr(a, asm.RDI, asm.RBX)
-	asm.mov_rm(a, asm.RDI, asm.RDI, 0)
-	asm.add_rr(a, asm.RDX, asm.RAX)
-	asm.mov_mr(a, asm.RDX, 0, asm.RDI)
-	asm.inc_r(a, asm.RSI)
-	asm.jmp_rel32(a, lbl, 0)
-	asm.asm_bind(a, done)
-}
+	asm.push_r(a, asm.RCX)
+	asm.mov_rr(a, asm.RAX, asm.RCX)
+	asm.shl_ri(a, asm.RAX, 2)
+	rt.rt_emit_alloc(a, c.img, c.rti)
+	asm.mov_rr(a, asm.RDI, asm.RAX)
 
+	asm.mov_rm(a, asm.RDX, asm.RBX, ARR_LEN_OFF)
+	asm.mov_rm(a, asm.RSI, asm.RBX, ARR_PTR_OFF)
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.asm_bind(a, l)
+	asm.cmp_rr(a, asm.RAX, asm.RDX)
+	asm.jcc(a, asm.CC_GE, d, 0)
+	asm.push_r(a, asm.RCX)
+	asm.mov_rr(a, asm.RCX, asm.RAX)
+	asm.shl_ri(a, asm.RCX, 2)
+	asm.add_rr(a, asm.RCX, asm.RSI)
+	asm.mov_rm(a, asm.RCX, asm.RCX, 0)
+	asm.push_r(a, asm.RDX)
+	asm.mov_rr(a, asm.RDX, asm.RAX)
+	asm.shl_ri(a, asm.RDX, 2)
+	asm.add_rr(a, asm.RDX, asm.RDI)
+	asm.mov_mr(a, asm.RDX, 0, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RCX)
+	asm.inc_r(a, asm.RAX)
+	asm.jmp_rel32(a, l, 0)
+
+	asm.asm_bind(a, d)
+	asm.pop_r(a, asm.RCX)
+	asm.mov_mr(a, asm.RBX, ARR_PTR_OFF, asm.RDI)
+	asm.mov_mr(a, asm.RBX, ARR_CAP_OFF, asm.RCX)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}
 // 把寄存器里的值归一成 0 或 1（非零 -> 1）
 fn void normalize01(Asm a, int reg){
 	var nz = asm.asm_label(a)

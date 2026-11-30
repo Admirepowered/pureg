@@ -130,13 +130,17 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
 已修复：抽出 `gen_struct_new` 递归构造。**新增复合类型字段时，
 必须同步检查 `Type.new()` 的初始化逻辑。**
 
-### TD-1 数组扩容后旧句柄失效（高风险）
+### TD-1 数组扩容后旧句柄失效（**已修复**）
 
 **现象**：`items.push(x)` 触发扩容时，`gen_arr_grow` 会 `HeapAlloc` 新块并
 把旧数据拷过去，返回新句柄。但调用方变量（如 `items`）仍指向**旧块**，
 后续所有读写都落到已废弃的内存上。
 
-**当前规避**：`ARR_INIT_CAP = 4096`。初始容量给足，正常使用不会触发扩容。
+**已修复**：改为「固定头 + 可搬移数据」。句柄指向永不移位的头
+`[len][cap][data_ptr]`，扩容只替换 `data_ptr`。
+验收：10000 元素跨多次扩容，读写全部正确。
+
+保留原始分析供参考：
 
 **为什么没修**：两个正经修法成本都高。
 
@@ -239,3 +243,5 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
 | [0005](AGENT/0005-nested-struct-field-push.md) | 本轮 | 嵌套结构体字段 push 崩溃定位 |
 | [0006](AGENT/0006-struct-field-init-and-stack-balance.md) | 本轮 | 结构体字段递归初始化 + substr 栈平衡 + writeBytes 压紧 |
 | [0007](AGENT/0007-bootstrap-loop-closed.md) | 本轮 | **自举闭环达成** + alloc/mov_rr/lea 三个编码陷阱 |
+| [0008](AGENT/0008-array-fixed-header-redesign.md) | 本轮 | TD-1 根治：数组改固定头 + 可搬移数据 |
+| [0009](AGENT/0009-three-stage-bootstrap.md) | 本轮 | 三级自举贯通；原生 fixpoint 待达成 |
