@@ -1,0 +1,17 @@
+struct S { public string[:] n }
+var sc: S = S.new()
+fn int find(string x){
+	var i = sc.n.len() - 1
+	while i >= 0 {
+		if sc.n[i].eq(x) { return i }
+		i = i - 1
+	}
+	return -1
+}
+fn void main(){
+	sc.n.push("aa")
+	sc.n.push("bb")
+	os.printInt(sc.n.len())
+	os.printInt(find("bb"))
+	os.printInt(find("zz"))
+}

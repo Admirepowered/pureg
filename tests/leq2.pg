@@ -1,0 +1,5 @@
+fn void main(){
+	os.printInt("aa".eq("aa"))
+	os.printInt("aa".eq("ab"))
+	os.printInt("".eq(""))
+}
