@@ -1,0 +1,12 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	pgc.lex("fn void main(){}")
+	os.printInt(pgc.ntoks)
+	var i = 0
+	while i < pgc.ntoks {
+		os.print(pgc.toks.items[i].text)
+		os.printInt(pgc.toks.items[i].kind)
+		i = i + 1
+	}
+}

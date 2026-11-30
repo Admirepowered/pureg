@@ -1,0 +1,23 @@
+import core.pgc
+fn void tp(int k){
+	var t = pgc.Tok.new()
+	t.kind = k
+	t.text = "x"
+	pgc.toks.items.push(t)
+}
+fn void main(){
+	pgc.ensure_keys()
+	var i = 0
+	while i < 20 {
+		tp(i * 10)
+		i = i + 1
+	}
+	os.printInt(pgc.toks.items.len())
+	var bad = 0
+	i = 0
+	while i < 20 {
+		if pgc.toks.items[i].kind != i * 10 { bad = bad + 1 }
+		i = i + 1
+	}
+	os.printInt(bad)
+}

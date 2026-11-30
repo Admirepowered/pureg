@@ -1,0 +1,12 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	pgc.lex("fn void main(){}")
+	pgc.tp = 1
+	os.print(pgc.cur_text())
+	os.printInt(pgc.tp)
+	var t = pgc.parse_type()
+	os.print(t)
+	os.printInt(pgc.tp)
+	os.print(pgc.cur_text())
+}

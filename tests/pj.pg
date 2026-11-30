@@ -1,0 +1,11 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	var t = pgc.Tok.new()
+	t.kind = 77
+	t.text = "abc"
+	pgc.toks.items.push(t)
+	os.printInt(pgc.toks.items.len())
+	os.printInt(pgc.toks.items[0].kind)
+	os.print(pgc.toks.items[0].text)
+}

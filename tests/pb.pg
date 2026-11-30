@@ -1,0 +1,8 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	pgc.lex("{}")
+	var b = pgc.parse_block()
+	os.printInt(1)
+	os.printInt(pgc.nkids(b))
+}

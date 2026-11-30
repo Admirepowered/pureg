@@ -1,0 +1,23 @@
+import core.pgc
+fn void tp(int k, string tx, int ln){
+	var t = pgc.Tok.new()
+	t.kind = k
+	t.text = tx
+	t.ival = 0
+	t.fval = 0.0
+	t.line = ln
+	pgc.toks.items.push(t)
+}
+fn void main(){
+	pgc.ensure_keys()
+	tp(6, "fn", 1)
+	tp(2, "void", 1)
+	tp(1, "main", 1)
+	os.printInt(pgc.toks.items.len())
+	var i = 0
+	while i < 3 {
+		os.printInt(pgc.toks.items[i].kind)
+		os.print(pgc.toks.items[i].text)
+		i = i + 1
+	}
+}

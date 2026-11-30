@@ -1145,16 +1145,20 @@ fn int build(string entry, string out_path){
 
 // mode: 32 或 64，决定生成的 PE 是 PE32 还是 PE32+
 fn int build_target(string entry, string out_path, int mode){
+	// 模式必须在 compile_program 之前就确定。
+	//
+	// compile_program 里的 lex/parse 会 push 大量结构体指针到数组，
+	// 而数组元素宽度取决于目标位数。如果此时模式还是默认的 32，
+	// 指针会被按 4 字节存，读回来就是垃圾
+	// （症状：token 的 kind 变成 587040 这种值，解析立刻报错）。
+	set_mode(mode)
+	rt.rt_set_mode(mode)
+	codegen.slot_set_mode(mode)
+
 	pgc.compile_program(entry)
 
 	var img = pe.pe_new_mode(mode)
 	var rti = rt.rt_imports(img)
-
-	// 必须先设模式，再算 .data 大小：rt_data_size() 依赖 RT_MODE
-	// （x64 的槽是 8 字节，需要更大的预留区）。
-	set_mode(mode)
-	rt.rt_set_mode(mode)
-	codegen.slot_set_mode(mode)
 
 	var zeros: int[:] = []
 	var z = 0
@@ -1358,13 +1362,17 @@ var ARR_INIT_CAP: int = 8
 // 新建空数组：eax = 头地址
 fn void gen_arr_new(Ctx c){
 	var a = c.a
-	asm.mov_ri(a, asm.RAX, arr_hdr_size())
+	var hs = 12
+	if asm.is64(a) { hs = 16 }
+	asm.mov_ri(a, asm.RAX, hs)
 	rt.rt_emit_alloc(a, c.img, c.rti)
 	// 头指针存数据槽，不用栈：alloc 内部有 push/pop，
 	// 一旦任何一处失衡，栈上暂存的头就会变成别的对象，
 	// 之后 [eax+8]=data 会写坏那块内存（症状：字符串第 8 字节变 08）。
 	asm.mov_ea_r(a, rt.rt_slot(rt.RT_SCRATCH3), asm.RAX)
-	asm.mov_ri(a, asm.RAX, ARR_INIT_CAP * elem_step())
+	var cap0 = ARR_INIT_CAP * 4
+	if asm.is64(a) { cap0 = ARR_INIT_CAP * 8 }
+	asm.mov_ri(a, asm.RAX, cap0)
 	rt.rt_emit_alloc(a, c.img, c.rti)
 	asm.mov_rr(a, asm.RCX, asm.RAX)
 	asm.mov_r_ea(a, asm.RAX, rt.rt_slot(rt.RT_SCRATCH3))
@@ -1406,7 +1414,7 @@ fn int elem_step(){
 
 // 写数组元素：base = 元素地址，src = 值寄存器
 fn void arr_store_elem(Asm a, int base, int src){
-	if is64b() {
+	if asm.is64(a) {
 		asm.mov_mr(a, base, 0, src)
 	} else {
 		asm.mov_mr32(a, base, 0, src)
@@ -1415,7 +1423,7 @@ fn void arr_store_elem(Asm a, int base, int src){
 
 // 读数组元素：dst = 目标，base = 元素地址
 fn void arr_load_elem(Asm a, int dst, int base){
-	if is64b() {
+	if asm.is64(a) {
 		asm.mov_rm(a, dst, base, 0)
 	} else {
 		asm.mov_rm32(a, dst, base, 0)
@@ -1424,7 +1432,7 @@ fn void arr_load_elem(Asm a, int dst, int base){
 
 // 元素索引 -> 字节偏移（结果留在 reg）
 fn void arr_index_scale(Asm a, int reg){
-	if is64b() {
+	if asm.is64(a) {
 		asm.shl_ri(a, reg, 3)
 	} else {
 		asm.shl_ri(a, reg, 2)

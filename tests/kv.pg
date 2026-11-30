@@ -1,0 +1,11 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	os.printInt(pgc.TOK_EOF)
+	os.printInt(pgc.TOK_ID)
+	os.printInt(pgc.TOK_INT)
+	os.printInt(pgc.TOK_FLOAT)
+	os.printInt(pgc.TOK_STR)
+	os.printInt(pgc.TOK_PUNCT)
+	os.printInt(pgc.TOK_KW)
+}
