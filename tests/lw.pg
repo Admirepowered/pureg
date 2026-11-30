@@ -1,0 +1,26 @@
+struct W {
+	public string name
+	public int kind
+}
+var items: W[:] = []
+fn void add(string n, int k){
+	var w = W.new()
+	w.name = n
+	w.kind = k
+	items.push(w)
+}
+fn int find(string n){
+	var i = 0
+	while i < items.len() {
+		if items[i].name == n { return i }
+		i = i + 1
+	}
+	return -1
+}
+fn void main(){
+	add("aa", 1)
+	add("bb", 2)
+	os.printInt(items.len())
+	os.printInt(find("bb"))
+	os.printInt(find("zz"))
+}

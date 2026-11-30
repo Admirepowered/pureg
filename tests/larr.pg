@@ -1,0 +1,16 @@
+struct P {
+	public int x
+	public int y
+}
+fn void main(){
+	var arr: int[:] = []
+	arr.push(11)
+	arr.push(22)
+	os.printInt(arr.len())
+	os.printInt(arr[1])
+	var p = P.new()
+	p.x = 7
+	p.y = 9
+	os.printInt(p.x)
+	os.printInt(p.y)
+}

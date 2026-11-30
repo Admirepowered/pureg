@@ -324,6 +324,65 @@ fn void lgen_expr(LCtx c, pgc.Node e){
 		lgen_un(c, e)
 		return
 	}
+	if k == pgc.N_INDEX {
+		// 数组下标：先算头，再算下标
+		var ixMark = lslot_mark()
+		var vH = lslot_add("$ixH")
+		lgen_expr(c, pgc.node_kid(e, 0))
+		asm.mov_mr(a, asm.RBP, vH, asm.RAX)
+		lgen_expr(c, pgc.node_kid(e, 1))
+		asm.mov_rr(a, asm.RCX, asm.RAX)
+		asm.mov_rm(a, asm.RAX, asm.RBP, vH)
+		lgen_arr_elem_addr(c)
+		asm.mov_rm(a, asm.RAX, asm.RAX, 0)
+		lslot_release(ixMark)
+		return
+	}
+	if k == pgc.N_FIELDACC {
+		lgen_expr(c, pgc.node_kid(e, 0))
+		var fo = lfield_off(pgc.node_kid(e, 0).tname, e.sval)
+		asm.mov_rm(a, asm.RAX, asm.RAX, fo)
+		return
+	}
+	if k == pgc.N_ARRLIT {
+		// 数组字面量：先建空数组，再逐个 push
+		var alMark = lslot_mark()
+		var alA = lslot_add("$alA")
+		lgen_arr_new(c)
+		asm.mov_mr(a, asm.RBP, alA, asm.RAX)
+		var j = 0
+		while j < pgc.nkids(e) {
+			lgen_expr(c, pgc.node_kid(e, j))
+			asm.push_r(a, asm.RAX)
+			asm.mov_rm(a, asm.RAX, asm.RBP, alA)
+			asm.mov_rm(a, asm.RCX, asm.RSP, 0)
+			// 内联 push：扩容 + 写入
+			asm.mov_rr(a, asm.RBX, asm.RAX)
+			asm.mov_rm32(a, asm.RDX, asm.RBX, LARR_LEN_OFF)
+			asm.mov_rm32(a, asm.R8, asm.RBX, LARR_CAP_OFF)
+			asm.cmp_rr(a, asm.RDX, asm.R8)
+			var ag = asm.asm_label(a)
+			asm.jcc(a, asm.CC_L, ag, 0)
+			lgen_arr_grow(c)
+			asm.mov_mr(a, asm.RBP, alA, asm.RAX)
+			asm.asm_bind(a, ag)
+			asm.mov_rm(a, asm.RBX, asm.RBP, alA)
+			asm.mov_rm32(a, asm.RDX, asm.RBX, LARR_LEN_OFF)
+			asm.mov_rm(a, asm.R8, asm.RBX, LARR_PTR_OFF)
+			asm.mov_rr(a, asm.RAX, asm.RDX)
+			asm.shl_ri(a, asm.RAX, 3)
+			asm.add_rr(a, asm.R8, asm.RAX)
+			asm.mov_rm(a, asm.RCX, asm.RSP, 0)
+			asm.mov_mr(a, asm.R8, 0, asm.RCX)
+			asm.inc_r(a, asm.RDX)
+			asm.mov_mr32(a, asm.RBX, LARR_LEN_OFF, asm.RDX)
+			asm.add_ri(a, asm.RSP, 8)
+			j = j + 1
+		}
+		asm.mov_rm(a, asm.RAX, asm.RBP, alA)
+		lslot_release(alMark)
+		return
+	}
 	if k == pgc.N_CALL {
 		lgen_call(c, e)
 		return
@@ -733,6 +792,55 @@ fn void lgen_call(LCtx c, pgc.Node e){
 		}
 	}
 
+	// Type.new()
+	if pgc.node_kind(callee) == pgc.N_FIELDACC && callee.sval == "new" {
+		var tn = pgc.node_kid(callee, 0).sval
+		if pgc.struct_exists(tn) {
+			var nf = pgc.struct_field_count(tn)
+			if nf < 1 { nf = 1 }
+			asm.mov_ri(a, asm.RAX, nf * 8 + 8)
+			lrt.lrt_emit_alloc(a)
+			return
+		}
+		// 数组：T[:].new() 不常见，按空数组处理
+		lgen_arr_new(c)
+		return
+	}
+	// 数组方法
+	if pgc.node_kind(callee) == pgc.N_FIELDACC && argc == 1 && callee.sval == "push" {
+		var pMark = lslot_mark()
+		var pA = lslot_add("$pushA")
+		var pV = lslot_add("$pushV")
+		lgen_expr(c, pgc.node_kid(callee, 0))
+		asm.mov_mr(a, asm.RBP, pA, asm.RAX)
+		lgen_expr(c, pgc.node_kid(e, 1))
+		asm.mov_mr(a, asm.RBP, pV, asm.RAX)
+		// 必要时扩容
+		asm.mov_rm(a, asm.RBX, asm.RBP, pA)
+		asm.mov_rm32(a, asm.RCX, asm.RBX, LARR_LEN_OFF)
+		asm.mov_rm32(a, asm.RDX, asm.RBX, LARR_CAP_OFF)
+		asm.cmp_rr(a, asm.RCX, asm.RDX)
+		var pg = asm.asm_label(a)
+		asm.jcc(a, asm.CC_L, pg, 0)
+		asm.mov_rr(a, asm.RAX, asm.RBX)
+		lgen_arr_grow(c)
+		asm.mov_mr(a, asm.RBP, pA, asm.RAX)
+		asm.asm_bind(a, pg)
+		// 写入
+		asm.mov_rm(a, asm.RBX, asm.RBP, pA)
+		asm.mov_rm32(a, asm.RCX, asm.RBX, LARR_LEN_OFF)
+		asm.mov_rm(a, asm.RDX, asm.RBX, LARR_PTR_OFF)
+		asm.mov_rr(a, asm.R8, asm.RCX)
+		asm.shl_ri(a, asm.R8, 3)
+		asm.add_rr(a, asm.RDX, asm.R8)
+		asm.mov_rm(a, asm.RSI, asm.RBP, pV)
+		asm.mov_mr(a, asm.RDX, 0, asm.RSI)
+		asm.inc_r(a, asm.RCX)
+		asm.mov_mr32(a, asm.RBX, LARR_LEN_OFF, asm.RCX)
+		asm.mov_rr(a, asm.RAX, asm.RBX)
+		lslot_release(pMark)
+		return
+	}
 	// 内置方法：string.len / arr.len 等都按「首字节起扫到 NUL 或读取头」
 	if pgc.node_kind(callee) == pgc.N_FIELDACC {
 		var recv = pgc.node_kid(callee, 0)
@@ -928,8 +1036,11 @@ fn void lgen_call(LCtx c, pgc.Node e){
 		}
 		if mm == "len" && argc == 0 {
 			lgen_expr(c, recv)
-			// 数组与字符串都按「数到 NUL」处理（数组元素是 int，
-			// 但本后端目前只用于字符串场景，先统一成字符串语义）
+			// 数组读头的 len 字段；字符串才数到 NUL
+			if pgc.is_arr(recv.tname) {
+				asm.mov_rm32(a, asm.RAX, asm.RAX, LARR_LEN_OFF)
+				return
+			}
 			asm.mov_rr(a, asm.RSI, asm.RAX)
 			asm.mov_ri(a, asm.RCX, 0)
 			var ll = asm.asm_label(a)
@@ -1043,6 +1154,40 @@ fn void lgen_stmt(LCtx c, pgc.Node s){
 	}
 	if k == pgc.N_ASSIGN {
 		var lhs = pgc.node_kid(s, 0)
+		// 字段赋值：先算基址，再算右值
+		if pgc.node_kind(lhs) == pgc.N_FIELDACC {
+			var faMark = lslot_mark()
+			var faB = lslot_add("$faB")
+			lgen_expr(c, pgc.node_kid(lhs, 0))
+			asm.mov_mr(a, asm.RBP, faB, asm.RAX)
+			lgen_expr(c, pgc.node_kid(s, 1))
+			asm.mov_rr(a, asm.RCX, asm.RAX)
+			asm.mov_rm(a, asm.RAX, asm.RBP, faB)
+			var ffo = lfield_off(pgc.node_kid(lhs, 0).tname, lhs.sval)
+			asm.mov_mr(a, asm.RAX, ffo, asm.RCX)
+			lslot_release(faMark)
+			return
+		}
+		// 下标赋值
+		if pgc.node_kind(lhs) == pgc.N_INDEX {
+			var iaMark = lslot_mark()
+			var iaH = lslot_add("$iaH")
+			var iaI = lslot_add("$iaI")
+			lgen_expr(c, pgc.node_kid(lhs, 0))
+			asm.mov_mr(a, asm.RBP, iaH, asm.RAX)
+			lgen_expr(c, pgc.node_kid(lhs, 1))
+			asm.mov_mr(a, asm.RBP, iaI, asm.RAX)
+			lgen_expr(c, pgc.node_kid(s, 1))
+			asm.mov_rr(a, asm.RCX, asm.RAX)
+			asm.mov_rm(a, asm.RAX, asm.RBP, iaH)
+			asm.mov_rm(a, asm.RDX, asm.RBP, iaI)
+			asm.mov_rm(a, asm.RAX, asm.RAX, LARR_PTR_OFF)
+			asm.shl_ri(a, asm.RDX, 3)
+			asm.add_rr(a, asm.RAX, asm.RDX)
+			asm.mov_mr(a, asm.RAX, 0, asm.RCX)
+			lslot_release(iaMark)
+			return
+		}
 		lgen_expr(c, pgc.node_kid(s, 1))
 		if pgc.node_kind(lhs) == pgc.N_IDENT {
 			var off = lslot_find(lhs.sval)
@@ -1122,6 +1267,21 @@ fn void lgen_stmt(LCtx c, pgc.Node s){
 // ------------------------------------------------------------------
 // 函数体
 // ------------------------------------------------------------------
+// 本函数可用帧大小（lslot_add 不能越过它）
+var LFRAME_LIMIT: int = 0
+
+// 统计一段 AST 里的 N_LET 个数，用于估算帧大小
+fn int lcount_vars(pgc.Node nd){
+	var n = 0
+	if pgc.node_kind(nd) == pgc.N_LET { n = 1 }
+	var i = 0
+	while i < pgc.nkids(nd) {
+		n = n + lcount_vars(pgc.node_kid(nd, i))
+		i = i + 1
+	}
+	return n
+}
+
 fn void lgen_function(LCtx c, pgc.Node fnode, string mod){
 	var a = c.a
 	var body = pgc.node_kid(fnode, pgc.nkids(fnode) - 1)
@@ -1147,9 +1307,14 @@ fn void lgen_function(LCtx c, pgc.Node fnode, string mod){
 		i = i + 1
 	}
 
-	// 帧：按实际槽数 + 余量，16 对齐
-	var frame = (LNEXT_OFF + 64 + 15) & 0xFFFFFFF0
+	// 帧大小必须覆盖「本函数所有局部变量 + 表达式求值用的临时槽」。
+	// 表达式求值会不断 lslot_add，如果只按参数个数预留，
+	// 这些临时槽会写到帧外，踩到调用者的栈。
+	// 统计本函数体里的 var 声明数，再乘一个足够宽裕的系数。
+	var nvar = lcount_vars(body) + np + 8
+	var frame = (nvar * 8 * 4 + 512 + 15) & 0xFFFFFFF0
 	asm.sub_ri(a, asm.RSP, frame)
+	LFRAME_LIMIT = frame
 
 	lgen_block(c, body)
 
@@ -1227,12 +1392,11 @@ fn int linux_build(string entry, string out_path){
 		pi = pi + 1
 	}
 
-	// 4) 入口桩
-	// 入口桩：位置必须记下来 —— 字符串池在前，入口点不是段首
+	// 4) 入口桩：保存 argc/argv，并记下入口点位置
 	img.entry_rva = elf.ELF_TEXT_RVA + asm.asm_len(a)
 	lgen_entry(c)
 
-	// 5) 全局初始化
+	// 5) 全局初始化（必须在 call main 之前执行）
 	mi = 0
 	while mi < pgc.mods.items.len() {
 		var mg2 = pgc.mods.items[mi]
@@ -1248,7 +1412,11 @@ fn int linux_build(string entry, string out_path){
 		mi = mi + 1
 	}
 
-	// 6) 函数体
+	// 6) 入口尾：call main + exit(0)
+	//    必须放在函数体之前 —— 否则入口桩执行完会顺序掉进第一个函数体
+	lgen_entry_tail(c)
+
+	// 7) 函数体（只靠 call 进入）
 	mi = 0
 	while mi < pgc.mods.items.len() {
 		var m4 = pgc.mods.items[mi]
@@ -1266,12 +1434,14 @@ fn int linux_build(string entry, string out_path){
 	asm.asm_finish(a)
 	img.text = a.buf
 
-	// .data 补足到全局区之后，也要覆盖运行时缓冲
-	// （接收缓冲在 LRT_RECVBUF，大小 LRT_RECVBUF_SIZE；
-	//   不覆盖它会让 recv 的 syscall 拿到越界地址，返回 -EFAULT）
+	// .data 必须覆盖：全局区 + 运行时槽 + 网络接收缓冲。
+	// 布局偏移是「相对 .data 起点」的绝对值（lrt_slot 不再翻倍），
+	// 所以取所有用到的最大偏移 + 余量。
 	var need = LGLOBAL_BASE + LGLOB_SYMS.len() * 8 + 64
-	var rt_need = lrt.LRT_RECVBUF + lrt.LRT_RECVBUF_SIZE + 64
-	if rt_need > need { need = rt_need }
+	var bufEnd = lrt.LRT_RECVBUF + lrt.LRT_RECVBUF_SIZE + 64
+	if bufEnd > need { need = bufEnd }
+	var sockEnd = lrt.LRT_ARGV + 8192
+	if sockEnd > need { need = sockEnd }
 	while img.data.len() < need {
 		img.data.push(0)
 	}
@@ -1279,6 +1449,31 @@ fn int linux_build(string entry, string out_path){
 	var out = elf.elf_build(img)
 	os.writeBytes(out_path, out)
 	return out.len()
+}
+
+// 入口尾：call main 然后 exit(0)
+fn void lgen_entry_tail(LCtx c){
+	var a = c.a
+	var main_mod = ""
+	var mi = 0
+	while mi < pgc.mods.items.len() {
+		var m = pgc.mods.items[mi]
+		var k = 0
+		while k < pgc.nkids(m.ast) {
+			var d = pgc.node_kid(m.ast, k)
+			if pgc.node_kind(d) == pgc.N_FUNC && d.sval == "main" { main_mod = m.name }
+			k = k + 1
+		}
+		mi = mi + 1
+	}
+	var lbl_main = lfn_label(main_mod, "main")
+	if lbl_main >= 0 {
+		asm.call_rel32(a, lbl_main, 0)
+	}
+	// 直接 exit，不要 ret：入口桩没有返回地址可弹
+	asm.mov_ri(a, asm.RDI, 0)
+	lrt.lrt_emit_exit(a)
+	// exit 不返回，这里之后是函数体，只有 call 才进入
 }
 
 fn void lcollect_strings(pgc.Node d){
@@ -1309,6 +1504,11 @@ fn void lgen_entry(LCtx c){
 	asm.add_ri(a, asm.RAX, 8)
 	asm.mov_ea_r(a, lrt.lrt_slot(lrt.LRT_ARGV), asm.RAX)
 
+	// 建立栈帧：全局初始化与 main 调用前都会用到 [rbp-...] 局部槽
+	asm.push_r(a, asm.RBP)
+	asm.mov_rr(a, asm.RBP, asm.RSP)
+	asm.sub_ri(a, asm.RSP, 4096)
+
 	// 找 main
 	var main_mod = ""
 	var mi = 0
@@ -1325,11 +1525,140 @@ fn void lgen_entry(LCtx c){
 		mi = mi + 1
 	}
 
-	var lbl_main = lfn_label(main_mod, "main")
-	if lbl_main >= 0 {
-		asm.call_rel32(a, lbl_main, 0)
+	// call main 与 exit 由 lgen_entry_tail 在全局初始化之后发出
+}
+// ==================================================================
+// 数组与结构体
+//
+// 布局与 Windows 后端完全一致（这样同一份 AST 两边都能处理）：
+//   数组头 [len:4][cap:4][ptr:8]，x64 下 16 字节
+//   元素 8 字节（装指针/整数都够）
+//   结构体：字段一律 8 字节，new 时分配 nfields*8+8
+// ==================================================================
+
+var LARR_LEN_OFF: int = 0
+var LARR_CAP_OFF: int = 4
+var LARR_PTR_OFF: int = 8
+var LARR_HDR: int = 16
+var LARR_INIT_CAP: int = 8
+
+// 空数组：分配头 + 初始数据区，len=0、cap=8
+fn void lgen_arr_new(LCtx c){
+	var a = c.a
+	// lrt_emit_alloc 会把 rbx/rsi 等当临时用，所以头指针必须放栈上
+	asm.push_r(a, asm.RBX)
+	asm.mov_ri(a, asm.RAX, LARR_HDR)
+	lrt.lrt_emit_alloc(a)
+	asm.push_r(a, asm.RAX)                       // 栈: 头
+	asm.mov_ri(a, asm.RAX, LARR_INIT_CAP * 8)
+	lrt.lrt_emit_alloc(a)
+	// rax = 数据区，取回头
+	asm.mov_rm(a, asm.RBX, asm.RSP, 0)
+	asm.mov_mr(a, asm.RBX, LARR_PTR_OFF, asm.RAX)
+	asm.mov_ri(a, asm.RCX, 0)
+	asm.mov_mr32(a, asm.RBX, LARR_LEN_OFF, asm.RCX)
+	asm.mov_ri(a, asm.RCX, LARR_INIT_CAP)
+	asm.mov_mr32(a, asm.RBX, LARR_CAP_OFF, asm.RCX)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.add_ri(a, asm.RSP, 8)
+	asm.pop_r(a, asm.RBX)
+}
+
+// 数组增长：cap*2，拷贝旧元素
+fn void lgen_arr_grow(LCtx c){
+	var a = c.a
+	var loop = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+	asm.mov_rr(a, asm.RBX, asm.RAX)              // rbx = 头
+	// 新数据区
+	asm.mov_rm32(a, asm.RCX, asm.RBX, LARR_CAP_OFF)
+	asm.shl_ri(a, asm.RCX, 1)
+	asm.push_r(a, asm.RCX)                       // 保存 newcap
+	asm.mov_rr(a, asm.RAX, asm.RCX)
+	asm.shl_ri(a, asm.RAX, 3)
+	lrt.lrt_emit_alloc(a)
+	asm.mov_rr(a, asm.RDI, asm.RAX)              // rdi = 新数据
+	// 拷贝
+	asm.mov_rm(a, asm.RSI, asm.RBX, LARR_PTR_OFF)
+	asm.mov_ri(a, asm.RCX, 0)
+	asm.asm_bind(a, loop)
+	asm.mov_rm32(a, asm.RDX, asm.RBX, LARR_LEN_OFF)
+	asm.cmp_rr(a, asm.RCX, asm.RDX)
+	asm.jcc(a, asm.CC_GE, done, 0)
+	asm.mov_rr(a, asm.RAX, asm.RSI)
+	asm.mov_rr(a, asm.RDX, asm.RCX)
+	asm.shl_ri(a, asm.RDX, 3)
+	asm.add_rr(a, asm.RAX, asm.RDX)
+	asm.mov_rm(a, asm.RAX, asm.RAX, 0)
+	asm.mov_rr(a, asm.RDX, asm.RDI)
+	asm.mov_rr(a, asm.R8, asm.RCX)
+	asm.shl_ri(a, asm.R8, 3)
+	asm.add_rr(a, asm.RDX, asm.R8)
+	asm.mov_mr(a, asm.RDX, 0, asm.RAX)
+	asm.inc_r(a, asm.RCX)
+	asm.jmp_rel32(a, loop, 0)
+	asm.asm_bind(a, done)
+	asm.pop_r(a, asm.RCX)
+	asm.mov_mr(a, asm.RBX, LARR_PTR_OFF, asm.RDI)
+	asm.mov_mr32(a, asm.RBX, LARR_CAP_OFF, asm.RCX)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// push：in rax = 数组头, rsi = 值；返回 rax = 头
+fn void lgen_arr_push(LCtx c){
+	var a = c.a
+	var noGrow = asm.asm_label(a)
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+	asm.mov_rr(a, asm.RSI, asm.RCX)              // rsi = 值
+	asm.mov_rm32(a, asm.RDX, asm.RBX, LARR_LEN_OFF)
+	asm.mov_rm32(a, asm.R8, asm.RBX, LARR_CAP_OFF)
+	asm.cmp_rr(a, asm.RDX, asm.R8)
+	asm.jcc(a, asm.CC_L, noGrow, 0)
+	asm.mov_rr(a, asm.RCX, asm.RSI)              // 保护值
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	lgen_arr_grow(c)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+	asm.mov_rr(a, asm.RSI, asm.RCX)
+	asm.asm_bind(a, noGrow)
+	asm.mov_rm32(a, asm.RDX, asm.RBX, LARR_LEN_OFF)
+	asm.mov_rm(a, asm.R8, asm.RBX, LARR_PTR_OFF)
+	asm.mov_rr(a, asm.RAX, asm.RDX)
+	asm.shl_ri(a, asm.RAX, 3)
+	asm.add_rr(a, asm.R8, asm.RAX)
+	asm.mov_mr(a, asm.R8, 0, asm.RSI)
+	asm.inc_r(a, asm.RDX)
+	asm.mov_mr32(a, asm.RBX, LARR_LEN_OFF, asm.RDX)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// 数组元素地址：in rax=头, rcx=下标；out rax=元素地址
+fn void lgen_arr_elem_addr(LCtx c){
+	var a = c.a
+	asm.mov_rm(a, asm.RAX, asm.RAX, LARR_PTR_OFF)
+	asm.mov_rr(a, asm.RDX, asm.RCX)
+	asm.shl_ri(a, asm.RDX, 3)
+	asm.add_rr(a, asm.RAX, asm.RDX)
+}
+
+// 结构体字段偏移：统一 8 字节/字段
+fn int lfield_off(string ty, string field){
+	var sp = pgc.struct_lookup(ty)
+	var i = 0
+	var off = 0
+	while i < sp.fnames.items.len() {
+		if sp.fnames.items[i] == field { return off }
+		off = off + 8
+		i = i + 1
 	}
-	// exit(0)
-	asm.mov_ri(a, asm.RDI, 0)
-	lrt.lrt_emit_exit(a)
+	return 0
 }

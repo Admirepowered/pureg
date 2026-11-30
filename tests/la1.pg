@@ -1,0 +1,4 @@
+fn void main(){
+	var arr: int[:] = []
+	os.printInt(arr.len())
+}

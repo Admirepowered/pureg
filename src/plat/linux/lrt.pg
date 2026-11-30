@@ -82,9 +82,14 @@ var LRT_HEAP: int = 0       // 堆游标槽（.data 内偏移 8）
 var LRT_HEAP_END: int = 16  // 堆结束槽（.data 内偏移 16）
 
 fn void lrt_emit_alloc(Asm a){
-	// rbx = size（保存，后面要用）
+	// mmap 会用 rdi/rsi/rdx/r10/r8/r9 全部参数寄存器，
+	// 这些对调用方来说是「可能被破坏」的，但我们的代码生成
+	// 在调用点之后还会用 rdi/rcx 等做临时，所以全部压栈保护。
 	asm.push_r(a, asm.RBX)
 	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RCX)
 	asm.mov_rr(a, asm.RBX, asm.RAX)
 
 	// 首次调用：mmap 64MB
@@ -119,6 +124,9 @@ fn void lrt_emit_alloc(Asm a){
 	asm.and_ri(a, asm.RSI, -16)
 	asm.mov_ea_r(a, lrt_slot(LRT_HEAP), asm.RSI)
 
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RDI)
 	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }

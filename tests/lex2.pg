@@ -1,0 +1,6 @@
+struct S { public int v }
+fn void main(){
+	var s = S.new()
+	s.v = 7
+	os.printInt(s.v)
+}

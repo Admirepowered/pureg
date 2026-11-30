@@ -1,0 +1,13 @@
+struct W {
+	public string name
+	public int kind
+}
+fn void main(){
+	var items: W[:] = []
+	var w = W.new()
+	w.name = "aa"
+	w.kind = 1
+	items.push(w)
+	os.printInt(items.len())
+	os.printInt(items[0].kind)
+}
