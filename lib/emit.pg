@@ -376,10 +376,11 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				return
 			}
 			if callee.sval == "at" && argc == 1 {
+				// 接收者存数据槽，不用栈：索引表达式可能含调用
 				gen_expr(c, ft, rcv)
-				asm.push_r(a, asm.RAX)
+				asm.mov_ea_r(a, rt.rt_slot(rt.RT_SCRATCH2), asm.RAX)
 				gen_expr(c, ft, pgc.kid(e, 1))
-				asm.pop_r(a, asm.RCX)
+				asm.mov_r_ea(a, asm.RCX, rt.rt_slot(rt.RT_SCRATCH2))
 				asm.add_rr(a, asm.RAX, asm.RCX)
 				asm.mov_bai_deref(a)
 				return
@@ -1160,10 +1161,10 @@ fn void gen_arr_push_reg(Ctx c, int valreg){
 	asm.cmp_rr(a, asm.RDX, asm.RDI)
 	asm.jcc(a, asm.CC_L, no_grow, 0)
 	// 值先存进专用数据槽，避免依赖栈平衡（栈上暂存曾导致扩容后数据错位）
-	asm.mov_ea_r(a, rt.rt_slot(RT_SCRATCH), valreg)
+	asm.mov_ea_r(a, rt.rt_slot(rt.RT_SCRATCH), valreg)
 	asm.mov_rr(a, asm.RAX, asm.RBX)
 	gen_arr_grow(c)
-	asm.mov_r_ea(a, valreg, rt.rt_slot(RT_SCRATCH))
+	asm.mov_r_ea(a, valreg, rt.rt_slot(rt.RT_SCRATCH))
 
 	asm.asm_bind(a, no_grow)
 	asm.mov_rm(a, asm.RDX, asm.RBX, ARR_LEN_OFF)

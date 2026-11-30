@@ -45,7 +45,7 @@ var RT_STDERR: int = 4        // dword  hStdErr
 var RT_HEAP: int = 8          // dword  hHeap
 var RT_WRITTEN: int = 12      // dword  WriteFile 的 lpNumberOfBytesWritten
 var RT_NUMBUF: int = 16       // 24 字节整数转字符串缓冲，占用 [16, 40)
-var RT_DATA_SIZE: int = 256    // 覆盖所有槽（最高 RT_SCRATCH=76）
+var RT_DATA_SIZE: int = 256    // 覆盖所有槽（最高 RT_SCRATCH2=80）
 
 fn int rt_slot(int off){
 	return pe.IMAGE_BASE + pe.DATA_RVA + off
@@ -279,6 +279,7 @@ var RT_TMP3: int = 64
 var RT_TMP4: int = 68
 var RT_TMP5: int = 72
 var RT_SCRATCH: int = 76      // 通用暂存（避免栈暂存）
+var RT_SCRATCH2: int = 80     // 数组 push 的接收者暂存
 
 // eax = index，返回 argv[index]（C 字符串指针）
 fn void rt_emit_arg(Asm a, PeImage p, RtImports r){

@@ -75,11 +75,21 @@ pwsh build.ps1 -Test      # 完整构建 + fixpoint + 测试
 原因：后端生成 `mov [0x401000], eax` 这类绝对寻址指令，`.data` 地址必须
 在代码生成期就确定。如果把节顺序改成 `.data` 依赖代码长度，就形成循环依赖。
 
-### 2.5 跨模块常量必须显式 import
+### 2.5 跨模块常量必须写 `mod.NAME`（**已踩坑两次**）
 
-`lib/rt.pg` 引用 `lib/emit.pg` 的 `ARR_DATA_OFF` 而没 `import emit`，
-解析成 0 且**不报错**，导致「句柄+8」全变成「句柄+0」。
-跨模块引用常量前必须确认 import；否则静默变 0。
+`lib/rt.pg` 引用 `lib/emit.pg` 的 `ARR_DATA_OFF` 而没 import → 解析成 0。
+`lib/emit.pg` 引用 `lib/rt.pg` 的 `RT_SCRATCH` 而漏写 `rt.` 前缀 → 解析成 0，
+导致 `rt_slot(0)` 命中 `RT_STDOUT`，每次数组扩容都把 stdout 句柄写成 cap 值，
+表现为「程序能跑但什么都不打印」。
+
+**规则：跨模块引用任何全局常量/变量必须写 `mod.NAME`。**
+裸名找不到时**静默变 0 且不报错**，是本项目最难查的一类 bug。
+
+全库自查：
+```powershell
+Select-String -Path lib\*.pg -Pattern '\bRT_[A-Z0-9_]+' |
+  Where-Object { $_.Line -notmatch 'rt\.RT_' }
+```
 
 ### 2.6 `mov_rr` 第二参数是寄存器号，不是立即数
 
@@ -245,3 +255,4 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
 | [0007](AGENT/0007-bootstrap-loop-closed.md) | 本轮 | **自举闭环达成** + alloc/mov_rr/lea 三个编码陷阱 |
 | [0008](AGENT/0008-array-fixed-header-redesign.md) | 本轮 | TD-1 根治：数组改固定头 + 可搬移数据 |
 | [0009](AGENT/0009-three-stage-bootstrap.md) | 本轮 | 三级自举贯通；原生 fixpoint 待达成 |
+| [0010](AGENT/0010-cross-module-constant-silent-zero.md) | 本轮 | **跨模块常量裸名静默变 0**（stdout 被写成 cap）+ .data 节从未分配 |
