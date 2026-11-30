@@ -1,0 +1,12 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.scope_push()
+	pgc.scope_add("a", "int", 1, 1)
+	pgc.scope_add("b", "int", 0, 1)
+	os.printInt(pgc.sc.names.items.len())
+	os.printInt(pgc.sc.mut.len())
+	os.printInt(pgc.sc.types.len())
+	var si = pgc.scope_find("b")
+	os.printInt(si)
+	os.printInt(pgc.sc.mut[si])
+}

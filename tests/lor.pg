@@ -1,0 +1,9 @@
+fn void main(){
+	var a = "-h"
+	if a == "-h" || a == "--help" { os.printInt(1) }
+	if a == "x" || a == "y" { os.printInt(2) } else { os.printInt(3) }
+	var b = false
+	var c = true
+	if b || c { os.printInt(4) }
+	if b && c { os.printInt(5) } else { os.printInt(6) }
+}

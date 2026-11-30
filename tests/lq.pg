@@ -1,0 +1,5 @@
+fn void main(){
+	var s = "#include \"x.h\"\n"
+	os.printInt(s.len())
+	os.print(s)
+}

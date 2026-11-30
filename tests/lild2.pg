@@ -1,0 +1,8 @@
+import plat.linux.emit_linux
+fn void main(){
+	os.printInt(pgc.loaded.items.len())
+	pgc.loaded.items.push("aa")
+	os.printInt(pgc.loaded.items.len())
+	os.printInt(pgc.is_loaded("aa"))
+	os.printInt(pgc.is_loaded("cc"))
+}

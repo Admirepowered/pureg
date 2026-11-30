@@ -1,0 +1,53 @@
+fn void main(){
+	ar v1 = 1
+	ar v2 = 2
+	ar v3 = 3
+	ar v4 = 4
+	ar v5 = 5
+	ar v6 = 6
+	ar v7 = 7
+	ar v8 = 8
+	ar v9 = 9
+	ar v10 = 10
+	ar v11 = 11
+	ar v12 = 12
+	ar v13 = 13
+	ar v14 = 14
+	ar v15 = 15
+	ar v16 = 16
+	ar v17 = 17
+	ar v18 = 18
+	ar v19 = 19
+	ar v20 = 20
+	ar v21 = 21
+	ar v22 = 22
+	ar v23 = 23
+	ar v24 = 24
+	ar v25 = 25
+	ar v26 = 26
+	ar v27 = 27
+	ar v28 = 28
+	ar v29 = 29
+	ar v30 = 30
+	ar v31 = 31
+	ar v32 = 32
+	ar v33 = 33
+	ar v34 = 34
+	ar v35 = 35
+	ar v36 = 36
+	ar v37 = 37
+	ar v38 = 38
+	ar v39 = 39
+	ar v40 = 40
+	ar v41 = 41
+	ar v42 = 42
+	ar v43 = 43
+	ar v44 = 44
+	ar v45 = 45
+	ar v46 = 46
+	ar v47 = 47
+	ar v48 = 48
+	ar v49 = 49
+	ar v50 = 50
+	os.printInt(v50)
+}

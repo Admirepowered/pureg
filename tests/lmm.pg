@@ -1,0 +1,28 @@
+import plat.linux.emit_linux
+fn void usage(){
+	os.eprint("u")
+	os.exit(1)
+}
+fn void main(){
+	var argc = os.argc()
+	var out_path = ""
+	var src = ""
+	var i = 1
+	while i < argc {
+		var a = os.arg(i)
+		if a == "-o" {
+			i = i + 1
+			if i >= argc { usage() }
+			out_path = os.arg(i)
+		} else if a == "-h" {
+			usage()
+		} else if src.len() == 0 {
+			src = a
+		} else {
+			usage()
+		}
+		i = i + 1
+	}
+	os.print(src)
+	os.print(out_path)
+}

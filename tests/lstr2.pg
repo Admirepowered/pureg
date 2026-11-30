@@ -1,0 +1,4 @@
+fn void main(){
+	var s = "import public fn let var if else while break continue return true false void int float string bool struct import public fn let var if else while break continue return true false void int float string bool struct import public fn let var if else while break continue return true false void int float string bool struct import public fn let var if else while break continue return true false void int float string bool struct import public fn let var if else while break continue return true false void int float string bool struct import public fn let var if else while break continue return true false void int float string bool struct import public fn let var if else while break continue return true false void int float string bool struct import public fn let var if else while break continue return true false void int float string bool struct "
+	os.printInt(s.len())
+}

@@ -2595,7 +2595,10 @@ fn void check_assign(Node s){
 	if lhs.kind == N_IDENT {
 		lt = check_expr(lhs, "")
 		var si = scope_find(lhs.sval)
-		if si >= 0 && sc.mut[si] == 0 {
+		// si 必须同时落在 names 与 mut 两个数组里 ——
+		// 只检查 si >= 0 不够：scope_push/restore 期间两数组长度
+		// 可能不同步，越界读 mut[si] 会拿到垃圾值。
+		if si >= 0 && si < sc.names.items.len() && si < sc.mut.len() && sc.mut[si] == 0 {
 			die_at(s.line, "'" + lhs.sval + "' is a 'let' binding and cannot be assigned")
 		}
 	} else if lhs.kind == N_FIELDACC {
