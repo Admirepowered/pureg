@@ -399,6 +399,12 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				gen_expr(c, ft, rcv)
 				return
 			}
+			if callee.sval == "upper" && argc == 0 {
+				gen_expr(c, ft, rcv)
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				rt.rt_emit_upper(a, c.img, c.rti)
+				return
+			}
 			if callee.sval == "trim" && argc == 0 {
 				gen_expr(c, ft, rcv)
 				asm.mov_rr(a, asm.RDI, asm.RAX)

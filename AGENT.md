@@ -75,6 +75,21 @@ pwsh build.ps1 -Test      # 完整构建 + fixpoint + 测试
 原因：后端生成 `mov [0x401000], eax` 这类绝对寻址指令，`.data` 地址必须
 在代码生成期就确定。如果把节顺序改成 `.data` 依赖代码长度，就形成循环依赖。
 
+### 2.5 跨模块常量必须显式 import
+
+`lib/rt.pg` 引用 `lib/emit.pg` 的 `ARR_DATA_OFF` 而没 `import emit`，
+解析成 0 且**不报错**，导致「句柄+8」全变成「句柄+0」。
+跨模块引用常量前必须确认 import；否则静默变 0。
+
+### 2.6 `mov_rr` 第二参数是寄存器号，不是立即数
+
+```pureg
+asm.mov_rr(a, asm.RDI, 0)     // 错：0 == RAX，生成 mov edi,eax
+asm.mov_ri(a, asm.RDI, 0)     // 对
+```
+
+`lea` 取地址、`mov_rm` 读值，也不能混用。
+
 ### 3. Phase B 的寄存器约定
 
 - 函数调用：cdecl（调用方清栈）
@@ -89,6 +104,12 @@ pwsh build.ps1 -Test      # 完整构建 + fixpoint + 测试
 `.text` 布局必须是 `[常量池][入口桩][函数体...]`，入口桩末尾是
 `call main; mov eax,0; call ExitProcess`，绝不能顺延执行到函数体，
 否则函数体的 `ret` 会弹出加载器没压过的地址。
+
+### 4.5 每个 `emit_*` 运行时片段必须栈平衡
+
+`rt_emit_substr` 曾压 4 个寄存器只弹 2 个。单独用看不出问题，
+嵌进 `arr.push(sub(...))` 时立刻崩溃（因为 push 需要在栈上暂存句柄）。
+写这类片段时把 push/pop 成对列出来核对。
 
 ### 5. 全局变量必须在 `.data` 里显式分配槽位
 
@@ -217,3 +238,4 @@ pwsh build.ps1 -Test      # 完整构建 + fixpoint + 测试
 | [0004](AGENT/0004-known-issues-and-tech-debt.md) | 本轮 | 数组扩容技术债登记 + 栈大小 + 自举进度 |
 | [0005](AGENT/0005-nested-struct-field-push.md) | 本轮 | 嵌套结构体字段 push 崩溃定位 |
 | [0006](AGENT/0006-struct-field-init-and-stack-balance.md) | 本轮 | 结构体字段递归初始化 + substr 栈平衡 + writeBytes 压紧 |
+| [0007](AGENT/0007-bootstrap-loop-closed.md) | 本轮 | **自举闭环达成** + alloc/mov_rr/lea 三个编码陷阱 |
