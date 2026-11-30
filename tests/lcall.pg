@@ -1,0 +1,4 @@
+fn int f(){ return 5 }
+fn void main(){
+	os.printInt(f())
+}

@@ -78,7 +78,7 @@ fn void lrt_emit_write(Asm a){
 //   in: rax = size
 //   out: rax = ptr
 // ------------------------------------------------------------------
-var LRT_HEAP: int = 0       // 堆游标槽（.data 内偏移 8）
+var LRT_HEAP: int = 8       // 堆游标槽（.data 内偏移 8）
 var LRT_HEAP_END: int = 16  // 堆结束槽（.data 内偏移 16）
 
 fn void lrt_emit_alloc(Asm a){
@@ -116,9 +116,8 @@ fn void lrt_emit_alloc(Asm a){
 	asm.mov_r_ea(a, asm.RSI, lrt_slot(LRT_HEAP))
 
 	asm.asm_bind(a, lbl_have)
-	// rax = 游标；游标 += size（对齐到 16）
+	// rax = 游标（返回给调用方）；游标 += size，向上对齐到 16
 	asm.mov_rr(a, asm.RAX, asm.RSI)
-	asm.mov_rr(a, asm.RSI, asm.RSI)
 	asm.add_rr(a, asm.RSI, asm.RBX)
 	asm.add_ri(a, asm.RSI, 15)
 	asm.and_ri(a, asm.RSI, -16)

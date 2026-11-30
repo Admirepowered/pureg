@@ -1,0 +1,5 @@
+var g: int[:] = []
+fn void main(){
+	g.push(5)
+	os.printInt(g.len())
+}

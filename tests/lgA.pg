@@ -1,0 +1,13 @@
+struct W {
+	public int aa
+	public int bb
+}
+var g: W[:] = []
+fn void main(){
+	var w = W.new()
+	w.aa = 111
+	w.bb = 222
+	g.push(w)
+	os.printInt(g[0].aa)
+	os.printInt(g[0].bb)
+}

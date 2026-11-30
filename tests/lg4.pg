@@ -1,0 +1,13 @@
+var g: int[:] = []
+fn void add(int v){
+	g.push(v)
+}
+fn int get(int i){
+	return g[i]
+}
+fn void main(){
+	add(11)
+	add(22)
+	os.printInt(g.len())
+	os.printInt(get(1))
+}

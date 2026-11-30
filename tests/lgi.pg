@@ -1,0 +1,5 @@
+var g: int = 0
+fn void main(){
+	g = 42
+	os.printInt(g)
+}

@@ -1,0 +1,17 @@
+struct W {
+	public string name
+	public int kind
+}
+var g: W[:] = []
+fn void add(string n, int k){
+	var w = W.new()
+	w.name = n
+	w.kind = k
+	g.push(w)
+}
+fn void main(){
+	add("aa", 1)
+	os.printInt(g.len())
+	os.print(g[0].name)
+	os.printInt(g[0].kind)
+}

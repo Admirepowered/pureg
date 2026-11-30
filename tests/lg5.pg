@@ -1,0 +1,19 @@
+struct W {
+	public string name
+}
+var g: W[:] = []
+fn int find(string n){
+	var i = 0
+	while i < g.len() {
+		os.printInt(i)
+		if g[i].name == n { return i }
+		i = i + 1
+	}
+	return -1
+}
+fn void main(){
+	var w = W.new()
+	w.name = "bb"
+	g.push(w)
+	os.printInt(find("bb"))
+}

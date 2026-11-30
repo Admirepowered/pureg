@@ -1,0 +1,9 @@
+import plat.linux.emit_linux
+struct W {
+	public string name
+	public int kind
+}
+fn void main(){
+	os.printInt(emit_linux.lfield_off("W", "name"))
+	os.printInt(emit_linux.lfield_off("W", "kind"))
+}

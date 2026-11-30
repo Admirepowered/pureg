@@ -1,0 +1,12 @@
+struct W {
+	public string name
+}
+fn void add(string n){
+	var w = W.new()
+	w.name = n
+	os.printInt(1)
+	os.print(w.name)
+}
+fn void main(){
+	add("aa")
+}

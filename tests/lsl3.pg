@@ -1,0 +1,14 @@
+import plat.linux.emit_linux
+struct W {
+	public string name
+	public int kind
+}
+fn void main(){
+	os.printInt(pgc.mods.items.len())
+	os.printInt(pgc.structs.items.len())
+	var i = 0
+	while i < pgc.structs.items.len() {
+		os.print(pgc.structs.items[i].name)
+		i = i + 1
+	}
+}

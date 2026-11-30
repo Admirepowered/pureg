@@ -115,6 +115,16 @@ fn int lpool_add(string s){
 }
 
 // 池内序号 -> 目标代码里的绝对地址
+// 只查找，不新增（代码生成阶段的字符串必须已在池里）
+fn int lpool_find(string s){
+	var i = 0
+	while i < LPoolStrs.len() {
+		if LPoolStrs[i].eq(s) { return i }
+		i = i + 1
+	}
+	return -1
+}
+
 fn int lpool_addr(LCtx c, int id){
 	return elf.elf_imgbase(64) + elf.ELF_TEXT_RVA + c.pool_base + LPoolOffs[id]
 }
@@ -142,9 +152,11 @@ struct LSlotList {
 var LSLOTS: LSlotList = LSlotList.new()
 var LNEXT_OFF: int = 0
 
+// 槽偏移的唯一公式：第 k 个槽（k 从 0 起）占 [rbp-(k+1)*8]。
+// LNEXT_OFF 恒等于「已分配槽数 * 8」，release 与 add 因此严格互逆。
 fn void lslot_reset(){
 	LSLOTS = LSlotList.new()
-	LNEXT_OFF = 8
+	LNEXT_OFF = 0
 }
 
 fn int lslot_add(string name){
@@ -167,7 +179,7 @@ fn void lslot_release(int mark){
 	while LSLOTS.items.len() > mark {
 		LSLOTS.items.truncate(LSLOTS.items.len() - 1)
 	}
-	LNEXT_OFF = 8 + LSLOTS.items.len() * 8
+	LNEXT_OFF = LSLOTS.items.len() * 8
 }
 
 fn int lslot_find(string name){
@@ -212,10 +224,37 @@ fn int lglob_find(string sym){
 	return -1
 }
 
+// 全局符号查找。
+// 注册时用的是 pgc.node_csym_of(mod, name)（形如 g_模块_变量），
+// 而代码里写的是裸名，所以要按「当前模块」拼出来再查；
+// 跨模块写 mod.name 时直接用那个模块名。
+var LCUR_MOD: string = ""
+
+fn int lglob_lookup(string name){
+	var i = 0
+	// 1) 当前模块
+	var sym = pgc.node_csym_of(LCUR_MOD, name)
+	while i < LGLOB_SYMS.len() {
+		if LGLOB_SYMS[i] == sym { return LGLOBS[i] }
+		i = i + 1
+	}
+	// 2) 裸名兜底（也允许 mod.name 的写法直接命中）
+	i = 0
+	while i < LGLOB_SYMS.len() {
+		if LGLOB_SYMS[i] == name { return LGLOBS[i] }
+		i = i + 1
+	}
+	return -1
+}
+
 fn int lglobal_addr(string sym){
-	var off = lglob_find(sym)
+	var off = lglob_lookup(sym)
 	if off < 0 { return 0 }
 	return elf.elf_imgbase(64) + elf.ELF_DATA_RVA + off
+}
+
+fn bool lglob_has(string name){
+	return lglob_lookup(name) >= 0
 }
 
 // ------------------------------------------------------------------
@@ -299,7 +338,11 @@ fn void lgen_expr(LCtx c, pgc.Node e){
 		return
 	}
 	if k == pgc.N_STR {
-		var id = lpool_add(e.sval)
+		// 池在代码生成前已经写完，这里只能查、不能新增 ——
+		// 新增会让池实际内容超出先前记录的入口点偏移，
+		// 入口点就会落在字符串数据中间。
+		var id = lpool_find(e.sval)
+		if id < 0 { id = 0 }
 		asm.mov_ri(a, asm.RAX, lpool_addr(c, id))
 		return
 	}
@@ -309,7 +352,7 @@ fn void lgen_expr(LCtx c, pgc.Node e){
 			asm.mov_rm(a, asm.RAX, asm.RBP, off)
 			return
 		}
-		if lglob_find(e.sval) >= 0 {
+		if lglob_has(e.sval) {
 			asm.mov_r_ea(a, asm.RAX, lglobal_addr(e.sval))
 			return
 		}
@@ -339,9 +382,17 @@ fn void lgen_expr(LCtx c, pgc.Node e){
 		return
 	}
 	if k == pgc.N_FIELDACC {
+		var fbMark = lslot_mark()
+		var fbV = lslot_add("$fldB")
 		lgen_expr(c, pgc.node_kid(e, 0))
-		var fo = lfield_off(pgc.node_kid(e, 0).tname, e.sval)
+		asm.mov_mr(a, asm.RBP, fbV, asm.RAX)
+		var base2 = pgc.node_kid(e, 0)
+		var bty = base2.tname
+		if pgc.node_kind(base2) == pgc.N_INDEX { bty = lelem_ty(bty) }
+		var fo = lfield_off(bty, e.sval)
+		asm.mov_rm(a, asm.RAX, asm.RBP, fbV)
 		asm.mov_rm(a, asm.RAX, asm.RAX, fo)
+		lslot_release(fbMark)
 		return
 	}
 	if k == pgc.N_ARRLIT {
@@ -395,7 +446,7 @@ fn void lgen_bin(LCtx c, pgc.Node e){
 	var op = e.sval
 
 	// 字符串比较：== / != 走逐字节比较，不能按整数比指针
-	if e.tname == "bool" && (op == "==" || op == "!=") {
+	if (op == "==" || op == "!=") && pgc.node_kid(e, 0).tname == "string" {
 		if pgc.node_kid(e, 0).tname == "string" {
 			var sMark = lslot_mark()
 			var sA = lslot_add("$binA")
@@ -1072,17 +1123,17 @@ fn void lgen_call(LCtx c, pgc.Node e){
 		return
 	}
 
-	// 实参压栈
+	// 实参依次求值并压栈：arg1 先压，所以它在栈底。
+	// 装寄存器时要从高地址往低读：arg_i 在 [rsp + (argc-1-i)*8]。
 	var i = 1
 	while i <= argc {
 		lgen_expr(c, pgc.node_kid(e, i))
 		asm.push_r(a, asm.RAX)
 		i = i + 1
 	}
-	// 装寄存器：arg1 在栈顶
 	var ri = 0
 	while ri < argc && ri < 6 {
-		asm.mov_rm(a, lsysv_arg_reg(ri), asm.RSP, ri * 8)
+		asm.mov_rm(a, lsysv_arg_reg(ri), asm.RSP, (argc - 1 - ri) * 8)
 		ri = ri + 1
 	}
 	asm.call_rel32(a, lbl, 0)
@@ -1195,7 +1246,7 @@ fn void lgen_stmt(LCtx c, pgc.Node s){
 				asm.mov_mr(a, asm.RBP, off, asm.RAX)
 				return
 			}
-			if lglob_find(lhs.sval) >= 0 {
+			if lglob_has(lhs.sval) {
 				asm.mov_ea_r(a, lglobal_addr(lhs.sval), asm.RAX)
 				return
 			}
@@ -1288,6 +1339,7 @@ fn void lgen_function(LCtx c, pgc.Node fnode, string mod){
 
 	lslot_reset()
 	c.cur_mod = mod
+	LCUR_MOD = mod
 
 	var lbl = lfn_label(mod, fnode.sval)
 	if lbl >= 0 { asm.asm_bind(a, lbl) }
@@ -1307,12 +1359,14 @@ fn void lgen_function(LCtx c, pgc.Node fnode, string mod){
 		i = i + 1
 	}
 
-	// 帧大小必须覆盖「本函数所有局部变量 + 表达式求值用的临时槽」。
-	// 表达式求值会不断 lslot_add，如果只按参数个数预留，
-	// 这些临时槽会写到帧外，踩到调用者的栈。
-	// 统计本函数体里的 var 声明数，再乘一个足够宽裕的系数。
-	var nvar = lcount_vars(body) + np + 8
-	var frame = (nvar * 8 * 4 + 512 + 15) & 0xFFFFFFF0
+	// 帧大小固定 16KB。
+	//
+	// 表达式求值（尤其嵌套的字段/下标访问）会不断 lslot_add，
+	// 数量在编译期难以精确预估；按 var 数估算一旦偏小，
+	// 临时槽就会写到帧外踩掉调用者的栈 —— 症状是
+	// 「简单语句正常，一遇到 a[i].f 这种组合就崩」。
+	// 固定给足空间，代价只是每个函数多占一点栈。
+	var frame = 16384
 	asm.sub_ri(a, asm.RSP, frame)
 	LFRAME_LIMIT = frame
 
@@ -1397,6 +1451,9 @@ fn int linux_build(string entry, string out_path){
 	lgen_entry(c)
 
 	// 5) 全局初始化（必须在 call main 之前执行）
+	//    这里复用入口桩的帧：槽位从函数级空间里独立分配，
+	//    不能用 lslot_reset 之外的函数槽，否则与 main 的槽撞车。
+	lslot_reset()
 	mi = 0
 	while mi < pgc.mods.items.len() {
 		var mg2 = pgc.mods.items[mi]
@@ -1656,9 +1713,16 @@ fn int lfield_off(string ty, string field){
 	var i = 0
 	var off = 0
 	while i < sp.fnames.items.len() {
-		if sp.fnames.items[i] == field { return off }
+		// 必须用 .eq —— 直接用 == 在部分后端里会退化成指针比较，
+		// 于是只有第一个字段能匹配，其余全部落到末尾返回 0。
+		if sp.fnames.items[i].eq(field) { return off }
 		off = off + 8
 		i = i + 1
 	}
 	return 0
+}
+// 从数组类型 T[:] 取出元素类型 T
+fn string lelem_ty(string arrTy){
+	if !pgc.is_arr(arrTy) { return arrTy }
+	return arrTy.sub(0, arrTy.len() - 3)
 }

@@ -1,0 +1,16 @@
+struct W {
+	public string s
+	public int n
+}
+var g: W[:] = []
+fn void add(string a, int b){
+	var w = W.new()
+	w.s = a
+	w.n = b
+	g.push(w)
+}
+fn void main(){
+	add("xyz", 9)
+	os.print(g[0].s)
+	os.printInt(g[0].n)
+}

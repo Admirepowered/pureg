@@ -1,0 +1,7 @@
+struct W {
+	public string name
+	public int kind
+}
+fn void main(){
+	os.printInt(pgc.struct_field_count("W"))
+}

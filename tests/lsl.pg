@@ -1,0 +1,11 @@
+import plat.linux.emit_linux
+struct W {
+	public string name
+	public int kind
+}
+fn void main(){
+	var sp = pgc.struct_lookup("W")
+	os.print(sp.name)
+	os.printInt(sp.fnames.items.len())
+	os.printInt(pgc.struct_field_count("W"))
+}

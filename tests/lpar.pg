@@ -1,0 +1,7 @@
+fn void f(string a, int b){
+	os.print(a)
+	os.printInt(b)
+}
+fn void main(){
+	f("xyz", 9)
+}
