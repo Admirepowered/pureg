@@ -1,0 +1,5 @@
+import plat.linux.emit_linux
+fn void main(){
+	var n = emit_linux.linux_build("tests/lin2.pg", "build/lin2.elf")
+	os.printInt(n)
+}

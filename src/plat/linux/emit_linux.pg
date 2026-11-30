@@ -743,7 +743,8 @@ fn int linux_build(string entry, string out_path){
 	}
 
 	// 4) 入口桩
-	// 入口桩
+	// 入口桩：位置必须记下来 —— 字符串池在前，入口点不是段首
+	img.entry_rva = elf.ELF_TEXT_RVA + asm.asm_len(a)
 	lgen_entry(c)
 
 	// 5) 全局初始化
