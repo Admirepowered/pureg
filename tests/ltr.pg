@@ -1,0 +1,9 @@
+fn void main(){
+	var a: string[:] = []
+	a.push("x")
+	a.push("y")
+	a.push("z")
+	a.truncate(1)
+	os.printInt(a.len())
+	os.print(a[0])
+}

@@ -1,0 +1,21 @@
+struct SL { public string[:] items }
+var sc: SL = SL.new()
+fn int find(string nm){
+	var i = sc.items.len() - 1
+	while i >= 0 {
+		if sc.items[i].eq(nm) { return i }
+		i = i - 1
+	}
+	return -1
+}
+fn void main(){
+	var k = 0
+	while k < 200 {
+		sc.items.push("v" + k.str())
+		k = k + 1
+	}
+	os.printInt(sc.items.len())
+	os.printInt(find("v199"))
+	os.printInt(find("zzz"))
+	os.printInt(find("v0"))
+}

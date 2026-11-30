@@ -92,7 +92,7 @@ fn void lrt_emit_alloc(Asm a){
 	asm.push_r(a, asm.RCX)
 	asm.mov_rr(a, asm.RBX, asm.RAX)
 
-	// 首次调用：mmap 64MB
+	// 首次调用：mmap 512MB
 	var lbl_have = asm.asm_label(a)
 	asm.mov_r_ea(a, asm.RSI, lrt_slot(LRT_HEAP))
 	asm.test_rr(a, asm.RSI, asm.RSI)
@@ -101,7 +101,7 @@ fn void lrt_emit_alloc(Asm a){
 	// mmap(NULL, 64MB, PROT_READ|WRITE, MAP_PRIVATE|ANON, -1, 0)
 	asm.mov_ri(a, asm.RAX, SYS_MMAP)
 	asm.mov_ri(a, asm.RDI, 0)
-	asm.mov_ri(a, asm.RSI, 0x4000000)              // 64MB
+	asm.mov_ri(a, asm.RSI, 0x20000000)             // 512MB：自举要反复解析上万行源码
 	asm.mov_ri(a, asm.RDX, PROT_READ + PROT_WRITE)
 	asm.mov_ri(a, asm.R10, MAP_PRIVATE + MAP_ANONYMOUS)
 	asm.mov_ri(a, asm.R8, -1)
@@ -111,7 +111,7 @@ fn void lrt_emit_alloc(Asm a){
 	// 存游标与结束位置
 	asm.mov_ea_r(a, lrt_slot(LRT_HEAP), asm.RAX)
 	asm.mov_rr(a, asm.RSI, asm.RAX)
-	asm.add_ri(a, asm.RSI, 0x4000000)
+	asm.add_ri(a, asm.RSI, 0x20000000)
 	asm.mov_ea_r(a, lrt_slot(LRT_HEAP_END), asm.RSI)
 	asm.mov_r_ea(a, asm.RSI, lrt_slot(LRT_HEAP))
 

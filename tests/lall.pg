@@ -1,0 +1,7 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.compile_program("tests/lst2.pg")
+	os.printInt(pgc.structs.items.len())
+	os.printInt(pgc.fns.items.len())
+	os.printInt(pgc.ntoks)
+}

@@ -1302,6 +1302,66 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				lgen_trim(c, asm.RAX)
 				return
 			}
+		if mm == "pushChar" && argc == 1 {
+			// sb 追加一个字节（与数组 push 相同，元素按 8 字节槽存）
+			var pcMark = lslot_mark()
+			var vpcA = lslot_add("$pcA")
+			lgen_expr(c, recv)
+			asm.mov_mr(a, asm.RBP, vpcA, asm.RAX)
+			lgen_expr(c, pgc.node_kid(e, 1))
+			asm.mov_rr(a, asm.RCX, asm.RAX)
+			asm.mov_rm(a, asm.RAX, asm.RBP, vpcA)
+			// 需要扩容就扩
+			asm.mov_rr(a, asm.RBX, asm.RAX)
+			asm.mov_rm32(a, asm.RDX, asm.RBX, LARR_LEN_OFF)
+			asm.mov_rm32(a, asm.R8, asm.RBX, LARR_CAP_OFF)
+			asm.cmp_rr(a, asm.RDX, asm.R8)
+			var pcG = asm.asm_label(a)
+			asm.jcc(a, asm.CC_L, pcG, 0)
+			asm.push_r(a, asm.RCX)
+			lgen_arr_grow(c)
+			asm.pop_r(a, asm.RCX)
+			asm.mov_rr(a, asm.RBX, asm.RAX)
+			asm.asm_bind(a, pcG)
+			asm.mov_rm32(a, asm.RDX, asm.RBX, LARR_LEN_OFF)
+			asm.mov_rm(a, asm.R8, asm.RBX, LARR_PTR_OFF)
+			asm.mov_rr(a, asm.RAX, asm.RDX)
+			asm.shl_ri(a, asm.RAX, 3)
+			asm.add_rr(a, asm.R8, asm.RAX)
+			asm.mov_mr(a, asm.R8, 0, asm.RCX)
+			asm.inc_r(a, asm.RDX)
+			asm.mov_mr32(a, asm.RBX, LARR_LEN_OFF, asm.RDX)
+			asm.mov_rr(a, asm.RAX, asm.RBX)
+			lslot_release(pcMark)
+			return
+		}
+		if mm == "truncate" && argc == 1 {
+			// 数组截断：只改头里的 len 字段，不释放内存
+			var trMark = lslot_mark()
+			var vtA = lslot_add("$trA")
+			lgen_expr(c, recv)
+			asm.mov_mr(a, asm.RBP, vtA, asm.RAX)
+			lgen_expr(c, pgc.node_kid(e, 1))
+			asm.mov_rr(a, asm.RCX, asm.RAX)
+			asm.mov_rm(a, asm.RAX, asm.RBP, vtA)
+			// 不允许超过当前长度
+			asm.mov_rm32(a, asm.RDX, asm.RAX, LARR_LEN_OFF)
+			var trOk = asm.asm_label(a)
+			asm.cmp_rr(a, asm.RCX, asm.RDX)
+			asm.jcc(a, asm.CC_LE, trOk, 0)
+			asm.mov_rr(a, asm.RCX, asm.RDX)
+			asm.asm_bind(a, trOk)
+			// 不允许负数
+			var trPos = asm.asm_label(a)
+			asm.cmp_ri(a, asm.RCX, 0)
+			asm.jcc(a, asm.CC_GE, trPos, 0)
+			asm.mov_ri(a, asm.RCX, 0)
+			asm.asm_bind(a, trPos)
+			asm.mov_mr32(a, asm.RAX, LARR_LEN_OFF, asm.RCX)
+			asm.mov_rr(a, asm.RAX, asm.RCX)
+			lslot_release(trMark)
+			return
+		}
 		if mm == "toInt" && argc == 0 {
 			// 字符串转整数：可选负号 + 十进制，遇到非数字停止
 			var tiMark = lslot_mark()
