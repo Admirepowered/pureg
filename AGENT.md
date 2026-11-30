@@ -109,6 +109,17 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
   高位寄存器 `r8-r15` 的字节形式在 32 位下不存在，`mov [mem], r8`
   只能选 `al/cl/dl/bl`，用错会静默写错字节。
 
+### 3.5 栈帧大小必须按函数实际局部槽数分配
+
+`gen_function` 曾写死 `sub esp, 256`（64 槽）。而 `slot_add` 是**函数级作用域且不重用槽位**，
+每个 `var`（含嵌套 if 块内的）各占 4 字节。
+
+`gen_expr` 有 89 个 var = 356 字节 → 局部槽 `[ebp-356]` 落在 `esp` 之下，
+被后续 `call` 压入的返回地址覆盖。**症状不是崩溃，而是「生成的代码随机丢几条指令」。**
+
+现已改为 `count_local_vars(fnode) + 8`，并设 1280 槽（5 KB）保底。
+新增 `gen_*` 函数时不需要手动维护帧大小。
+
 ### 4. 入口桩不能"掉"进函数体
 
 `.text` 布局必须是 `[常量池][入口桩][函数体...]`，入口桩末尾是
@@ -256,3 +267,4 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
 | [0008](AGENT/0008-array-fixed-header-redesign.md) | 本轮 | TD-1 根治：数组改固定头 + 可搬移数据 |
 | [0009](AGENT/0009-three-stage-bootstrap.md) | 本轮 | 三级自举贯通；原生 fixpoint 待达成 |
 | [0010](AGENT/0010-cross-module-constant-silent-zero.md) | 本轮 | **跨模块常量裸名静默变 0**（stdout 被写成 cap）+ .data 节从未分配 |
+| [0011](AGENT/0011-fixed-stack-frame-overflow.md) | 本轮 | 栈帧固定 256 字节导致局部槽溢出 |

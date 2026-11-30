@@ -853,11 +853,17 @@ fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
 		i = i + 1
 	}
 
-	// 按实际槽位数预留：slot 从 ebp-4 开始每 4 字节一个
-	// 这里先扫一遍语句得到槽位数（gen_block 时才知道），
-	// 简化做法：留一个保守但有限的帧，并在生成后按需扩大。
-	// 采用 64 槽 = 256 字节，足够本子集使用。
-	asm.sub_ri(a, asm.RSP, 256)
+	// 帧大小必须覆盖这个函数里所有局部槽（slot_add 是函数级作用域，
+	// 每个 var/参数各占一个 4 字节槽，不重用）。以前固定 256 字节，
+	// gen_expr 需要 89 个槽(356 字节)、gen_index 67 个，直接溢出到 ebp 附近，
+	// 覆盖了参数和返回地址 —— 表现为生成的代码随机丢几条指令。
+	// 先预扫 AST 统计 var 声明数，再按需分配（含余量）。
+	// 每个 var/参数各占一个 4 字节槽且不重用；gen_expr 有 89 个 var(356B)、
+	// gen_index 67 个、gen_function 65 个。取「AST 统计值」与「5KB 保底」的较大者，
+	// 既能覆盖大函数，也不至于让深递归的栈过早耗尽。
+	var nslots = count_local_vars(fnode) + 8
+	if nslots < 1280 { nslots = 1280 }
+	asm.sub_ri(a, asm.RSP, nslots * 4)
 
 	gen_block(c, ft, body)
 
@@ -1268,4 +1274,29 @@ fn void gen_struct_new(Ctx c, string tn){
 		}
 		fi = fi + 1
 	}
+}
+
+// 统计函数里所有 var 声明（含嵌套块）+ 参数个数。
+// gen_function 用它决定栈帧大小：slot_add 是函数级作用域且不重用槽，
+// 固定 256 字节在 gen_expr(89 个槽) 这类大函数上会溢出。
+fn int count_local_vars(pgc.Node fnode){
+	var n = pgc.nkids(fnode)
+	var total = 0
+	var i = 0
+	while i < n {
+		total = total + count_vars_in(pgc.kid(fnode, i))
+		i = i + 1
+	}
+	return total
+}
+
+fn int count_vars_in(pgc.Node nd){
+	var total = 0
+	if nd.kind == pgc.N_LET { total = total + 1 }
+	var i = 0
+	while i < pgc.nkids(nd) {
+		total = total + count_vars_in(pgc.kid(nd, i))
+		i = i + 1
+	}
+	return total
 }
