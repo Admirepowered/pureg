@@ -1,0 +1,4 @@
+fn void main(){
+	var s = os.readFile("tests/u1.pg")
+	os.printInt(s.len())
+}

@@ -1,0 +1,21 @@
+import core.pgc
+import arch.emit
+fn void main(){
+	pgc.compile_program("tests/t2.pg")
+	var m = pgc.mods.items[0]
+	var i = 0
+	while i < pgc.nkids(m.ast) {
+		var d = pgc.kid(m.ast, i)
+		if d.kind == pgc.N_FUNC {
+			var body = pgc.kid(d, pgc.nkids(d) - 1)
+			var st = pgc.kid(body, 0)
+			var call = pgc.kid(st, 0)
+			if pgc.nkids(call) > 1 {
+				var a = pgc.kid(call, 1)
+				os.printInt(a.kind)
+				os.eprint("tname=[" + a.tname + "]")
+			}
+		}
+		i = i + 1
+	}
+}

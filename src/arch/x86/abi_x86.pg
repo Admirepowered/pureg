@@ -1,0 +1,47 @@
+// ===================================================================
+// arch/x86.regs — 32 位目标专有定义
+//
+// 只放「只有 x86 才成立」的东西：
+//   - 寄存器编号表（编号本身与 x64 共享前 8 个，但语义不同）
+//   - 调用约定（cdecl，参数压栈）
+//   - 数据宽度常量
+//
+// 编码器本体在 arch/asm.pg，通过 asm.mode 选择用哪套约定。
+// ===================================================================
+
+// 目标位数
+var BITS: int = 32
+
+// 通用寄存器编号（x86 只有 8 个，eax..edi）
+var EAX: int = 0
+var ECX: int = 1
+var EDX: int = 2
+var EBX: int = 3
+var ESP: int = 4
+var EBP: int = 5
+var ESI: int = 6
+var EDI: int = 7
+
+// 指针宽度 / 栈槽宽度
+var PTR_SIZE: int = 4
+var SLOT_SIZE: int = 4
+
+// 栈对齐要求：x86 的 stdcall 不强制 16 字节对齐
+var STACK_ALIGN: int = 4
+
+// 影空间：x86 没有 shadow space
+var SHADOW_SPACE: int = 0
+
+// PE 目标
+var MACHINE: int = 0x014C          // IMAGE_FILE_MACHINE_I386
+var OPT_MAGIC: int = 0x010B        // PE32
+var IMAGE_BASE: int = 0x400000
+
+// 调用约定：参数从右往左压栈，被调方或调用方清栈
+fn int arg_reg(int idx){
+	return -1                       // 无寄存器传参
+}
+
+fn bool needs_rex(){
+	return false
+}

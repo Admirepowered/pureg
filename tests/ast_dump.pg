@@ -1,0 +1,11 @@
+import pgc
+fn void main(){
+	pgc.compile_program("tests/t2.pg")
+	var m = pgc.mods.items[0]
+	var i = 0
+	while i < pgc.nkids(m.ast) {
+		var d = pgc.kid(m.ast, i)
+		os.printInt(d.kind)
+		i = i + 1
+	}
+}

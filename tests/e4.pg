@@ -1,0 +1,5 @@
+fn void main(){
+	var a = [1,2,3]
+	os.writeBytes("build\eb2.bin", a)
+	os.exit(a.len() * 10)
+}

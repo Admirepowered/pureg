@@ -12,12 +12,14 @@
 //   pg <目录>              在该目录找 main.pg
 //   pg -o out.exe <源文件> 指定输出名
 //   pg -I DIR             追加 import 搜索目录
+//   pg --target=x86       强制生成 32 位 exe（默认与编译器自身位数一致）
+//   pg --target=x64       强制生成 64 位 exe
 //
 // import 依赖由前端沿 import 语句递归加载，模型同源文件系统。
 // 标准库在 src/，示例在 examples/。
 // ===================================================================
 
-import emit
+import core.emit
 
 fn void usage(){
 	os.eprint("pg <-> PureG compiler (x86-32, no external toolchain)")
@@ -25,6 +27,7 @@ fn void usage(){
 	os.eprint("  source   省略时在当前目录查找 main.pg；也可传目录")
 	os.eprint("  -o NAME  输出文件名（默认同名 .exe）")
 	os.eprint("  -I DIR   追加 import 搜索目录")
+	os.eprint("  --target=x86|x64  目标位数（默认与本编译器一致）")
 	os.eprint("  -h       显示帮助")
 	os.exit(1)
 }
@@ -63,10 +66,18 @@ fn string default_output(string entry){
 	return entry + ".exe"
 }
 
+// 本编译器自身的目标位数。
+// pg.exe 由 gcc 编译，当前工具链是 x86_64-w64-mingw32，
+// 所以默认生成 64 位镜像（与自身一致）。交叉编译用 --target 覆盖。
+fn int self_mode(){
+	return emit.host_mode()
+}
+
 fn void main(){
 	var argc = os.argc()
 	var out_path = ""
 	var src = ""
+	var mode = self_mode()
 	var i = 1
 	while i < argc {
 		var a = os.arg(i)
@@ -78,6 +89,10 @@ fn void main(){
 			i = i + 1
 			if i >= argc { usage() }
 			emit.add_include(os.arg(i))
+		} else if a == "--target=x86" || a == "--target=32" {
+			mode = 32
+		} else if a == "--target=x64" || a == "--target=64" {
+			mode = 64
 		} else if a == "-h" || a == "--help" {
 			usage()
 		} else if src.len() == 0 {
@@ -91,6 +106,11 @@ fn void main(){
 	var entry = resolve_entry(src)
 	if out_path.len() == 0 { out_path = default_output(entry) }
 
-	var n = emit.build(entry, out_path)
-	os.print("pg: " + entry + " -> " + out_path + "  (" + n.str() + " bytes)")
+	var n = emit.build_target(entry, out_path, mode)
+	os.print("pg: " + entry + " -> " + out_path + "  (" + target_label(mode) + ", " + n.str() + " bytes)")
+}
+
+fn string target_label(int mode){
+	if mode == 64 { return "x64 PE32+" }
+	return "x86 PE32"
 }

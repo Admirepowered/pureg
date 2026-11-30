@@ -1,0 +1,4 @@
+import m1
+fn void main(){
+	os.printInt(m1.f3(1,2,3))
+}

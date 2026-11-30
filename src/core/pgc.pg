@@ -2624,6 +2624,7 @@ fn string dirname_of(string path){
 	return "."
 }
 
+// 模块名 = 文件名去扩展名。模块名会进 C 符号，所以不能含路径分隔符。
 fn string strip_ext(string path){
 	var i = path.len() - 1
 	var slash = 0
@@ -2637,6 +2638,26 @@ fn string strip_ext(string path){
 		i = i - 1
 	}
 	return path.sub(slash, path.len())
+}
+
+// 模块的唯一标识：用「相对路径去扩展名」，用于判重和 import 解析。
+// 与模块名（进 C 符号）分开，是因为前者要唯一、后者要合法。
+fn string mod_key(string path){
+	var i = path.len() - 1
+	while i >= 0 {
+		if path.at(i) == 46 { break }
+		i = i - 1
+	}
+	var end = path.len()
+	if i > 0 { end = i }
+	var out = ""
+	var j = 0
+	while j < end {
+		var c = path.at(j)
+		if c == 92 { out = out + "/" } else { out = out + path.sub(j, j + 1) }
+		j = j + 1
+	}
+	return out
 }
 
 // name 是否以 prefix 开头（只用后端已支持的 len/sub/eq 实现）
@@ -2672,8 +2693,25 @@ fn string resolve_import(string from_file, string name){
 	// 2) 同级
 	cand = dirname_of(from_file) + "/" + name + ".pg"
 	if os.exists(cand) { return cand }
-	// 3) src/
+	// 3) src/ 及其子目录兜底（裸名可以在任一子目录里）
 	cand = "src/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	cand = "src/core/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	cand = "src/arch/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	cand = "src/plat/win/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	cand = "src/plat/linux/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	// 带点号的模块名（arch.asm / plat.win.rt）在换成 / 之后也能命中
+	var slash = ""
+	var di = 0
+	while di < name.len() {
+		if name.at(di) == 46 { slash = slash + "/" } else { slash = slash + name.sub(di, di + 1) }
+		di = di + 1
+	}
+	cand = "src/" + slash + ".pg"
 	if os.exists(cand) { return cand }
 	// 4) -I
 	var i = 0

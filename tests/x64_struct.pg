@@ -1,0 +1,15 @@
+struct P {
+	public int x
+	public int y
+}
+fn P mk(int a, int b){
+	P p = P.new()
+	p.x = a
+	p.y = b
+	return p
+}
+fn void main(){
+	var q = mk(3, 4)
+	os.printInt(q.x)
+	os.printInt(q.y)
+}

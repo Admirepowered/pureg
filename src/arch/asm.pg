@@ -1,0 +1,973 @@
+// ===================================================================
+// lib/asm.pg — x86-32 机器码编码器
+//
+// 不依赖任何汇编器：直接往字节缓冲里写 opcode。
+// 设计给编译器后端用，所以只保留能覆盖 PureG 目标代码的部分：
+//   - 32 位寄存器、内存操作数（[reg+disp] / [disp]）
+//   - 立即数、标签引用（前向引用靠回填）
+//   - 条件跳转、call、ret、push/pop、mov/lea/add/sub/cmp/test/and/xor
+//
+// 标签机制：
+//   asm.label()        定义当前偏移处的标签，返回 id
+//   asm.jmp(id)        前向/后向跳转，自动回填
+//   asm.call(id)       同理
+// 所有修复在 asm.finish() 里统一做。
+// ===================================================================
+
+// 寄存器编码
+var RAX: int = 0
+var RCX: int = 1
+var RDX: int = 2
+var RBX: int = 3
+var RSP: int = 4
+var RBP: int = 5
+var RSI: int = 6
+var RDI: int = 7
+var R8: int = 8
+var R9: int = 9
+var R10: int = 10
+var R11: int = 11
+var R12: int = 12
+var R13: int = 13
+var R14: int = 14
+var R15: int = 15
+
+// 条件码（jcc 的第二字节低 4 位）
+var CC_O: int = 0
+var CC_NO: int = 1
+var CC_B: int = 2
+var CC_AE: int = 3
+var CC_E: int = 4
+var CC_NE: int = 5
+var CC_BE: int = 6
+var CC_A: int = 7
+var CC_S: int = 8
+var CC_NS: int = 9
+var CC_P: int = 10
+var CC_NP: int = 11
+var CC_L: int = 12
+var CC_GE: int = 13
+var CC_LE: int = 14
+var CC_G: int = 15
+
+// 标签表
+struct Fixup {
+	public int at          // 待回填的 4 字节位移所在偏移
+	public int label       // 目标标签 id
+	public int addend      // 追加偏移（相对标签）
+	public bool relative   // true: 相对修正（jmp/call），false: 绝对地址
+}
+
+struct FixupList {
+	public Fixup[:] items
+}
+
+struct LabelSlot {
+	public int offset      // -1 表示还没定义
+	public bool defined
+}
+
+struct LabelList {
+	public LabelSlot[:] items
+}
+
+// 目标位数
+var MODE32: int = 32
+var MODE64: int = 64
+
+// x64 绝对寻址的临时寄存器：Win64 下 caller-saved，不用于传参
+var SCRATCH64: int = 11
+
+// win_call 在 x64 下保存 rsp 的槽（.data 内，紧接 88 号槽）
+var SLOT_RSP_SAVE: int = 0x4010F0    // .data 内 0xF0 偏移，避开所有运行时槽
+
+struct Asm {
+	public int[:] buf
+	public FixupList fixups
+	public LabelList labels
+	public int base         // 这段代码最终被加载到的虚拟地址
+	public AsmList subs     // 保留：多节拼接
+	public int mode         // MODE32 / MODE64
+}
+
+struct AsmList {
+	public Asm[:] items
+}
+
+fn Asm asm_new(int base){
+	return asm_new_mode(base, MODE32)
+}
+
+fn Asm asm_new_mode(int base, int mode){
+	var a = Asm.new()
+	a.base = base
+	a.mode = mode
+	return a
+}
+
+fn bool is64(Asm a){
+	return a.mode == MODE64
+}
+
+fn int asm_len(Asm a){
+	return a.buf.len()
+}
+
+// ------------------------------------------------------------------
+// 原始字节
+// ------------------------------------------------------------------
+fn void b8(Asm a, int v){
+	a.buf.push(v & 0xFF)
+}
+
+fn void b16(Asm a, int v){
+	a.buf.push(v & 0xFF)
+	a.buf.push((v >> 8) & 0xFF)
+}
+
+fn void b32(Asm a, int v){
+	a.buf.push(v & 0xFF)
+	a.buf.push((v >> 8) & 0xFF)
+	a.buf.push((v >> 16) & 0xFF)
+	a.buf.push((v >> 24) & 0xFF)
+}
+
+fn void bytes(Asm a, int[:] xs){
+	var i = 0
+	while i < xs.len() {
+		a.buf.push(xs[i] & 0xFF)
+		i = i + 1
+	}
+}
+
+// 去掉 ELF/PE 高位，把有符号数当 32 位看
+fn int u32(int v){
+	return v & 0xFFFFFFFF
+}
+
+// ------------------------------------------------------------------
+// 标签
+// ------------------------------------------------------------------
+fn int asm_label(Asm a){
+	var s = LabelSlot.new()
+	s.defined = false
+	s.offset = -1
+	a.labels.items.push(s)
+	return a.labels.items.len() - 1
+}
+
+fn void asm_bind(Asm a, int id){
+	a.labels.items[id].offset = a.buf.len()
+	a.labels.items[id].defined = true
+}
+
+fn void add_fixup(Asm a, int label, int addend, bool relative){
+	var f = Fixup.new()
+	f.at = a.buf.len()
+	f.label = label
+	f.addend = addend
+	f.relative = relative
+	a.fixups.items.push(f)
+	b32(a, 0)
+}
+
+// ------------------------------------------------------------------
+// 指令
+// ------------------------------------------------------------------
+
+// mov r32, imm32
+fn void mov_ri(Asm a, int reg, int imm){
+	if is64(a) {
+		rex(a, 1, 0, reg)
+		b8(a, 0xB8 + (reg & 7))
+		// imm64：低 32 位是值，高 32 位按符号扩展
+		b32(a, imm)
+		if imm < 0 { b32(a, 0xFFFFFFFF) } else { b32(a, 0) }
+		return
+	}
+	b8(a, 0xB8 + reg)
+	b32(a, imm)
+}
+
+// mov r32, r32
+fn void mov_rr(Asm a, int dst, int src){
+	if dst == src { return }
+	rex_w(a, src, dst)
+	b8(a, 0x89)
+	b8(a, 0xC0 + ((src & 7) << 3) + (dst & 7))
+}
+
+// mov r32, [base + disp]
+fn void mov_rm(Asm a, int dst, int base, int disp){
+	rex_w(a, dst, base)
+	b8(a, 0x8B)
+	modrm_mem(a, dst, base, disp)
+}
+
+// mov r32, dword [base + disp] —— 只读 4 字节（数组元素用这个）
+fn void mov_rm32(Asm a, int dst, int base, int disp){
+	rex(a, 0, dst, base)
+	b8(a, 0x8B)
+	modrm_mem(a, dst, base, disp)
+}
+
+// mov [base + disp], r64/r32
+//
+// 注意：x64 下不带 REX.W 就是 32 位写。数组元素固定 4 字节布局
+// （[len:4][cap:4][ptr:8][elem:4...]），必须用 mov_mr32，
+// 否则一次写 8 字节会覆盖相邻元素。
+fn void mov_mr(Asm a, int base, int disp, int src){
+	rex_w(a, src, base)
+	b8(a, 0x89)
+	modrm_mem(a, src, base, disp)
+}
+
+// mov dword [base + disp], r32 —— 只写 4 字节（数组元素用这个）
+fn void mov_mr32(Asm a, int base, int disp, int src){
+	rex(a, 0, src, base)
+	b8(a, 0x89)
+	modrm_mem(a, src, base, disp)
+}
+
+// mov [disp], r32  (绝对寻址，用于全局变量)
+fn void mov_ma(Asm a, int disp, int src){
+	mov_ea_r(a, disp, src)
+}
+
+// mov r32, [disp]
+fn void mov_ra(Asm a, int dst, int disp){
+	mov_r_ea(a, dst, disp)
+}
+
+// movzx eax, byte [eax]   （0x0F 0xB6 /r）
+fn void mov_bai_deref(Asm a){
+	// movzx eax, byte ptr [eax]
+	b8(a, 0x0F)
+	b8(a, 0xB6)
+	b8(a, 0x00)
+}
+
+// movzx eax, byte ptr [rdx]
+fn void mov_bai_deref_at(Asm a, int reg){
+	b8(a, 0x0F)
+	b8(a, 0xB6)
+	b8(a, reg)
+}
+
+// movzx eax, byte [reg]  —— reg 由参数给出（不能是 eax 自身）
+fn void movzx_r_mem(Asm a, int dst, int base){
+	rex(a, 0, dst, base)
+	b8(a, 0x0F)
+	b8(a, 0xB6)
+	b8(a, ((dst & 7) << 3) + (base & 7))
+}
+
+// movzx r32, byte [r32]   (reg 不能同时是 dst 和 base 除非同值)
+fn void movzx_mem(Asm a, int dst, int base){
+	rex(a, 0, dst, base)
+	b8(a, 0x0F)
+	b8(a, 0xB6)
+	b8(a, ((dst & 7) << 3) + (base & 7))
+}
+
+// mov byte [r32], imm8
+fn void mov_bai_at(Asm a, int base, int imm){
+	b8(a, 0xC6)
+	b8(a, base)
+	b8(a, imm)
+}
+
+// xor eax, 1
+fn void xor_ri_one(Asm a){
+	b8(a, 0x83)
+	b8(a, 0xF0)
+	b8(a, 1)
+}
+
+// push dword [disp]
+fn void push_ea(Asm a, int addr){
+	if is64(a) {
+		// push [addr]：x64 没有这条指令，拆成
+		//   mov r11, addr ; mov r11, [r11] ; push r11
+		// 注意最后要 push r11（此时已是句柄值），不要压地址。
+		rex(a, 1, 0, SCRATCH64)
+		b8(a, 0xB8 + (SCRATCH64 & 7))
+		b32(a, addr)
+		b32(a, 0)
+		// reg 与 base 都是 r11：rex_w 的 reg 参数必须传 SCRATCH64，
+		// 否则 REX.R 不置位，目标寄存器会变成 rbx，取到的是地址而不是值。
+		rex_w(a, SCRATCH64, SCRATCH64)
+		b8(a, 0x8B)
+		modrm_mem(a, SCRATCH64, SCRATCH64, 0)
+		push_r(a, SCRATCH64)
+		return
+	}
+	b8(a, 0xFF)
+	b8(a, 0x35)
+	b32(a, addr)
+}
+
+// mov byte [base+disp], r8   (0x88 /r)
+fn void mov_br(Asm a, int base, int disp, int src){
+	rex(a, 0, src, base)
+	b8(a, 0x88)
+	modrm_mem(a, src, base, disp)
+}
+
+// mov byte [base+disp], imm8
+fn void mov_bmi(Asm a, int base, int disp, int imm){
+	rex(a, 0, 0, base)
+	b8(a, 0xC6)
+	modrm_mem(a, 0, base, disp)
+	b8(a, imm)
+}
+
+// mov dword [base+disp], imm32
+fn void mov_mi(Asm a, int base, int disp, int imm){
+	b8(a, 0xC7)
+	modrm_mem(a, 0, base, disp)
+	b32(a, imm)
+}
+
+// REX 前缀：W=1 表示 64 位操作数，R/X/B 扩展寄存器编号到 r8-r15。
+// 只在需要时发出（32 位模式下寄存器编号必须 < 8，否则是编码错误）。
+fn void rex(Asm a, int w, int reg, int base){
+	var v = 0x40
+	if w != 0 { v = v + 8 }
+	if reg >= 8 { v = v + 4 }
+	if base >= 8 { v = v + 1 }
+	if v != 0x40 { b8(a, v) }
+}
+
+// 数据处理类指令统一用 64 位操作数（指针/整数都是 64 位）
+fn void rex_w(Asm a, int reg, int base){
+	if is64(a) { rex(a, 1, reg, base) } else { rex(a, 0, reg, base) }
+}
+
+// 只发 modrm + SIB + disp，不发 REX。
+// 调用方必须先发好 REX（用 rex/rex_w），因为它才知道操作数宽度。
+fn void modrm_mem(Asm a, int reg, int base, int disp){
+	var rl = reg & 7
+	var bl = base & 7
+	// [rbp]/[r13] 在 mod=00 时 base=101 表示 RIP 相对，必须改成 disp8=0
+	if disp == 0 && bl != 5 {
+		if bl == 4 {
+			// [rsp]/[r12] 需要 SIB：base=100 表示有 SIB
+			b8(a, (rl << 3) + 0x04)
+			b8(a, 0x24)
+		} else {
+			b8(a, (rl << 3) + bl)
+		}
+		return
+	}
+	// r/m=100 (rsp/r12) 表示「后面跟一个 SIB 字节」，
+	// 必须显式写 SIB，否则 disp 会被当成 SIB 解读而整个指令错位。
+	if disp >= -128 && disp <= 127 {
+		b8(a, 0x40 + (rl << 3) + bl)
+		if bl == 4 { b8(a, 0x24) }
+		b8(a, disp & 0xFF)
+		return
+	}
+	b8(a, 0x80 + (rl << 3) + bl)
+	if bl == 4 { b8(a, 0x24) }
+	b32(a, disp)
+}
+// lea r32, [base + disp]
+fn void lea(Asm a, int dst, int base, int disp){
+	rex_w(a, dst, base)
+	b8(a, 0x8D)
+	modrm_mem(a, dst, base, disp)
+}
+
+// lea r32, [disp]
+fn void lea_abs(Asm a, int dst, int disp){
+	b8(a, 0x8D)
+	b8(a, 0x05 + (dst << 3))
+	b32(a, disp)
+}
+
+// lea r32, [label]
+fn void lea_label(Asm a, int dst, int label, int addend){
+	b8(a, 0x8D)
+	b8(a, 0x05 + (dst << 3))
+	add_fixup(a, label, addend, false)
+}
+
+// add/sub/cmp/and/or/xor r32, r32
+fn void alu_rr(Asm a, int opbase, int dst, int src){
+	rex_w(a, src, dst)
+	b8(a, opbase + 1)          // 0x01 add, 0x29 sub, 0x39 cmp, ...
+	b8(a, 0xC0 + ((src & 7) << 3) + (dst & 7))
+}
+
+fn void add_rr(Asm a, int d, int s){
+	alu_rr(a, 0x00, d, s)
+}
+fn void or_rr(Asm a, int d, int s){
+	alu_rr(a, 0x08, d, s)
+}
+fn void and_rr(Asm a, int d, int s){
+	alu_rr(a, 0x20, d, s)
+}
+fn void sub_rr(Asm a, int d, int s){
+	alu_rr(a, 0x28, d, s)
+}
+fn void xor_rr(Asm a, int d, int s){
+	alu_rr(a, 0x30, d, s)
+}
+fn void cmp_rr(Asm a, int d, int s){
+	alu_rr(a, 0x38, d, s)
+}
+fn void test_rr(Asm a, int d, int s){
+	alu_rr(a, 0x84, d, s)
+}
+
+// add/sub/cmp r32, imm32  (用 0x81 /0 或 /5 或 /7 形式)
+fn void add_ri(Asm a, int reg, int imm){
+	rex_w(a, 0, reg)
+	if imm >= -128 && imm <= 127 {
+		b8(a, 0x83)
+		b8(a, 0xC0 + (reg & 7))
+		b8(a, imm)
+		return
+	}
+	b8(a, 0x81)
+	b8(a, 0xC0 + (reg & 7))
+	b32(a, imm)
+}
+
+fn void sub_ri(Asm a, int reg, int imm){
+	add_ri(a, reg, -imm)
+}
+
+fn void cmp_ri(Asm a, int reg, int imm){
+	rex_w(a, 0, reg)
+	if imm >= -128 && imm <= 127 {
+		b8(a, 0x83)
+		b8(a, 0xF8 + (reg & 7))
+		b8(a, imm)
+		return
+	}
+	b8(a, 0x81)
+	b8(a, 0xF8 + (reg & 7))
+	b32(a, imm)
+}
+
+// and r32, imm32
+fn void and_ri(Asm a, int reg, int imm){
+	// x64 下必须用 REX.W，否则写的是 32 位 esp，
+	// 会把 rsp 的高 32 位清零（and rsp,-16 立刻变成野指针）。
+	rex_w(a, 0, reg)
+	if imm >= -128 && imm <= 127 {
+		b8(a, 0x83)
+		b8(a, 0xE0 + (reg & 7))
+		b8(a, imm)
+		return
+	}
+	b8(a, 0x81)
+	b8(a, 0xE0 + (reg & 7))
+	b32(a, imm)
+}
+
+// imul r32, r32
+fn void imul_rr(Asm a, int dst, int src){
+	rex_w(a, dst, src)
+	b8(a, 0x0F)
+	b8(a, 0xAF)
+	b8(a, 0xC0 + ((dst & 7) << 3) + (src & 7))
+}
+
+// idiv r32  (eax:edx 被除数)
+// idiv r/m —— x64 下用 REX.W 才是 64 位除法，
+// 否则只处理 32 位，余数高位是垃圾（printInt 会打出乱码）。
+fn void idiv(Asm a, int reg){
+	rex_w(a, 0, reg)
+	b8(a, 0xF7)
+	b8(a, 0xF8 + (reg & 7))
+}
+
+// cdq / cqo：符号扩展到 edx:eax 或 rdx:rax
+fn void cdq(Asm a){
+	if is64(a) { b8(a, 0x48) }     // REX.W -> cqo
+	b8(a, 0x99)
+}
+
+// 移位：shl/shr/sar r32, imm8
+fn void shl_ri(Asm a, int reg, int n){
+	rex_w(a, 0, reg)
+	b8(a, 0xC1)
+	b8(a, 0xE0 + (reg & 7))
+	b8(a, n)
+}
+fn void shr_ri(Asm a, int reg, int n){
+	b8(a, 0xC1)
+	b8(a, 0xE8 + reg)
+	b8(a, n)
+}
+fn void sar_ri(Asm a, int reg, int n){
+	b8(a, 0xC1)
+	b8(a, 0xF8 + reg)
+	b8(a, n)
+}
+
+// 移位 r32, cl
+fn void shl_cl(Asm a, int reg){
+	b8(a, 0xD3)
+	b8(a, 0xE0 + reg)
+}
+fn void shr_cl(Asm a, int reg){
+	b8(a, 0xD3)
+	b8(a, 0xE8 + reg)
+}
+fn void sar_cl(Asm a, int reg){
+	b8(a, 0xD3)
+	b8(a, 0xF8 + reg)
+}
+
+// neg/not/inc/dec
+fn void neg_r(Asm a, int r){
+	rex_w(a, 0, r)
+	b8(a, 0xF7)
+	b8(a, 0xD8 + (r & 7))
+}
+fn void not_r(Asm a, int r){
+	rex_w(a, 0, r)
+	b8(a, 0xF7)
+	b8(a, 0xD0 + (r & 7))
+}
+fn void inc_r(Asm a, int r){
+	rex_w(a, 0, r)
+	b8(a, 0xFF)
+	b8(a, 0xC0 + (r & 7))
+}
+fn void dec_r(Asm a, int r){
+	rex_w(a, 0, r)
+	b8(a, 0xFF)
+	b8(a, 0xC8 + (r & 7))
+}
+
+// push/pop
+fn void push_r(Asm a, int r){
+	if r >= 8 { rex(a, 0, 0, r) }
+	b8(a, 0x50 + (r & 7))
+}
+fn void pop_r(Asm a, int r){
+	if r >= 8 { rex(a, 0, 0, r) }
+	b8(a, 0x58 + (r & 7))
+}
+fn void push_i(Asm a, int imm){
+	if imm >= -128 && imm <= 127 {
+		b8(a, 0x6A)
+		b8(a, imm)
+		return
+	}
+	b8(a, 0x68)
+	b32(a, imm)
+}
+
+// ret
+fn void ret(Asm a){
+	b8(a, 0xC3)
+}
+fn void ret_i(Asm a, int n){
+	b8(a, 0xC2)
+	b16(a, n)
+}
+
+// nop
+fn void nop(Asm a){
+	b8(a, 0x90)
+}
+
+// int imm8 (syscall 用)
+fn void int_n(Asm a, int n){
+	b8(a, 0xCD)
+	b8(a, n)
+}
+
+// sysenter（Win32 快速系统调用）
+fn void sysenter(Asm a){
+	b8(a, 0x0F)
+	b8(a, 0x34)
+}
+
+// ------------------------------------------------------------------
+// 跳转
+// ------------------------------------------------------------------
+fn void jmp_rel32(Asm a, int label, int addend){
+	b8(a, 0xE9)
+	add_fixup(a, label, addend, true)
+}
+
+fn void jmp_abs(Asm a, int label, int addend){
+	b8(a, 0xFF)
+	b8(a, 0x25)
+	add_fixup(a, label, addend, false)
+}
+
+fn void call_rel32(Asm a, int label, int addend){
+	b8(a, 0xE8)
+	add_fixup(a, label, addend, true)
+}
+
+fn void call_r(Asm a, int reg){
+	b8(a, 0xFF)
+	b8(a, 0xD0 + reg)
+}
+
+// jcc rel32
+fn void jcc(Asm a, int cc, int label, int addend){
+	b8(a, 0x0F)
+	b8(a, 0x80 + cc)
+	add_fixup(a, label, addend, true)
+}
+
+// call [disp] —— 调用导入表里的函数
+fn void call_abs(Asm a, int label, int addend){
+	b8(a, 0xFF)
+	b8(a, 0x15)
+	add_fixup(a, label, addend, false)
+}
+
+// 已知绝对地址的变体（模块基址固定、无重定位时直接用）
+// call [addr] —— addr 是 IAT 项的位置，函数地址存在那一格里。
+// x64 没有 call [绝对地址]，所以拆成两步：
+//   mov r11, addr     ; r11 = IAT 项地址
+//   mov r11, [r11]    ; r11 = 真实的函数地址
+//   call r11
+fn void call_ea(Asm a, int addr){
+	if is64(a) {
+		rex(a, 1, 0, SCRATCH64)
+		b8(a, 0xB8 + (SCRATCH64 & 7))
+		b32(a, addr)
+		b32(a, 0)
+		// r11 = [r11]（取出 IAT 里被加载器回填的函数地址）
+		rex(a, 1, SCRATCH64, SCRATCH64)
+		b8(a, 0x8B)
+		b8(a, 0x00 + ((SCRATCH64 & 7) << 3) + (SCRATCH64 & 7))
+		// call r11 = 41 FF D3
+		rex(a, 0, 0, SCRATCH64)
+		b8(a, 0xFF)
+		b8(a, 0xD0 + (SCRATCH64 & 7))
+		return
+	}
+	b8(a, 0xFF)
+	b8(a, 0x15)
+	b32(a, addr)
+}
+
+fn void mov_r_ea(Asm a, int dst, int addr){
+	if is64(a) {
+		// x64：先把绝对地址装进 r11，再寄存器间接读
+		rex(a, 1, 0, SCRATCH64)
+		b8(a, 0xB8 + (SCRATCH64 & 7))
+		b32(a, addr)
+		b32(a, 0)
+		rex_w(a, dst, SCRATCH64)
+		b8(a, 0x8B)
+		modrm_mem(a, dst, SCRATCH64, 0)
+		return
+	}
+	b8(a, 0x8B)
+	b8(a, 0x05 + (dst << 3))
+	b32(a, addr)
+}
+
+fn void mov_ea_r(Asm a, int addr, int src){
+	if is64(a) {
+		rex(a, 1, 0, SCRATCH64)
+		b8(a, 0xB8 + (SCRATCH64 & 7))
+		b32(a, addr)
+		b32(a, 0)
+		rex_w(a, src, SCRATCH64)
+		b8(a, 0x89)
+		modrm_mem(a, src, SCRATCH64, 0)
+		return
+	}
+	b8(a, 0x89)
+	b8(a, 0x05 + (src << 3))
+	b32(a, addr)
+}
+
+fn void lea_ea(Asm a, int dst, int addr){
+	if is64(a) {
+		// lea r64, [imm64] 不存在；直接 mov r64, imm64
+		rex(a, 1, 0, dst)
+		b8(a, 0xB8 + (dst & 7))
+		b32(a, addr)
+		b32(a, 0)
+		return
+	}
+	b8(a, 0x8D)
+	b8(a, 0x05 + (dst << 3))
+	b32(a, addr)
+}
+
+// mov byte [disp], imm8
+fn void mov_bai(Asm a, int addr, int imm){
+	if is64(a) {
+		rex(a, 1, 0, SCRATCH64)
+		b8(a, 0xB8 + (SCRATCH64 & 7))
+		b32(a, addr)
+		b32(a, 0)
+		rex(a, 0, 0, SCRATCH64)
+		b8(a, 0xC6)
+		modrm_mem(a, 0, SCRATCH64, 0)
+		b8(a, imm)
+		return
+	}
+	b8(a, 0xC6)
+	b8(a, 0x05)
+	b32(a, addr)
+	b8(a, imm)
+}
+
+// mov r32, [label] —— 从导入表取函数地址
+fn void mov_r_abs(Asm a, int dst, int label, int addend){
+	b8(a, 0x8B)
+	b8(a, 0x05 + (dst << 3))
+	add_fixup(a, label, addend, false)
+}
+
+// push imm (4 字节总是)
+fn void push_imm32(Asm a, int imm){
+	b8(a, 0x68)
+	b32(a, imm)
+}
+
+// ------------------------------------------------------------------
+// 收尾：所有 fixup 回填
+// ------------------------------------------------------------------
+fn int label_addr(Asm a, int id){
+	if !a.labels.items[id].defined {
+		os.eprint("asm: label " + id.str() + " used but never defined")
+		os.exit(1)
+	}
+	return a.base + a.labels.items[id].offset
+}
+
+fn void asm_finish(Asm a){
+	var i = 0
+	while i < a.fixups.items.len() {
+		var f = a.fixups.items[i]
+		var v = 0
+		if f.label >= 0 {
+			var target = label_addr(a, f.label) + f.addend
+			if f.relative {
+				// 相对位移 = 目标 - (fixup 之后的下一条指令地址)
+				v = target - (a.base + f.at + 4)
+			} else {
+				v = target
+			}
+		} else {
+			// label < 0：f.addend 就是已知绝对地址
+			v = f.addend
+		}
+		a.buf[f.at] = v & 0xFF
+		a.buf[f.at + 1] = (v >> 8) & 0xFF
+		a.buf[f.at + 2] = (v >> 16) & 0xFF
+		a.buf[f.at + 3] = (v >> 24) & 0xFF
+		i = i + 1
+	}
+}
+
+
+// 绝对地址支持：label 传 -1 时 addend 即绝对地址
+fn void im_call_ea(Asm a, int addr){
+	b8(a, 0xFF)
+	b8(a, 0x15)
+	b32(a, addr)
+}
+
+// ==================================================================
+// Windows API 调用封装
+//
+// x86 (stdcall/cdecl)：参数从右往左 push，被调方或调用方清栈
+// x64 (Win64 ABI)   ：前 4 个参数进 RCX/RDX/R8/R9，其余在
+//                     [rsp+32] 起；调用前必须留 32 字节 shadow space，
+//                     且 rsp 在 call 时须 16 字节对齐
+//
+// 用编译期缓冲收集参数，调用点只需按「源码顺序」写：
+//   asm.win_arg_i(a, 0)         第 0 个参数是立即数 0
+//   asm.win_arg_r(a, asm.RDI)   下一个参数是 RDI
+//   asm.win_call(a, iat, 7)     7 个参数，发起调用
+// ==================================================================
+struct WinArgs {
+	public int[:] kinds      // 0=立即数, 1=寄存器
+	public int[:] vals
+}
+
+var WINARGS: WinArgs = WinArgs.new()
+
+fn void win_args_reset(Asm a){
+	WINARGS = WinArgs.new()
+}
+
+// x86 的 stdcall 要求参数「从右往左」压栈，而调用点是按源码顺序
+// 声明参数的，所以两个模式都要先收集、再统一发射。
+fn void win_arg_i(Asm a, int imm){
+	WINARGS.kinds.push(0)
+	WINARGS.vals.push(imm)
+}
+
+fn void win_arg_r(Asm a, int reg){
+	WINARGS.kinds.push(1)
+	WINARGS.vals.push(reg)
+}
+
+// x64 寄存器传参顺序
+fn int arg_reg(int idx){
+	if idx == 0 { return RCX }
+	if idx == 1 { return RDX }
+	if idx == 2 { return R8 }
+	if idx == 3 { return R9 }
+	return -1
+}
+
+// 发起一次 Windows API 调用。nargs 是本条 API 的参数个数。
+fn void win_call(Asm a, int iat_addr, int nargs){
+	if !is64(a) {
+		// x86 stdcall：参数从右往左压，被调方 ret N 自己清栈
+		var k = WINARGS.vals.len() - 1
+		while k >= 0 {
+			if WINARGS.kinds[k] == 0 {
+				push_i(a, WINARGS.vals[k])
+			} else {
+				push_r(a, WINARGS.vals[k])
+			}
+			k = k - 1
+		}
+		call_ea(a, iat_addr)
+		win_args_reset(a)
+		return
+	}
+
+	// x64 Win64 ABI。
+	//
+	// 对齐不用 and rsp：and 之后无法精确恢复，且会让调用点的
+	// push/pop 偏移全部失配。改为「把可能的 8 字节零头先抬掉」：
+	// 需要保证 call 时 rsp 是 16 的倍数，而进入这里时 rsp 相对
+	// 16 边界只可能是 0 或 8，所以按奇偶补一次即可。
+	var n = WINARGS.vals.len()
+	var nstack = n - 4
+	if nstack < 0 { nstack = 0 }
+	var frame = align16(32 + nstack * 8)
+
+	// 探一次 rsp 的最低位决定是否多抬 8。
+	// 注意：对齐后的 sub frame 必须两条路径都执行到，
+	// 所以先把 pad 做完，再统一 sub frame。
+	// pad 标记必须用「不参与传参、也不是暂存」的寄存器：
+	// RCX/RDX/R8/R9 是前四个参数，RAX/R11 是编码器内部临时用，
+	// 所以用 R10（Win64 下 caller-saved 且不传参）。
+	var no_pad = asm_label(a)
+	var after_pad = asm_label(a)
+	mov_ri(a, R10, 0)
+	test_ri8(a, RSP, 8)
+	jcc(a, CC_E, no_pad, 0)
+	sub_ri(a, RSP, 8)
+	mov_ri(a, R10, 8)
+	jmp_rel32(a, after_pad, 0)
+	asm_bind(a, no_pad)
+	asm_bind(a, after_pad)
+	mov_ea_r(a, SLOT_RSP_SAVE, R10)
+	sub_ri(a, RSP, frame)
+
+	// 栈参数写到 shadow space 之后
+	var si = 4
+	while si < n {
+		if WINARGS.kinds[si] == 0 {
+			mov_ri(a, RAX, WINARGS.vals[si])
+			mov_mr(a, RSP, 32 + (si - 4) * 8, RAX)
+		} else {
+			mov_mr(a, RSP, 32 + (si - 4) * 8, WINARGS.vals[si])
+		}
+		si = si + 1
+	}
+
+	// 前 4 个进寄存器
+	var ri = 0
+	while ri < n && ri < 4 {
+		var dst = arg_reg(ri)
+		if WINARGS.kinds[ri] == 0 {
+			mov_ri(a, dst, WINARGS.vals[ri])
+		} else {
+			mov_rr(a, dst, WINARGS.vals[ri])
+		}
+		ri = ri + 1
+	}
+
+	call_ea(a, iat_addr)
+	// 恢复到调用前：frame + 可能的 8 字节 pad。
+	// 槽里存的就是「pad 是否发生」的标记（0 或 8），
+	// 用它精确还原，不依赖 rsp 在 call 之后的具体值。
+	add_ri(a, RSP, frame)
+	mov_r_ea(a, R10, SLOT_RSP_SAVE)
+	add_rr(a, RSP, R10)
+	win_args_reset(a)
+}
+// 向上取整到 16 的倍数（对齐用）
+fn int align16(int v){
+	return (v + 15) & 0xFFFFFFF0
+}
+
+// 兼容既有 push 序列的调用封装。
+//
+// 调用点保持原来的写法（按 x86 stdcall 从右往左 push 参数）：
+//     push argN ... push arg1
+//     win_call_pushed(a, iat, N)
+// 只需把最后的 call_ea 换成它，两种目标都正确：
+//   x86: 直接 call（参数已在栈上，被调方 ret N 清栈）
+//   x64: 参数还在栈上（每个 8 字节，arg1 在 [rsp]），
+//        就地搬到 shadow space 并装入 RCX/RDX/R8/R9，调用后把
+//        原来的 N 个 push 一并弹掉。
+//
+// 这样避免了逐个改写 14+ 个调用点，也保证 x86 输出逐字节不变。
+fn void win_call_pushed(Asm a, int iat_addr, int nargs){
+	if !is64(a) {
+		call_ea(a, iat_addr)
+		return
+	}
+
+	// x64 走这里时，栈上已有 nargs 个 8 字节参数（arg1 在 [rsp]）。
+	//
+	// 在 push 区下面再开 32 字节 shadow space + 栈参数区，
+	// 并保证 call 时 rsp 是 16 的倍数。
+	//
+	// 对齐推导：
+	//   入口时 rsp 是 16 的倍数（记作 start）。
+	//   push 区 nargs*8 字节后 base = start - nargs*8。
+	//   call 要求 rsp 是 16 的倍数，所以 (base - frame) % 16 == 0，
+	//   即 frame % 16 == (nargs*8) % 16。
+	var nstack = nargs - 4
+	if nstack < 0 { nstack = 0 }
+	var frame = align16(32 + nstack * 8)
+	var need = (nargs * 8) % 16
+	if frame % 16 != need { frame = frame + 8 }
+	sub_ri(a, RSP, frame)
+
+	// 参数从原 push 区读：arg_i 在 [rsp + frame + i*8]
+	// 先把栈参数（第 5 个起）搬到 shadow space，再装前 4 个寄存器。
+	var si = 4
+	while si < nargs {
+		mov_rm(a, RAX, RSP, frame + si * 8)
+		mov_mr(a, RSP, 32 + (si - 4) * 8, RAX)
+		si = si + 1
+	}
+	var ri = 0
+	while ri < nargs && ri < 4 {
+		mov_rm(a, arg_reg(ri), RSP, frame + ri * 8)
+		ri = ri + 1
+	}
+
+	call_ea(a, iat_addr)
+	// 恢复：新帧 + 原 push 区
+	add_ri(a, RSP, frame + nargs * 8)
+}
+
+// test r, imm8 —— 用 F6 /0 形式（x64 下带 REX.W）
+fn void test_ri8(Asm a, int reg, int imm){
+	rex_w(a, 0, reg)
+	b8(a, 0xF7)
+	b8(a, 0xC0 + (reg & 7))
+	b32(a, imm)
+}

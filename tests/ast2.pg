@@ -1,0 +1,11 @@
+import pgc
+fn void main(){
+	pgc.compile_program("tests/t2.pg")
+	var m = pgc.mods.items[0]
+	var d = pgc.kid(m.ast, 0)
+	var body = pgc.kid(d, pgc.nkids(d) - 1)
+	var st = pgc.kid(body, 0)
+	var call = pgc.kid(st, 0)
+	var callee = pgc.kid(call, 0)
+	os.exit(callee.kind)
+}

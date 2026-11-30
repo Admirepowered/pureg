@@ -1,0 +1,23 @@
+fn int f0(int x){ return x + 0 }
+fn int f1(int x){ return x + 1 }
+fn int f2(int x){ return x + 2 }
+fn int f3(int x){ return x + 3 }
+fn int f4(int x){ return x + 4 }
+fn int f5(int x){ return x + 5 }
+fn int f6(int x){ return x + 6 }
+fn int f7(int x){ return x + 7 }
+fn int f8(int x){ return x + 8 }
+fn int f9(int x){ return x + 9 }
+fn int f10(int x){ return x + 10 }
+fn int f11(int x){ return x + 11 }
+fn int f12(int x){ return x + 12 }
+fn int f13(int x){ return x + 13 }
+fn int f14(int x){ return x + 14 }
+fn int f15(int x){ return x + 15 }
+fn int f16(int x){ return x + 16 }
+fn int f17(int x){ return x + 17 }
+fn int f18(int x){ return x + 18 }
+fn int f19(int x){ return x + 19 }
+fn void main(){
+	os.printInt(f0(1))
+}

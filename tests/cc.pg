@@ -1,0 +1,4 @@
+fn int add(int a, int b){ return a + b }
+fn void main(){
+	os.printInt(add(1,2))
+}

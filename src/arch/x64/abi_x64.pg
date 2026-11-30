@@ -1,0 +1,61 @@
+// ===================================================================
+// arch/x64.regs — 64 位目标专有定义
+//
+// differences from 32-bit:
+//   - 16 个通用寄存器，r8-r15 需要 REX 前缀才能编码
+//   - 指针 / 栈槽 8 字节
+//   - Windows x64 调用约定：前 4 个参数走 RCX/RDX/R8/R9，
+//     调用方预留 32 字节 shadow space，call 时 rsp 必须 16 字节对齐
+//   - PE 目标是 PE32+（可选头 0xF0 字节、ImageBase 8 字节宽）
+// ===================================================================
+
+var BITS: int = 64
+
+// 通用寄存器编号
+var RAX: int = 0
+var RCX: int = 1
+var RDX: int = 2
+var RBX: int = 3
+var RSP: int = 4
+var RBP: int = 5
+var RSI: int = 6
+var RDI: int = 7
+var R8: int = 8
+var R9: int = 9
+var R10: int = 10
+var R11: int = 11
+var R12: int = 12
+var R13: int = 13
+var R14: int = 14
+var R15: int = 15
+
+// 绝对寻址的临时寄存器：Win64 下 caller-saved 且不用于传参
+var SCRATCH: int = 11
+
+// 指针宽度 / 栈槽宽度
+var PTR_SIZE: int = 8
+var SLOT_SIZE: int = 8
+
+// 栈对齐
+var STACK_ALIGN: int = 16
+var SHADOW_SPACE: int = 32
+
+// PE 目标
+var MACHINE: int = 0x8664          // IMAGE_FILE_MACHINE_AMD64
+var OPT_MAGIC: int = 0x020B        // PE32+
+var IMAGE_BASE: int = 0x400000
+// 注：不用惯常的 0x140000000。PureG 的 int 是 32 位，
+// 无法表示高地址；而 x64 允许把映像加载到 4MB 处。
+
+// Win64 调用约定：前 4 个参数分别进 RCX / RDX / R8 / R9
+fn int arg_reg(int idx){
+	if idx == 0 { return 1 }        // RCX
+	if idx == 1 { return 2 }        // RDX
+	if idx == 2 { return 8 }        // R8
+	if idx == 3 { return 9 }        // R9
+	return -1                       // 第 5 个起走栈
+}
+
+fn bool needs_rex(){
+	return true
+}

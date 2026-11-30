@@ -1,0 +1,5 @@
+import arch.x64.abi_x64
+fn void main(){
+	os.printInt(abi_x64.BITS)
+	os.exit(0)
+}

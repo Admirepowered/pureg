@@ -1,0 +1,7 @@
+struct N {
+	public int[:] values
+}
+fn void main(){
+	var n = N.new()
+	os.printInt(n.values.len())
+}

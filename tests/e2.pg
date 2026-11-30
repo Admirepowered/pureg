@@ -1,0 +1,4 @@
+fn void main(){
+	var s = "x"
+	os.writeBytes("build/eb.bin", [1,2,3])
+}

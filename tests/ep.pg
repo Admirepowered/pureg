@@ -1,0 +1,4 @@
+fn void main(){
+	os.eprint("to-stderr")
+	os.exit(0)
+}

@@ -19,7 +19,7 @@
 
 import asm
 import pe
-import rt
+import plat.win.rt
 
 // 局部变量的槽位
 struct Slot {
@@ -58,13 +58,27 @@ fn FnCtx fctx_new(Asm a){
 	return c
 }
 
+// 局部槽步长：x86 是 4 字节，x64 是 8 字节。
+// 两种目标下同一份源码要生成不同偏移，所以按帧的目标模式区分。
+fn int slot_step(){
+	if FnCtx_mode == 64 { return 8 }
+	return 4
+}
+
+var FnCtx_mode: int = 32
+
+fn void slot_set_mode(int mode){
+	FnCtx_mode = mode
+}
+
 fn int slot_add(FnCtx c, string name, string ty){
 	var s = Slot.new()
 	s.name = name
 	s.ty = ty
-	s.off = 0 - c.next_off
+	var step = slot_step()
+	s.off = 0 - (c.next_off + step)
 	c.slots.items.push(s)
-	c.next_off = c.next_off + 4
+	c.next_off = c.next_off + step
 	return s.off
 }
 

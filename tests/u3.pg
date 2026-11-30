@@ -1,0 +1,4 @@
+fn void main(){
+	var n = 42
+	os.print("pg: test  (" + n.str() + " bytes)")
+}

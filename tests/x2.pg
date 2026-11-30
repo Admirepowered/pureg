@@ -1,0 +1,4 @@
+fn void main(){
+	var a: int[:] = []
+	os.printInt(9)
+}

@@ -13,11 +13,14 @@
 // 约定：所有值 4 字节，放在 eax。函数用 cdecl（调用方清栈）。
 // ===================================================================
 
-import asm
-import pe
-import rt
-import x86
+import arch.asm
+import arch.pe
+import plat.win.rt
+import arch.codegen
 import pgc
+
+// 编译器自身的目标位数。改这里可切换工具链位数。
+var HOST_BITS: int = 64
 
 struct Ctx {
 	public Asm a
@@ -53,7 +56,7 @@ fn int ctx_str(Ctx c, string s){
 	var k = 0
 	while k < c.str_texts.items.len() {
 		if c.str_texts.items[k] == s {
-			return pe.IMAGE_BASE + pe.TEXT_RVA + c.str_offs[k]
+			return pe.pe_imgbase(rt.RT_MODE) + pe.TEXT_RVA + c.str_offs[k]
 		}
 		k = k + 1
 	}
@@ -66,7 +69,7 @@ fn int ctx_str(Ctx c, string s){
 	c.pool.push(0)
 	c.str_texts.items.push(s)
 	c.str_offs.push(off)
-	return pe.IMAGE_BASE + pe.TEXT_RVA + off
+	return pe.pe_imgbase(rt.RT_MODE) + pe.TEXT_RVA + off
 }
 
 // ------------------------------------------------------------------
@@ -165,7 +168,7 @@ fn void gen_bin(Ctx c, FnTable ft, pgc.Node e){
 		return
 	}
 	if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
-		x86.gen_cmp(c.cur, op)
+		codegen.gen_cmp(c.cur, op)
 		return
 	}
 	if op == "+" && e.tname == "string" {
@@ -175,7 +178,7 @@ fn void gen_bin(Ctx c, FnTable ft, pgc.Node e){
 		rt.rt_emit_strcat(a, c.img, c.rti)
 		return
 	}
-	x86.gen_binop(c.cur, op)
+	codegen.gen_binop(c.cur, op)
 }
 
 fn void gen_un(Ctx c, FnTable ft, pgc.Node e){
@@ -204,7 +207,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 	// 内建 os.*
 	if callee.kind == pgc.N_FIELDACC {
 		var base = pgc.kid(callee, 0)
-		if base.kind == pgc.N_IDENT && base.sval == "os" && !x86.slot_exists(c.cur, "os") {
+		if base.kind == pgc.N_IDENT && base.sval == "os" && !codegen.slot_exists(c.cur, "os") {
 			var m = callee.sval
 			if m == "printInt" {
 				gen_expr(c, ft, pgc.kid(e, 1))
@@ -269,7 +272,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			}
 			if m == "argc" {
 				// 入口桩把 argc/argv 存进 .data 的两个槽
-				asm.mov_r_ea(a, asm.RAX, pe.IMAGE_BASE + pe.DATA_RVA + 48)
+				asm.mov_r_ea(a, asm.RAX, rt.rt_slot(48))
 				return
 			}
 			if m == "exists" {
@@ -317,7 +320,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				asm.mov_rr(a, asm.RAX, asm.RSP)
 				asm.mov_ri(a, asm.RBX, 1)
 				rt.rt_emit_print(a, c.img, c.rti)
-				asm.add_ri(a, asm.RSP, 4)
+				if asm.is64(a) { asm.add_ri(a, asm.RSP, 8) } else { asm.add_ri(a, asm.RSP, 4) }
 				return
 			}
 		}
@@ -348,7 +351,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			}
 			if callee.sval == "len" && argc == 0 {
 				gen_expr(c, ft, rcvb)
-				asm.mov_rm(a, asm.RAX, asm.RAX, ARR_LEN_OFF)
+				asm.mov_rm32(a, asm.RAX, asm.RAX, ARR_LEN_OFF)
 				return
 			}
 			if callee.sval == "str" && argc == 0 {
@@ -468,11 +471,11 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			asm.push_r(a, asm.RAX)                       // 栈: [arr]
 			gen_expr(c, ft, pgc.kid(e, 1))               // eax = 值
 			asm.push_r(a, asm.RAX)                       // 栈: [val][arr]
-			// 从栈上取 arr 放回 eax
+			// 从栈上取 arr 放回 eax（x64 的栈槽是 8 字节）
 			asm.mov_rr(a, asm.RAX, asm.RSP)
-			asm.mov_rm(a, asm.RAX, asm.RAX, 4)
+			if asm.is64(a) { asm.mov_rm(a, asm.RAX, asm.RAX, 8) } else { asm.mov_rm(a, asm.RAX, asm.RAX, 4) }
 			asm.pop_r(a, asm.RCX)                        // rcx = val
-			asm.add_ri(a, asm.RSP, 4)                    // 丢掉 arr 槽
+			if asm.is64(a) { asm.add_ri(a, asm.RSP, 8) } else { asm.add_ri(a, asm.RSP, 4) }
 			gen_arr_push_reg(c, asm.RCX)                 // arr 在 eax，值在 rcx
 			asm.mov_ri(a, asm.RAX, 0)
 			return
@@ -482,7 +485,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			if !pgc.is_arr(recv.tname) {
 				asm.mov_rm(a, asm.RAX, asm.RAX, 0)
 			}
-			asm.mov_rm(a, asm.RAX, asm.RAX, ARR_LEN_OFF)
+			asm.mov_rm32(a, asm.RAX, asm.RAX, ARR_LEN_OFF)
 			return
 		}
 		if callee.sval == "truncate" && argc == 1 {
@@ -495,7 +498,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			gen_expr(c, ft, pgc.kid(e, 1))
 			asm.mov_rr(a, asm.RCX, asm.RAX)
 			asm.pop_r(a, asm.RAX)
-			asm.mov_mr(a, asm.RAX, ARR_LEN_OFF, asm.RCX)
+			asm.mov_mr32(a, asm.RAX, ARR_LEN_OFF, asm.RCX)
 			asm.mov_ri(a, asm.RAX, 0)
 			return
 		}
@@ -550,7 +553,39 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 		return
 	}
 
-	// cdecl：参数从右往左压，即先压最后一个
+	if asm.is64(a) {
+		// x64：前 4 个参数进 RCX/RDX/R8/R9，其余走栈。
+		// 先把所有实参求值后暂存到 .data 的实参区，再统一装载，
+		// 避免求值过程互相踩寄存器。
+		var i64 = 1
+		while i64 <= argc {
+			gen_expr(c, ft, pgc.kid(e, i64))
+			asm.mov_ea_r(a, rt.rt_arg_slot(i64 - 1), asm.RAX)
+			i64 = i64 + 1
+		}
+		// 栈参数：第 5 个起
+		var nstack = argc - 4
+		if nstack < 0 { nstack = 0 }
+		var frame = asm.align16(32 + nstack * 8)
+		if frame > 0 { asm.sub_ri(a, asm.RSP, frame) }
+		var si = 4
+		while si < argc {
+			asm.mov_r_ea(a, asm.RAX, rt.rt_arg_slot(si))
+			asm.mov_mr(a, asm.RSP, 32 + (si - 4) * 8, asm.RAX)
+			si = si + 1
+		}
+		// 前 4 个进寄存器
+		var ri = 0
+		while ri < argc && ri < 4 {
+			asm.mov_r_ea(a, asm.arg_reg(ri), rt.rt_arg_slot(ri))
+			ri = ri + 1
+		}
+		asm.call_rel32(a, lbl, 0)
+		if frame > 0 { asm.add_ri(a, asm.RSP, frame) }
+		return
+	}
+
+	// x86 cdecl：参数从右往左压，即先压最后一个
 	var i = argc
 	while i >= 1 {
 		gen_expr(c, ft, pgc.kid(e, i))
@@ -583,7 +618,7 @@ fn void gen_expr(Ctx c, FnTable ft, pgc.Node e){
 		return
 	}
 	if e.kind == pgc.N_IDENT {
-		var off = x86.slot_find(c.cur, e.sval)
+		var off = codegen.slot_find(c.cur, e.sval)
 		if off != 0x7FFFFFFF {
 			asm.mov_rm(a, asm.RAX, asm.RBP, off)
 			return
@@ -655,7 +690,31 @@ fn void gen_field(Ctx c, FnTable ft, pgc.Node e){
 	gen_expr(c, ft, pgc.kid(e, 0))
 	var off = field_offset(pgc.kid(e, 0).tname, e.sval)
 	if off < 0 { off = 0 }
-	asm.mov_rm(a, asm.RAX, asm.RAX, off)
+	// 字段宽度：int 类字段是 4 字节；指针类（结构体 / 数组 / 字符串）
+	// 在 x64 下是 8 字节。用 64 位读 int 字段会把相邻字段一起读进来
+	// （症状：p.x 打印出 0x4_00000003 这种高低位混值）。
+	if field_is_ptr(pgc.kid(e, 0).tname, e.sval) {
+		asm.mov_rm(a, asm.RAX, asm.RAX, off)
+	} else {
+		asm.mov_rm32(a, asm.RAX, asm.RAX, off)
+	}
+}
+
+// 结构体字段是否为指针宽度（x64 下 8 字节）
+fn bool field_is_ptr(string ty, string fname){
+	var sp = pgc.struct_lookup(ty)
+	var i = 0
+	while i < sp.fnames.items.len() {
+		if sp.fnames.items[i] == fname {
+			var ft = sp.ftypes[i]
+			if pgc.is_arr(ft) { return true }
+			if ft == "string" { return true }
+			if pgc.struct_exists(ft) { return true }
+			return false
+		}
+		i = i + 1
+	}
+	return false
 }
 
 // 索引：
@@ -679,9 +738,9 @@ fn void gen_index(Ctx c, FnTable ft, pgc.Node e){
 	}
 	asm.pop_r(a, asm.RCX)
 	asm.shl_ri(a, asm.RAX, 2)
-	asm.mov_rm(a, asm.RCX, asm.RCX, ARR_PTR_OFF)
+	asm.mov_rm(a, asm.RCX, asm.RCX, ARR_PTR_OFF)   // ptr 8 字节
 	asm.add_rr(a, asm.RAX, asm.RCX)
-	asm.mov_rm(a, asm.RAX, asm.RAX, 0)
+	asm.mov_rm32(a, asm.RAX, asm.RAX, 0)           // 元素 4 字节
 }
 
 // ------------------------------------------------------------------
@@ -690,7 +749,7 @@ fn void gen_index(Ctx c, FnTable ft, pgc.Node e){
 fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 	var a = c.a
 	if s.kind == pgc.N_LET {
-		var off = x86.slot_add(c.cur, s.sval, s.tname)
+		var off = codegen.slot_add(c.cur, s.sval, s.tname)
 		if pgc.nkids(s) > 0 {
 			gen_expr(c, ft, pgc.kid(s, 0))
 		} else {
@@ -703,7 +762,7 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 		var lhs = pgc.kid(s, 0)
 		if lhs.kind == pgc.N_IDENT {
 			gen_expr(c, ft, pgc.kid(s, 1))
-			var off = x86.slot_find(c.cur, lhs.sval)
+			var off = codegen.slot_find(c.cur, lhs.sval)
 			if off != 0x7FFFFFFF {
 				asm.mov_mr(a, asm.RBP, off, asm.RAX)
 				return
@@ -728,7 +787,11 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 			var foff = field_offset(pgc.kid(lhs, 0).tname, lhs.sval)
 			if foff < 0 { foff = 0 }
 			asm.pop_r(a, asm.RCX)
-			asm.mov_mr(a, asm.RAX, foff, asm.RCX)
+			if field_is_ptr(pgc.kid(lhs, 0).tname, lhs.sval) {
+				asm.mov_mr(a, asm.RAX, foff, asm.RCX)
+			} else {
+				asm.mov_mr32(a, asm.RAX, foff, asm.RCX)
+			}
 			return
 		}
 		if lhs.kind == pgc.N_INDEX {
@@ -742,7 +805,7 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 			asm.mov_rm(a, asm.RCX, asm.RCX, ARR_PTR_OFF)
 			asm.add_rr(a, asm.RAX, asm.RCX)
 			asm.pop_r(a, asm.RCX)
-			asm.mov_mr(a, asm.RAX, 0, asm.RCX)
+			asm.mov_mr32(a, asm.RAX, 0, asm.RCX)   // 元素 4 字节
 			return
 		}
 		os.eprint("emit: 不支持的赋值目标 kind=" + lhs.kind.str() + " @line " + s.line.str())
@@ -830,7 +893,7 @@ fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
 	var a = c.a
 	var body = pgc.kid(fnode, pgc.nkids(fnode) - 1)
 
-	c.cur = x86.fctx_new(a)
+	c.cur = codegen.fctx_new(a)
 	c.cur_mod_of = mod
 	c.cur.ret_ty = fnode.tname
 
@@ -842,14 +905,26 @@ fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
 	asm.push_r(a, asm.RBP)
 	asm.mov_rr(a, asm.RBP, asm.RSP)
 
-	// 参数：第 i 个在 [ebp + 8 + 4*i]
+	// 参数入槽。
+	// x86：第 i 个在 [ebp + 8 + 4*i]
+	// x64：前 4 个在 RCX/RDX/R8/R9，第 5 个起在 [rbp + 48 + 8*(i-4)]
+	//      （48 = 返回地址 8 + shadow space 32 + 对齐）
 	var np = pgc.nkids(fnode) - 1
 	var i = 0
 	while i < np {
 		var pn = pgc.kid(fnode, i)
-		var off = x86.slot_add(c.cur, pn.sval, pn.tname)
-		asm.mov_rm(a, asm.RAX, asm.RBP, 8 + i * 4)
-		asm.mov_mr(a, asm.RBP, off, asm.RAX)
+		var off = codegen.slot_add(c.cur, pn.sval, pn.tname)
+		if asm.is64(a) {
+			if i < 4 {
+				asm.mov_mr(a, asm.RBP, off, asm.arg_reg(i))
+			} else {
+				asm.mov_rm(a, asm.RAX, asm.RBP, 48 + (i - 4) * 8)
+				asm.mov_mr(a, asm.RBP, off, asm.RAX)
+			}
+		} else {
+			asm.mov_rm(a, asm.RAX, asm.RBP, 8 + i * 4)
+			asm.mov_mr(a, asm.RBP, off, asm.RAX)
+		}
 		i = i + 1
 	}
 
@@ -863,7 +938,9 @@ fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
 	// 既能覆盖大函数，也不至于让深递归的栈过早耗尽。
 	var nslots = count_local_vars(fnode) + 8
 	if nslots < 1280 { nslots = 1280 }
-	asm.sub_ri(a, asm.RSP, nslots * 4)
+	var framesz = nslots * 4
+	if asm.is64(a) { framesz = asm.align16(nslots * 8) }
+	asm.sub_ri(a, asm.RSP, framesz)
 
 	gen_block(c, ft, body)
 
@@ -902,10 +979,14 @@ struct GlobTable {
 	public GlobEntry[:] items
 }
 
+// 全局变量槽步长：x86 是 4 字节，x64 下指针/结构体句柄都是 8 字节。
+// 用 4 会让相邻全局重叠，症状是程序规模一大就出现随机数据错乱。
 fn void glob_add(GlobTable g, string sym){
 	var e = GlobEntry.new()
 	e.sym = sym
-	e.off = GLOBAL_BASE + g.items.len() * 4
+	var step = 4
+	if rt.RT_MODE == 64 { step = 8 }
+	e.off = GLOBAL_BASE + g.items.len() * step
 	g.items.push(e)
 }
 
@@ -924,7 +1005,7 @@ var GLOBALS: GlobTable = GlobTable.new()
 fn int global_addr(Ctx c, string sym){
 	var off = glob_find(GLOBALS, sym)
 	if off < 0 { return 0 }
-	return pe.IMAGE_BASE + pe.DATA_RVA + off
+	return pe.pe_imgbase(rt.RT_MODE) + pe.DATA_RVA + off
 }
 
 fn void add_include(string dir){
@@ -932,21 +1013,45 @@ fn void add_include(string dir){
 	pgc.include_dirs.items.push(dir)
 }
 
+// 编译器自身的目标位数。
+//
+// 这个模块既被 gcc 编译（成为 pg.exe 本体），又被 pgc 编译（成为自举链的
+// 中间产物）。两种情况都要给出正确的宿主位数：
+//   - gcc 编译：由 pgc 在生成 C 时展开 HOST_MODE 宏
+//   - pgc 编译：同样走下面这个常量
+//
+// 目前工具链是 x86_64-w64-mingw32，因此宿主是 64 位。
+// 要生成 32 位工具链，改这个常量即可（或改 pgc 里的同名宏）。
+fn int host_mode(){
+	return HOST_BITS
+}
+
 fn int build(string entry, string out_path){
+	return build_target(entry, out_path, host_mode())
+}
+
+// mode: 32 或 64，决定生成的 PE 是 PE32 还是 PE32+
+fn int build_target(string entry, string out_path, int mode){
 	pgc.compile_program(entry)
 
-	var img = pe.pe_new()
+	var img = pe.pe_new_mode(mode)
 	var rti = rt.rt_imports(img)
+
+	// 必须先设模式，再算 .data 大小：rt_data_size() 依赖 RT_MODE
+	// （x64 的槽是 8 字节，需要更大的预留区）。
+	rt.rt_set_mode(mode)
+	codegen.slot_set_mode(mode)
 
 	var zeros: int[:] = []
 	var z = 0
-	while z < rt.RT_DATA_SIZE {
+	var dsz = rt.rt_data_size()
+	while z < dsz {
 		zeros.push(0)
 		z = z + 1
 	}
 	img.data = zeros
 
-	var a = asm.asm_new(pe.IMAGE_BASE + pe.TEXT_RVA)
+	var a = asm.asm_new_mode(pe.pe_imgbase(mode) + pe.TEXT_RVA, mode)
 	var c = ctx_new(a, img, rti)
 
 	// ---- 1) 先给所有函数分配标签 ----
@@ -1022,7 +1127,7 @@ fn int build(string entry, string out_path){
 	// PE 加载器压入的 GetCommandLineA 之外的东西是不可行，
 	// 因此改用 kernel32 的 GetCommandLineA/CommandLineToArgvW 之外
 	// 的最简方案：直接保存入口时的 esp，后续用 GetCommandLineA 求 argc/argv。
-	asm.mov_ea_r(a, pe.IMAGE_BASE + pe.DATA_RVA + 52, asm.RSP)
+	asm.mov_ea_r(a, rt.rt_slot(52), asm.RSP)
 
 	rt.rt_emit_init(a, img, rti)
 
@@ -1134,11 +1239,11 @@ fn void gen_arr_new(Ctx c){
 	rt.rt_emit_alloc(a, c.img, c.rti)
 	asm.mov_rr(a, asm.RCX, asm.RAX)
 	asm.mov_r_ea(a, asm.RAX, rt.rt_slot(rt.RT_SCRATCH3))
-	asm.mov_mr(a, asm.RAX, ARR_PTR_OFF, asm.RCX)
+	asm.mov_mr(a, asm.RAX, ARR_PTR_OFF, asm.RCX)   // ptr 8 字节
 	asm.mov_ri(a, asm.RCX, ARR_INIT_CAP)
-	asm.mov_mr(a, asm.RAX, ARR_CAP_OFF, asm.RCX)
+	asm.mov_mr32(a, asm.RAX, ARR_CAP_OFF, asm.RCX) // cap 4 字节
 	asm.mov_ri(a, asm.RCX, 0)
-	asm.mov_mr(a, asm.RAX, ARR_LEN_OFF, asm.RCX)
+	asm.mov_mr32(a, asm.RAX, ARR_LEN_OFF, asm.RCX) // len 4 字节
 }
 
 // 数组字面量 [a, b, c]
@@ -1165,8 +1270,8 @@ fn void gen_arr_push_reg(Ctx c, int valreg){
 	var no_grow = asm.asm_label(a)
 
 	asm.mov_rr(a, asm.RBX, asm.RAX)                // rbx = 头
-	asm.mov_rm(a, asm.RDX, asm.RBX, ARR_LEN_OFF)
-	asm.mov_rm(a, asm.RDI, asm.RBX, ARR_CAP_OFF)
+	asm.mov_rm32(a, asm.RDX, asm.RBX, ARR_LEN_OFF)
+	asm.mov_rm32(a, asm.RDI, asm.RBX, ARR_CAP_OFF)
 	asm.cmp_rr(a, asm.RDX, asm.RDI)
 	asm.jcc(a, asm.CC_L, no_grow, 0)
 	// 值先存进专用数据槽，避免依赖栈平衡（栈上暂存曾导致扩容后数据错位）
@@ -1176,14 +1281,14 @@ fn void gen_arr_push_reg(Ctx c, int valreg){
 	asm.mov_r_ea(a, valreg, rt.rt_slot(rt.RT_SCRATCH))
 
 	asm.asm_bind(a, no_grow)
-	asm.mov_rm(a, asm.RDX, asm.RBX, ARR_LEN_OFF)
-	asm.mov_rm(a, asm.RSI, asm.RBX, ARR_PTR_OFF)
+	asm.mov_rm32(a, asm.RDX, asm.RBX, ARR_LEN_OFF)
+	asm.mov_rm(a, asm.RSI, asm.RBX, ARR_PTR_OFF)   // ptr 是 8 字节，保持 mov_rm
 	asm.mov_rr(a, asm.RDI, asm.RDX)
 	asm.shl_ri(a, asm.RDI, 2)
 	asm.add_rr(a, asm.RSI, asm.RDI)
-	asm.mov_mr(a, asm.RSI, 0, valreg)
+	asm.mov_mr32(a, asm.RSI, 0, valreg)            // 元素 4 字节
 	asm.inc_r(a, asm.RDX)
-	asm.mov_mr(a, asm.RBX, ARR_LEN_OFF, asm.RDX)
+	asm.mov_mr32(a, asm.RBX, ARR_LEN_OFF, asm.RDX) // len 4 字节
 	asm.mov_rr(a, asm.RAX, asm.RBX)
 }
 
@@ -1198,7 +1303,7 @@ fn void gen_arr_grow(Ctx c){
 	asm.push_r(a, asm.RDI)
 
 	asm.mov_rr(a, asm.RBX, asm.RAX)
-	asm.mov_rm(a, asm.RCX, asm.RBX, ARR_CAP_OFF)
+	asm.mov_rm32(a, asm.RCX, asm.RBX, ARR_CAP_OFF)
 	asm.shl_ri(a, asm.RCX, 1)
 	asm.push_r(a, asm.RCX)
 	asm.mov_rr(a, asm.RAX, asm.RCX)
@@ -1206,7 +1311,7 @@ fn void gen_arr_grow(Ctx c){
 	rt.rt_emit_alloc(a, c.img, c.rti)
 	asm.mov_rr(a, asm.RDI, asm.RAX)
 
-	asm.mov_rm(a, asm.RDX, asm.RBX, ARR_LEN_OFF)
+	asm.mov_rm32(a, asm.RDX, asm.RBX, ARR_LEN_OFF)
 	asm.mov_rm(a, asm.RSI, asm.RBX, ARR_PTR_OFF)
 	asm.mov_ri(a, asm.RAX, 0)
 	asm.asm_bind(a, l)
@@ -1216,12 +1321,12 @@ fn void gen_arr_grow(Ctx c){
 	asm.mov_rr(a, asm.RCX, asm.RAX)
 	asm.shl_ri(a, asm.RCX, 2)
 	asm.add_rr(a, asm.RCX, asm.RSI)
-	asm.mov_rm(a, asm.RCX, asm.RCX, 0)
+	asm.mov_rm32(a, asm.RCX, asm.RCX, 0)           // 读元素 4 字节
 	asm.push_r(a, asm.RDX)
 	asm.mov_rr(a, asm.RDX, asm.RAX)
 	asm.shl_ri(a, asm.RDX, 2)
 	asm.add_rr(a, asm.RDX, asm.RDI)
-	asm.mov_mr(a, asm.RDX, 0, asm.RCX)
+	asm.mov_mr32(a, asm.RDX, 0, asm.RCX)           // 写元素 4 字节
 	asm.pop_r(a, asm.RDX)
 	asm.pop_r(a, asm.RCX)
 	asm.inc_r(a, asm.RAX)
@@ -1229,8 +1334,8 @@ fn void gen_arr_grow(Ctx c){
 
 	asm.asm_bind(a, d)
 	asm.pop_r(a, asm.RCX)
-	asm.mov_mr(a, asm.RBX, ARR_PTR_OFF, asm.RDI)
-	asm.mov_mr(a, asm.RBX, ARR_CAP_OFF, asm.RCX)
+	asm.mov_mr(a, asm.RBX, ARR_PTR_OFF, asm.RDI)   // ptr 8 字节
+	asm.mov_mr32(a, asm.RBX, ARR_CAP_OFF, asm.RCX) // cap 4 字节
 	asm.mov_rr(a, asm.RAX, asm.RBX)
 
 	asm.pop_r(a, asm.RDI)

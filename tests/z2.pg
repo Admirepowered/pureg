@@ -1,0 +1,5 @@
+fn void main(){
+	var a: int[:] = []
+	a.push(1)
+	os.exit(2)
+}
