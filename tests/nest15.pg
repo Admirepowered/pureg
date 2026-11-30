@@ -1,0 +1,50 @@
+fn int h(int k){
+	var a = 0
+	if k > 1 {
+		a = a + 1
+		if k > 2 {
+			a = a + 2
+			if k > 3 {
+				a = a + 3
+				if k > 4 {
+					a = a + 4
+					if k > 5 {
+						a = a + 5
+						if k > 6 {
+							a = a + 6
+							if k > 7 {
+								a = a + 7
+								if k > 8 {
+									a = a + 8
+									if k > 9 {
+										a = a + 9
+										if k > 10 {
+											a = a + 10
+											if k > 11 {
+												a = a + 11
+												if k > 12 {
+													a = a + 12
+													if k > 13 {
+														a = a + 13
+														if k > 14 {
+															a = a + 14
+															if k > 15 {
+																a = a + 15
+															}
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return a
+}
+fn void main(){ os.printInt(h(3)) }

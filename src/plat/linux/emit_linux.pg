@@ -885,6 +885,9 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				asm.cmp_rr(a, asm.RCX, asm.R8)
 				asm.jcc(a, asm.CC_L, rl, 0)
 				// 扩容：alloc 新缓冲、拷贝、继续
+				// lslot_release 收的是 mark（数组长度）而不是槽偏移，
+				// 所以先记 mark 再分配，末尾按 mark 回收。
+				var vB2Mark = lslot_mark()
 				var vB2 = lslot_add("$rfB2")
 				asm.mov_rm(a, asm.RAX, asm.RBP, vC)
 				asm.add_ri(a, asm.RAX, 262145)
@@ -911,7 +914,7 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				// 容量标记归零，继续读
 				asm.mov_ri(a, asm.RCX, 0)
 				asm.mov_mr(a, asm.RBP, vC, asm.RCX)
-				lslot_release(vB2)
+				lslot_release(vB2Mark)
 				asm.jmp_rel32(a, rl, 0)
 				asm.asm_bind(a, rd)
 
