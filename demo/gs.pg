@@ -1,0 +1,9 @@
+var g1: string = "hello"
+var g2: string = ""
+fn void main(){
+	os.print(g1)
+	os.printInt(g1.len())
+	os.printInt(g2.len())
+	var t = g1.trim()
+	os.print(t)
+}

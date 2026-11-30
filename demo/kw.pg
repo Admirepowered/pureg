@@ -1,0 +1,39 @@
+var keys: string = "import public fn let var if else while break continue return true false void int float string bool struct "
+var keylist: string[:] = []
+var ready: bool = false
+fn void split_keys(){
+	var parts = keys.trim()
+	var cur = ""
+	var i = 0
+	while i < parts.len() {
+		var c = parts.at(i)
+		if c == 32 {
+			if cur.len() > 0 {
+				keylist.push(cur)
+				cur = ""
+			}
+		} else {
+			cur = cur + parts.sub(i, i + 1)
+		}
+		i = i + 1
+	}
+	if cur.len() > 0 { keylist.push(cur) }
+}
+fn bool iskw(string w){
+	if !ready {
+		ready = true
+		split_keys()
+	}
+	var i = 0
+	while i < keylist.len() {
+		if keylist[i] == w { return true }
+		i = i + 1
+	}
+	return false
+}
+fn void main(){
+	os.printInt(keylist.len())
+	os.printInt(iskw("fn"))
+	os.printInt(iskw("struct"))
+	os.printInt(iskw("zz"))
+}

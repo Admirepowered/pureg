@@ -1,0 +1,5 @@
+var g1: string = "hello"
+fn void main(){
+	os.print(g1)
+	os.printInt(g1.len())
+}

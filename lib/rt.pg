@@ -1042,3 +1042,57 @@ fn void rt_emit_sb_push_str(Asm a, PeImage p, RtImports r){
 	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
+
+// edi = 字符串 -> eax = 解析出的整数
+// 支持可选负号、十进制数字；遇到非数字停止。
+fn void rt_emit_str_to_int(Asm a, PeImage p, RtImports r){
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+
+	asm.mov_rr(a, asm.RBX, asm.RDI)              // rbx = 游标
+	asm.mov_ri(a, asm.RSI, 0)                    // rsi = 结果
+	asm.mov_ri(a, asm.RDI, 0)                    // rdi = 符号位
+
+	// 负号
+	asm.movzx_mem(a, asm.RCX, asm.RBX)
+	asm.cmp_ri(a, asm.RCX, 45)
+	var nosign = asm.asm_label(a)
+	asm.jcc(a, asm.CC_NE, nosign, 0)
+	asm.mov_ri(a, asm.RDI, 1)
+	asm.inc_r(a, asm.RBX)
+	asm.asm_bind(a, nosign)
+
+	var loop = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	asm.asm_bind(a, loop)
+	asm.movzx_mem(a, asm.RCX, asm.RBX)
+	// 必须是数字
+	asm.cmp_ri(a, asm.RCX, 48)
+	var notdig = asm.asm_label(a)
+	asm.jcc(a, asm.CC_L, notdig, 0)
+	asm.cmp_ri(a, asm.RCX, 57)
+	asm.jcc(a, asm.CC_G, notdig, 0)
+	asm.sub_ri(a, asm.RCX, 48)
+	asm.mov_rr(a, asm.RAX, asm.RSI)
+	asm.mov_ri(a, asm.RDX, 10)
+	asm.imul_rr(a, asm.RAX, asm.RDX)
+	asm.add_rr(a, asm.RAX, asm.RCX)
+	asm.mov_rr(a, asm.RSI, asm.RAX)
+	asm.inc_r(a, asm.RBX)
+	asm.jmp_rel32(a, loop, 0)
+
+	asm.asm_bind(a, notdig)
+	asm.asm_bind(a, done)
+
+	asm.mov_rr(a, asm.RAX, asm.RSI)
+	asm.cmp_ri(a, asm.RDI, 0)
+	var skipneg = asm.asm_label(a)
+	asm.jcc(a, asm.CC_E, skipneg, 0)
+	asm.neg_r(a, asm.RAX)
+	asm.asm_bind(a, skipneg)
+
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}

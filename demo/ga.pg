@@ -1,0 +1,4 @@
+var g1: string = "hello"
+fn void main(){
+	os.printInt(g1)
+}

@@ -1,0 +1,21 @@
+struct Tok {
+	public int kind
+	public int ival
+}
+var items: Tok[:] = []
+fn void push(int k){
+	var t = Tok.new()
+	t.kind = k
+	items.push(t)
+}
+fn void main(){
+	var i = 0
+	while i < 12 {
+		push(i)
+		items[i].ival = i * 10
+		i = i + 1
+	}
+	os.printInt(items.len())
+	os.printInt(items[11].ival)
+	os.printInt(items[0].ival)
+}

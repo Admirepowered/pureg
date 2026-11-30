@@ -1,0 +1,6 @@
+fn void main(){
+	var s = "123"
+	os.printInt(s.toInt())
+	var t = "-45"
+	os.printInt(t.toInt())
+}

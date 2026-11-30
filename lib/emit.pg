@@ -415,6 +415,18 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				rt.rt_emit_replace_all(a, c.img, c.rti)
 				return
 			}
+			if callee.sval == "toInt" && argc == 0 {
+				gen_expr(c, ft, rcv)
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				rt.rt_emit_str_to_int(a, c.img, c.rti)
+				return
+			}
+			if callee.sval == "toFloat" && argc == 0 {
+				gen_expr(c, ft, rcv)
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				rt.rt_emit_str_to_int(a, c.img, c.rti)
+				return
+			}
 			if callee.sval == "eq" && argc == 1 {
 				gen_expr(c, ft, rcv)
 				asm.push_r(a, asm.RAX)
@@ -934,7 +946,9 @@ fn int build(string entry, string out_path){
 		var j = 0
 		while j < pgc.nkids(m2.ast) {
 			var d2 = pgc.kid(m2.ast, j)
-			if d2.kind == pgc.N_FUNC { collect_strings(c, d2) }
+			if d2.kind == pgc.N_FUNC || d2.kind == pgc.N_GLOBAL {
+				collect_strings(c, d2)
+			}
 			j = j + 1
 		}
 		mi = mi + 1
@@ -1051,7 +1065,7 @@ fn void collect_strings(Ctx c, pgc.Node n){
 var ARR_LEN_OFF: int = 0
 var ARR_CAP_OFF: int = 4
 var ARR_DATA_OFF: int = 8
-var ARR_INIT_CAP: int = 8
+var ARR_INIT_CAP: int = 4096
 
 // 新建空数组：eax = 句柄
 fn void gen_arr_new(Ctx c){
