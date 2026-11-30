@@ -936,8 +936,13 @@ fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
 	// 每个 var/参数各占一个 4 字节槽且不重用；gen_expr 有 89 个 var(356B)、
 	// gen_index 67 个、gen_function 65 个。取「AST 统计值」与「5KB 保底」的较大者，
 	// 既能覆盖大函数，也不至于让深递归的栈过早耗尽。
-	var nslots = count_local_vars(fnode) + 8
-	if nslots < 1280 { nslots = 1280 }
+	// count_local_vars 已经能给出准确的上界（每个 var/参数各占一槽，
+	// 含嵌套块、不重用）。保底值只用来兜住「统计漏了某种节点」的情况，
+	// 不能设太大：x64 下每槽 8 字节，保底 1280 意味着每帧 10KB，
+	// 而 parse_expr 有 7 层递归链，很快就把 1MB 栈耗尽。
+	var nslots = count_local_vars(fnode) + 16
+	var floor_slots = 192
+	if nslots < floor_slots { nslots = floor_slots }
 	var framesz = nslots * 4
 	if asm.is64(a) { framesz = asm.align16(nslots * 8) }
 	asm.sub_ri(a, asm.RSP, framesz)

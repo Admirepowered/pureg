@@ -379,9 +379,11 @@ fn int[:] pe_build(PeImage p){
 		pw(w, 0x0140)                // 与既有行为一致
 	}
 	if is64img {
-		pd(w, 0x100000)              // StackReserve 低
+		// 编译器是深递归程序（parse_expr 链 7 层 + 大量嵌套），
+		// 16MB 保留给足余量
+		pd(w, 0x1000000)             // StackReserve 低
 		pd(w, 0)                     // StackReserve 高
-		pd(w, 0x100000)              // StackCommit 低
+		pd(w, 0x1000000)             // StackCommit 低
 		pd(w, 0)                     // StackCommit 高
 		pd(w, 0x100000)              // HeapReserve 低
 		pd(w, 0)                     // HeapReserve 高

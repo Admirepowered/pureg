@@ -1,0 +1,7 @@
+import core.emit
+import core.pgc
+fn void main(){
+	var entry = "tests/u1.pg"
+	pgc.compile_program(entry)
+	os.printInt(pgc.mods.items.len())
+}

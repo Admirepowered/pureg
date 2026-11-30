@@ -1,0 +1,5 @@
+import core.emit
+fn void main(){
+	var n = 0
+	os.printInt(n)
+}

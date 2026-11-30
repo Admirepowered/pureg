@@ -853,24 +853,12 @@ fn void win_call(Asm a, int iat_addr, int nargs){
 	if nstack < 0 { nstack = 0 }
 	var frame = align16(32 + nstack * 8)
 
-	// 探一次 rsp 的最低位决定是否多抬 8。
-	// 注意：对齐后的 sub frame 必须两条路径都执行到，
-	// 所以先把 pad 做完，再统一 sub frame。
-	// pad 标记必须用「不参与传参、也不是暂存」的寄存器：
-	// RCX/RDX/R8/R9 是前四个参数，RAX/R11 是编码器内部临时用，
-	// 所以用 R10（Win64 下 caller-saved 且不传参）。
-	var no_pad = asm_label(a)
-	var after_pad = asm_label(a)
-	mov_ri(a, R10, 0)
-	test_ri8(a, RSP, 8)
-	jcc(a, CC_E, no_pad, 0)
-	sub_ri(a, RSP, 8)
-	mov_ri(a, R10, 8)
-	jmp_rel32(a, after_pad, 0)
-	asm_bind(a, no_pad)
-	asm_bind(a, after_pad)
-	mov_ea_r(a, SLOT_RSP_SAVE, R10)
-	sub_ri(a, RSP, frame)
+	// 对齐在编译期算定，不用运行时分支：
+	// frame 取 16 的倍数，且再额外 +8 抹平「调用点已压奇数个字节」的偏差。
+	// 恢复时用同一定值，不需要暂存 rsp。
+	var frame2 = frame
+	if n % 2 == 1 { frame2 = frame + 8 }
+	sub_ri(a, RSP, frame2)
 
 	// 栈参数写到 shadow space 之后
 	var si = 4
@@ -930,40 +918,39 @@ fn void win_call_pushed(Asm a, int iat_addr, int nargs){
 
 	// x64 走这里时，栈上已有 nargs 个 8 字节参数（arg1 在 [rsp]）。
 	//
-	// 在 push 区下面再开 32 字节 shadow space + 栈参数区，
-	// 并保证 call 时 rsp 是 16 的倍数。
+	// 对齐完全在编译期算定，不用运行时条件分支 —— 条件分支在
+	// 「编译器编译自己」这条链上曾经出现过标签错位，生成的目标码
+	// 会跳过 frame 分配，比运行时检查更不可靠。
 	//
-	// 对齐推导：
-	//   入口时 rsp 是 16 的倍数（记作 start）。
-	//   push 区 nargs*8 字节后 base = start - nargs*8。
-	//   call 要求 rsp 是 16 的倍数，所以 (base - frame) % 16 == 0，
-	//   即 frame % 16 == (nargs*8) % 16。
+	// 规则：call 时 rsp 必须是 16 的倍数。
+	// 参数区 nargs*8 字节；nargs 为奇数时 rsp 偏 8，先压一个哑元补平，
+	// 调用结束后连同哑元一起弹掉。
+	var pad = 0
+	if nargs % 2 == 1 { pad = 8 }
+	if pad != 0 { push_i(a, 0) }
+
 	var nstack = nargs - 4
 	if nstack < 0 { nstack = 0 }
 	var frame = align16(32 + nstack * 8)
-	var need = (nargs * 8) % 16
-	if frame % 16 != need { frame = frame + 8 }
 	sub_ri(a, RSP, frame)
 
-	// 参数从原 push 区读：arg_i 在 [rsp + frame + i*8]
-	// 先把栈参数（第 5 个起）搬到 shadow space，再装前 4 个寄存器。
+	// 参数从原 push 区读：arg_i 在 [rsp + frame + i*8 + pad]
 	var si = 4
 	while si < nargs {
-		mov_rm(a, RAX, RSP, frame + si * 8)
+		mov_rm(a, RAX, RSP, frame + pad + si * 8)
 		mov_mr(a, RSP, 32 + (si - 4) * 8, RAX)
 		si = si + 1
 	}
 	var ri = 0
 	while ri < nargs && ri < 4 {
-		mov_rm(a, arg_reg(ri), RSP, frame + ri * 8)
+		mov_rm(a, arg_reg(ri), RSP, frame + pad + ri * 8)
 		ri = ri + 1
 	}
 
 	call_ea(a, iat_addr)
-	// 恢复：新帧 + 原 push 区
-	add_ri(a, RSP, frame + nargs * 8)
+	// 恢复：新帧 + 哑元 + 原 push 区
+	add_ri(a, RSP, frame + pad + nargs * 8)
 }
-
 // test r, imm8 —— 用 F6 /0 形式（x64 下带 REX.W）
 fn void test_ri8(Asm a, int reg, int imm){
 	rex_w(a, 0, reg)

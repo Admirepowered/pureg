@@ -1,0 +1,15 @@
+var toks: string[:] = []
+var tp: int = 0
+var kinds: int[:] = []
+fn int cur_kind(){ return kinds[tp] }
+fn string cur_text(){ return toks[tp] }
+fn bool is_kw(string s){
+	if cur_kind() != 6 { return false }
+	return cur_text() == s
+}
+fn void main(){
+	kinds.push(6)
+	toks.push("fn")
+	os.printInt(is_kw("fn"))
+	os.printInt(is_kw("if"))
+}

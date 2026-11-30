@@ -1,0 +1,6 @@
+import core.pgc
+fn void main(){
+	var s = os.readFile("src/arch/x64/abi_x64.pg")
+	pgc.lex_chk(s)
+	os.printInt(pgc.ntoks)
+}
