@@ -1010,15 +1010,20 @@ fn void lgen_call(LCtx c, pgc.Node e){
 			asm.mov_mr(a, asm.RBP, nH, asm.RAX)
 			var sp2 = pgc.struct_lookup(tn)
 			var fi2 = 0
-			while fi2 < sp2.fnames.items.len() {
-				if pgc.is_arr(sp2.ftypes[fi2]) {
+			var nf2 = pgc.struct_field_count(tn)
+			// 硬上界：字段数不可能超过 64，防止 find_struct 返回异常时死循环
+			if nf2 > 64 { nf2 = 64 }
+			while fi2 < nf2 {
+				var ft2 = ""
+				if fi2 < pgc.struct_field_count(tn) { ft2 = sp2.ftypes[fi2] }
+				if pgc.is_arr(ft2) {
 					lgen_arr_new(c)
 					asm.mov_rr(a, asm.RCX, asm.RAX)
 					asm.mov_rm(a, asm.RAX, asm.RBP, nH)
 					asm.mov_mr(a, asm.RAX, fi2 * 8, asm.RCX)
-				} else if pgc.struct_exists(sp2.ftypes[fi2]) {
+				} else if pgc.struct_exists(ft2) {
 					// 嵌套结构体字段：递归 new
-					lgen_struct_new_rec(c, sp2.ftypes[fi2])
+					lgen_struct_new_rec(c, ft2)
 					asm.mov_rr(a, asm.RCX, asm.RAX)
 					asm.mov_rm(a, asm.RAX, asm.RBP, nH)
 					asm.mov_mr(a, asm.RAX, fi2 * 8, asm.RCX)
@@ -2325,7 +2330,9 @@ fn void lgen_struct_new_rec(LCtx c, string tn){
 	asm.mov_mr(a, asm.RBP, vH, asm.RAX)
 	var sp = pgc.struct_lookup(tn)
 	var fi = 0
-	while fi < sp.fnames.items.len() {
+	var nfr = pgc.struct_field_count(tn)
+	if nfr > 64 { nfr = 64 }
+	while fi < nfr {
 		var ft = sp.ftypes[fi]
 		if pgc.is_arr(ft) {
 			lgen_arr_new(c)

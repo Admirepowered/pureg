@@ -293,7 +293,7 @@ fn bool is_keyword(string w){
 	ensure_keys()
 	var i = 0
 	while i < keylist.items.len() {
-		if keylist.items[i] == w { return true }
+		if keylist.items[i].eq(w) { return true }
 		i = i + 1
 	}
 	return false
@@ -462,7 +462,13 @@ fn void lex(string src){
 // ==================================================================
 fn int cur_kind(){ return toks.items[tp].kind }
 fn string cur_text(){ return toks.items[tp].text }
-fn int cur_line(){ return toks.items[tp].line }
+fn int cur_line(){
+	// tp 可能已经越界（文件末尾多看一个 token），
+	// 越界读会拿到无关内存里的值，报出根本不存在的行号。
+	if tp < 0 { return 0 }
+	if tp >= toks.items.len() { return 0 }
+	return toks.items[tp].line
+}
 
 fn int peek_kind(int k){
 	var i = tp + k
@@ -975,7 +981,7 @@ fn StructSig find_struct(string name){
 	if name.len() == 0 { return mkstruct("") }
 	var i = 0
 	while i < structs.items.len() {
-		if structs.items[i].name == name { return structs.items[i] }
+		if structs.items[i].name.eq(name) { return structs.items[i] }
 		i = i + 1
 	}
 	return mkstruct("")
@@ -985,7 +991,7 @@ fn bool has_struct(string name){
 	if name.len() == 0 { return false }
 	var i = 0
 	while i < structs.items.len() {
-		if structs.items[i].name == name { return true }
+		if structs.items[i].name.eq(name) { return true }
 		i = i + 1
 	}
 	return false
@@ -994,7 +1000,7 @@ fn bool has_struct(string name){
 fn bool has_fn(string mod, string name){
 	var i = 0
 	while i < fns.items.len() {
-		if fns.items[i].mod == mod && fns.items[i].name == name { return true }
+		if fns.items[i].mod.eq(mod) && fns.items[i].name.eq(name) { return true }
 		i = i + 1
 	}
 	return false
@@ -1003,7 +1009,7 @@ fn bool has_fn(string mod, string name){
 fn FnSig find_fn(string mod, string name){
 	var i = 0
 	while i < fns.items.len() {
-		if fns.items[i].mod == mod && fns.items[i].name == name { return fns.items[i] }
+		if fns.items[i].mod.eq(mod) && fns.items[i].name.eq(name) { return fns.items[i] }
 		i = i + 1
 	}
 	return mkfn("", "", "")
@@ -1012,7 +1018,7 @@ fn FnSig find_fn(string mod, string name){
 fn Mod find_mod(string name){
 	var i = 0
 	while i < mods.items.len() {
-		if mods.items[i].name == name { return mods.items[i] }
+		if mods.items[i].name.eq(name) { return mods.items[i] }
 		i = i + 1
 	}
 	return mkmod("", mknode(N_MODULE))
@@ -1021,7 +1027,7 @@ fn Mod find_mod(string name){
 fn bool has_mod(string name){
 	var i = 0
 	while i < mods.items.len() {
-		if mods.items[i].name == name { return true }
+		if mods.items[i].name.eq(name) { return true }
 		i = i + 1
 	}
 	return false
@@ -1030,7 +1036,7 @@ fn bool has_mod(string name){
 fn bool is_loaded(string path){
 	var i = 0
 	while i < loaded.items.len() {
-		if loaded.items[i] == path { return true }
+		if loaded.items[i].eq(path) { return true }
 		i = i + 1
 	}
 	return false
@@ -1126,7 +1132,7 @@ fn void scope_push(){
 fn int scope_find(string name){
 	var i = sc.names.items.len() - 1
 	while i >= 0 {
-		if sc.names.items[i] == name { return i }
+		if sc.names.items[i].eq(name) { return i }
 		i = i - 1
 	}
 	return -1
@@ -1159,7 +1165,7 @@ fn string find_global_in_mod(string mod, string name){
 	var mi = 0
 	while mi < mods.items.len() {
 		var m = mods.items[mi]
-		if m.name == mod {
+		if m.name.eq(mod) {
 			var i = 0
 			while i < nkids(m.ast) {
 				var d = kid(m.ast, i)
@@ -1178,7 +1184,7 @@ fn string find_global_type_in_mod(string mod, string name){
 	var mi = 0
 	while mi < mods.items.len() {
 		var m = mods.items[mi]
-		if m.name == mod {
+		if m.name.eq(mod) {
 			var i = 0
 			while i < nkids(m.ast) {
 				var d = kid(m.ast, i)
@@ -1409,7 +1415,7 @@ fn string check_expr(Node e, string hint){
 		var s = find_struct(bt)
 		var i = 0
 		while i < s.fnames.items.len() {
-			if s.fnames.items[i] == e.sval {
+			if s.fnames.items[i].eq(e.sval) {
 				e.tname = s.ftypes[i]
 				return e.tname
 			}
