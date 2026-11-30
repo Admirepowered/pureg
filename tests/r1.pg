@@ -1,0 +1,3 @@
+fn void main(){
+	os.print("a-b-c".replaceAll("-", "+"))
+}

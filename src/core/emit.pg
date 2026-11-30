@@ -941,7 +941,7 @@ fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
 	// 不能设太大：x64 下每槽 8 字节，保底 1280 意味着每帧 10KB，
 	// 而 parse_expr 有 7 层递归链，很快就把 1MB 栈耗尽。
 	var nslots = count_local_vars(fnode) + 16
-	var floor_slots = 192
+	var floor_slots = 768
 	if nslots < floor_slots { nslots = floor_slots }
 	var framesz = nslots * 4
 	if asm.is64(a) { framesz = asm.align16(nslots * 8) }

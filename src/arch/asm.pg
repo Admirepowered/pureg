@@ -853,11 +853,10 @@ fn void win_call(Asm a, int iat_addr, int nargs){
 	if nstack < 0 { nstack = 0 }
 	var frame = align16(32 + nstack * 8)
 
-	// 对齐在编译期算定，不用运行时分支：
-	// frame 取 16 的倍数，且再额外 +8 抹平「调用点已压奇数个字节」的偏差。
-	// 恢复时用同一定值，不需要暂存 rsp。
-	var frame2 = frame
-	if n % 2 == 1 { frame2 = frame + 8 }
+	// 对齐在编译期算定，不用运行时分支。
+	// 但调用点可能已经 push 过奇数个值，rsp 未必对齐，
+	// 所以额外留 8 字节垫片，保证 (rsp - frame2) 一定是 16 的倍数。
+	var frame2 = align16(frame + 8)
 	sub_ri(a, RSP, frame2)
 
 	// 栈参数写到 shadow space 之后

@@ -390,8 +390,9 @@ fn int[:] pe_build(PeImage p){
 		pd(w, 0x1000)                // HeapCommit 低
 		pd(w, 0)                     // HeapCommit 高
 	} else {
-		pd(w, 0x100000)              // StackReserve
-		pd(w, 0x100000)              // StackCommit
+		// 编译器是深递归程序，与 x64 保持一致给 16MB
+		pd(w, 0x1000000)             // StackReserve
+		pd(w, 0x1000000)             // StackCommit
 		pd(w, 0x100000)              // HeapReserve
 		pd(w, 0x1000)                // HeapCommit
 	}
