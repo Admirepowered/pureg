@@ -1,0 +1,25 @@
+struct S0 {
+	public int x
+	public int y
+}
+public fn int h0(){ return 0 }
+struct S1 {
+	public int x
+	public int y
+}
+public fn int h1(){ return 1 }
+struct S2 {
+	public int x
+	public int y
+}
+public fn int h2(){ return 2 }
+struct S3 {
+	public int x
+	public int y
+}
+public fn int h3(){ return 3 }
+struct S4 {
+	public int x
+	public int y
+}
+public fn int h4(){ return 4 }

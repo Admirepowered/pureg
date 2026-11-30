@@ -1,0 +1,5 @@
+import gg3
+fn void main(){
+	gg3.setn(77)
+	os.printInt(gg3.getn())
+}

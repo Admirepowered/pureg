@@ -1,0 +1,3 @@
+var gbuf: int[:] = []
+public fn void push1(int v){ gbuf.push(v) }
+public fn int getln(){ return gbuf.len() }

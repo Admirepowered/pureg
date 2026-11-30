@@ -1,0 +1,11 @@
+import arch.pe
+fn void main(){
+	var p = pe.pe_new_mode(64)
+	os.printInt(p.mode)
+	os.printInt(pe.pe_is64(p))
+	p.text = [144, 144]
+	var out = pe.pe_build(p)
+	os.printInt(out.len())
+	os.printInt(out[0])
+	os.printInt(out[1])
+}

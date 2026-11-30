@@ -1,0 +1,12 @@
+struct S {
+	public string h
+}
+fn S mk(){
+	var p = S.new()
+	p.h = "abcdefghijkl"
+	return p
+}
+fn void main(){
+	var q = mk()
+	os.printInt(1)
+}

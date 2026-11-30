@@ -1,0 +1,4 @@
+import bs1
+fn void main(){
+	os.printInt(bs1.mk())
+}

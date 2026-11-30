@@ -1,0 +1,23 @@
+struct Big {
+	public int[:] a
+	public int[:] b
+	public int c
+	public int d
+	public int e
+	public int f
+	public int g
+	public string h
+	public int i
+}
+fn Big mk(int m){
+	var p = Big.new()
+	p.c = 1
+	p.h = "dll"
+	p.i = m
+	return p
+}
+fn void main(){
+	var q = mk(64)
+	os.printInt(q.i)
+	os.print(q.h)
+}

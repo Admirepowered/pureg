@@ -1,0 +1,6 @@
+struct S {
+	public int n
+}
+var gs: S = S.new()
+public fn void setn(int v){ gs.n = v }
+public fn int getn(){ return gs.n }

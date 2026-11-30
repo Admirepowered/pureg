@@ -1,0 +1,7 @@
+import arch.asm
+fn void main(){
+	var a = asm.asm_new_mode(0x403000, 64)
+	os.printInt(a.mode)
+	os.printInt(asm.is64(a))
+	os.printInt(a.base)
+}

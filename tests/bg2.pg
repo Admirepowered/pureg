@@ -1,0 +1,4 @@
+import bg1
+fn void main(){
+	os.printInt(bg1.g0(1))
+}

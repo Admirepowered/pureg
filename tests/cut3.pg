@@ -1,0 +1,3103 @@
+// ===================================================================
+// self/pgc.pg — PureG bootstrap compiler, stage 1 (written in PureG)
+//
+// 这是 stage0 (stage0/pg0.c) 的逐函数移植。两者必须产生
+// 逐字节相同的 C 输出，fixpoint 由 build.ps1 校验。
+//
+// 管线: source -> lex -> parse -> collect -> check -> emit
+// ===================================================================
+//
+// 词法/语法/类型检查/代码生成全部在同一个文件里，
+// 用 stage0 支持的最小子集写成。
+
+// ------------------------------------------------------------------
+// 常量
+// ------------------------------------------------------------------
+var TOK_EOF: int = 0
+var TOK_ID: int = 1
+var TOK_INT: int = 2
+var TOK_FLOAT: int = 3
+var TOK_STR: int = 4
+var TOK_PUNCT: int = 5
+var TOK_KW: int = 6
+
+var N_MODULE: int = 1
+var N_IMPORT: int = 2
+var N_GLOBAL: int = 3
+var N_FUNC: int = 4
+var N_STRUCT: int = 5
+var N_FIELD: int = 6
+var N_PARAM: int = 7
+var N_BLOCK: int = 8
+var N_LET: int = 9
+var N_IF: int = 10
+var N_WHILE: int = 11
+var N_BREAK: int = 12
+var N_CONTINUE: int = 13
+var N_RET: int = 14
+var N_ASSIGN: int = 15
+var N_EXPRSTMT: int = 16
+var N_INT: int = 17
+var N_FLOAT: int = 18
+var N_STR: int = 19
+var N_BOOL: int = 20
+var N_IDENT: int = 21
+var N_TYPENAME: int = 22
+var N_BIN: int = 23
+var N_UN: int = 24
+var N_CALL: int = 25
+var N_INDEX: int = 26
+var N_FIELDACC: int = 27
+var N_ARRLIT: int = 28
+
+// ------------------------------------------------------------------
+// 全局状态
+// ------------------------------------------------------------------
+var cur_file: string = ""
+var toks: TokList = TokList.new()
+var ntoks: int = 0
+var tp: int = 0
+
+var keys: string = "import public fn let var if else while break continue return true false void int float string bool struct "
+var keylist: StringList = StringList.new()
+
+// ------------------------------------------------------------------
+// 结构体
+// ------------------------------------------------------------------
+struct Tok {
+	public int kind
+	public string text
+	public int ival
+	public float fval
+	public int line
+}
+
+struct Node {
+	public int kind
+	public string sval
+	public string tname
+	public string csym
+	public int ival
+	public float fval
+	public int line
+	public NodeList kids
+}
+
+struct NodeList {
+	public Node[:] items
+}
+
+struct TokList {
+	public Tok[:] items
+}
+
+struct StringList {
+	public string[:] items
+}
+
+struct Mod {
+	public string name
+	public Node ast
+}
+
+struct ModList {
+	public Mod[:] items
+}
+
+struct FnSig {
+	public string mod
+	public string name
+	public string ret
+	public StringList ptypes
+	public StringList pnames
+}
+
+struct FnList {
+	public FnSig[:] items
+}
+
+struct StructSig {
+	public string name
+	public StringList fnames
+	public string[:] ftypes
+}
+
+struct StructList {
+	public StructSig[:] items
+}
+
+struct Scope {
+	public StringList names
+	public string[:] types
+	public int[:] mut
+}
+
+var mods: ModList = ModList.new()
+var fns: FnList = FnList.new()
+var structs: StructList = StructList.new()
+
+var include_dirs: StringList = StringList.new()
+var loaded: StringList = StringList.new()
+var sc: Scope = Scope.new()
+var cur_mod: string = ""
+var cur_ret: string = "void"
+var OUT: sb = os.sb()
+var ind: int = 0
+
+// ==================================================================
+// 小工具
+// ==================================================================
+fn void die(string msg){
+	os.eprint("pgc: " + cur_file + ": " + msg)
+	os.exit(1)
+}
+
+fn void die_at(int line, string msg){
+	die("line " + line.str() + ": " + msg)
+}
+
+fn void nlk(){
+	OUT.push("\n")
+	var i = 0
+	while i < ind {
+		OUT.push("  ")
+		i = i + 1
+	}
+}
+
+fn void ein(string s){
+	OUT.push(s)
+}
+
+fn void eini(int v){
+	OUT.pushInt(v)
+}
+
+// ==================================================================
+// 列表操作
+// ==================================================================
+fn void nodes_push(NodeList l, Node n){ l.items.push(n) }
+fn Node nodes_get(NodeList l, int i){ return l.items[i] }
+fn int nodes_len(NodeList l){ return l.items.len() }
+
+fn Mod mkmod(string name, Node ast){
+	var m = Mod.new()
+	m.name = name
+	m.ast = ast
+	return m
+}
+
+fn FnSig mkfn(string mod, string name, string ret){
+	var f = FnSig.new()
+	f.mod = mod
+	f.name = name
+	f.ret = ret
+	return f
+}
+
+fn StructSig mkstruct(string name){
+	var s = StructSig.new()
+	s.name = name
+	return s
+}
+
+fn Node mknode(int kind){
+	var n = Node.new()
+	n.kind = kind
+	n.sval = ""
+	n.tname = ""
+	n.csym = ""
+	n.ival = 0
+	n.fval = 0.0
+	n.line = 0
+	return n
+}
+
+fn Node mknode1(int kind, string s){
+	var n = mknode(kind)
+	n.sval = s
+	return n
+}
+
+fn void addk(Node n, Node k){ nodes_push(n.kids, k) }
+fn Node kid(Node n, int i){ return nodes_get(n.kids, i) }
+fn int nkids(Node n){ return nodes_len(n.kids) }
+
+fn void strs_push(StringList l, string s){ l.items.push(s) }
+fn string strs_get(StringList l, int i){ return l.items[i] }
+fn int strs_len(StringList l){ return l.items.len() }
+
+fn bool is_arr(string t){
+	if t.len() < 3 { return false }
+	return t.sub(t.len() - 3, t.len()) == "[:]"
+}
+
+fn string arr_elem(string t){
+	if t.len() < 3 { return "" }
+	return t.sub(0, t.len() - 3)
+}
+
+fn string arr_of(string elem){
+	return elem + "[:]"
+}
+
+fn bool seq(string a, string b){
+	return a == b
+}
+
+// ==================================================================
+// 词法
+// ==================================================================
+fn void tok_push(int kind, string text, int line){
+	var t = Tok.new()
+	t.kind = kind
+	t.text = text
+	t.ival = 0
+	t.fval = 0.0
+	t.line = line
+	toks.items.push(t)
+	ntoks = ntoks + 1
+}
+
+fn bool is_digit(int c){
+	return c >= 48 && c <= 57
+}
+
+fn bool is_alpha(int c){
+	if c >= 97 && c <= 122 { return true }
+	if c >= 65 && c <= 90 { return true }
+	return c == 95
+}
+
+fn bool is_alnum(int c){
+	if is_alpha(c) { return true }
+	return is_digit(c)
+}
+
+fn bool is_hex(int c){
+	if c >= 48 && c <= 57 { return true }
+	if c >= 97 && c <= 102 { return true }
+	if c >= 65 && c <= 70 { return true }
+	return false
+}
+
+var keys_ready: bool = false
+
+fn void ensure_keys(){
+	if keys_ready { return }
+	keys_ready = true
+	split_keys()
+}
+
+fn bool is_keyword(string w){
+	ensure_keys()
+	var i = 0
+	while i < keylist.items.len() {
+		if keylist.items[i] == w { return true }
+		i = i + 1
+	}
+	return false
+}
+
+fn bool is_type_kw(string s){
+	if s == "int" { return true }
+	if s == "float" { return true }
+	if s == "string" { return true }
+	if s == "bool" { return true }
+	if s == "void" { return true }
+	if s == "sb" { return true }
+	return false
+}
+
+fn void lex(string src){
+	var i = 0
+	var line = 1
+	var n = src.len()
+	while i < n {
+		var c = src.at(i)
+		if c == 10 {
+			line = line + 1
+			i = i + 1
+			continue
+		}
+		if c == 32 || c == 9 || c == 13 {
+			i = i + 1
+			continue
+		}
+		if c == 47 && i + 1 < n && src.at(i + 1) == 47 {
+			while i < n && src.at(i) != 10 { i = i + 1 }
+			continue
+		}
+		if c == 47 && i + 1 < n && src.at(i + 1) == 42 {
+			i = i + 2
+			while i + 1 < n {
+				if src.at(i) == 42 && src.at(i + 1) == 47 {
+					i = i + 1
+					break
+				}
+				if src.at(i) == 10 { line = line + 1 }
+				i = i + 1
+			}
+			i = i + 2
+			continue
+		}
+		if is_alpha(c) {
+			var a = i
+			while i < n && is_alnum(src.at(i)) { i = i + 1 }
+			var w = src.sub(a, i)
+			if is_keyword(w) {
+				tok_push(TOK_KW, w, line)
+			} else {
+				tok_push(TOK_ID, w, line)
+			}
+			continue
+		}
+		if c == 48 && i + 1 < n && (src.at(i + 1) == 120 || src.at(i + 1) == 88) {
+			var hx = i
+			var hv = 0
+			i = i + 2
+			while i < n && is_hex(src.at(i)) {
+				var hd = src.at(i)
+				if hd >= 48 && hd <= 57 {
+					hv = hv * 16 + (hd - 48)
+				} else if hd >= 97 && hd <= 102 {
+					hv = hv * 16 + (hd - 97 + 10)
+				} else {
+					hv = hv * 16 + (hd - 65 + 10)
+				}
+				i = i + 1
+			}
+			if i == hx + 2 { die_at(line, "malformed hex literal") }
+			tok_push(TOK_INT, src.sub(hx, i), line)
+			toks.items[ntoks - 1].ival = hv
+			continue
+		}
+		if is_digit(c) {
+			var a = i
+			var isf = false
+			while i < n && is_digit(src.at(i)) { i = i + 1 }
+			if i + 1 < n && src.at(i) == 46 && is_digit(src.at(i + 1)) {
+				isf = true
+				i = i + 1
+				while i < n && is_digit(src.at(i)) { i = i + 1 }
+			}
+			if i < n && (src.at(i) == 101 || src.at(i) == 69) {
+				var j = i + 1
+				if j < n && (src.at(j) == 43 || src.at(j) == 45) { j = j + 1 }
+				if j < n && is_digit(src.at(j)) {
+					isf = true
+					i = j
+					while i < n && is_digit(src.at(i)) { i = i + 1 }
+				}
+			}
+			var w = src.sub(a, i)
+			if isf {
+				tok_push(TOK_FLOAT, w, line)
+				toks.items[ntoks - 1].fval = w.toFloat()
+			} else {
+				tok_push(TOK_INT, w, line)
+				toks.items[ntoks - 1].ival = w.toInt()
+			}
+			continue
+		}
+		if c == 34 {
+			var b = os.sb()
+			i = i + 1
+			while i < n && src.at(i) != 34 {
+				if src.at(i) == 92 && i + 1 < n {
+					var e = src.at(i + 1)
+					i = i + 2
+					if e == 110 {
+						b.pushChar(10)
+					} else if e == 116 {
+						b.pushChar(9)
+					} else if e == 114 {
+						b.pushChar(13)
+					} else if e == 48 {
+						b.pushChar(0)
+					} else if e == 92 {
+						b.pushChar(92)
+					} else if e == 34 {
+						b.pushChar(34)
+					} else {
+						b.pushChar(92)
+						b.pushChar(e)
+					}
+					continue
+				}
+				if src.at(i) == 10 { line = line + 1 }
+				b.pushChar(src.at(i))
+				i = i + 1
+			}
+			if i >= n { die_at(line, "unterminated string literal") }
+			i = i + 1
+			tok_push(TOK_STR, b.str(), line)
+			continue
+		}
+		var two = src.sub(i, i + 2)
+		if two == "==" || two == "!=" || two == "<=" || two == ">=" ||
+		   two == "&&" || two == "||" || two == "+=" || two == "-=" ||
+		   two == "*=" || two == "/=" || two == "++" || two == "--" ||
+		   two == "<<" || two == ">>" {
+			tok_push(TOK_PUNCT, two, line)
+			i = i + 2
+			continue
+		}
+		var one = src.sub(i, i + 1)
+		if one != "+" && one != "-" && one != "*" && one != "/" && one != "%" &&
+		   one != "=" && one != "<" && one != ">" && one != "!" && one != "(" &&
+		   one != ")" && one != "{" && one != "}" && one != "[" && one != "]" &&
+		   one != "," && one != "." && one != ":" && one != ";" &&
+		   one != "&" && one != "|" && one != "^" {
+			die_at(line, "unexpected character")
+		}
+		tok_push(TOK_PUNCT, one, line)
+		i = i + 1
+	}
+	tok_push(TOK_EOF, "", line)
+}
+
+// ==================================================================
+// 语法
+// ==================================================================
+fn int cur_kind(){ return toks.items[tp].kind }
+fn string cur_text(){ return toks.items[tp].text }
+fn int cur_line(){ return toks.items[tp].line }
+
+fn int peek_kind(int k){
+	var i = tp + k
+	if i >= ntoks { i = ntoks - 1 }
+	return toks.items[i].kind
+}
+
+fn string peek_text(int k){
+	var i = tp + k
+	if i >= ntoks { i = ntoks - 1 }
+	return toks.items[i].text
+}
+
+fn bool is_punct(string s){
+	if cur_kind() != TOK_PUNCT { return false }
+	return cur_text() == s
+}
+
+fn bool is_kw(string s){
+	if cur_kind() != TOK_KW { return false }
+	return cur_text() == s
+}
+
+fn void expect_punct(string s){
+	if !is_punct(s) {
+		die_at(cur_line(), "expected '" + s + "' but got '" + cur_text() + "'")
+	}
+	tp = tp + 1
+}
+
+fn string expect_id(){
+	if cur_kind() != TOK_ID {
+		die_at(cur_line(), "expected identifier but got '" + cur_text() + "'")
+	}
+	var s = cur_text()
+	tp = tp + 1
+	return s
+}
+
+fn string expect_member(){
+	if cur_kind() == TOK_ID || cur_kind() == TOK_KW {
+		var s = cur_text()
+		tp = tp + 1
+		return s
+	}
+	die_at(cur_line(), "expected member name but got '" + cur_text() + "'")
+	return ""
+}
+
+fn string parse_type(){
+	var base = ""
+	if cur_kind() == TOK_KW && is_type_kw(cur_text()) {
+		base = cur_text()
+		tp = tp + 1
+	} else if cur_kind() == TOK_ID {
+		base = cur_text()
+		tp = tp + 1
+		if is_punct(".") && peek_kind(1) == TOK_ID {
+			tp = tp + 1
+			base = cur_text()
+			tp = tp + 1
+		}
+	} else {
+		die_at(cur_line(), "expected a type name")
+	}
+	if is_punct("[") {
+		if !(peek_kind(1) == TOK_PUNCT && peek_text(1) == ":") {
+			die_at(cur_line(), "array type must be written T[:]")
+		}
+		tp = tp + 3
+		return base + "[:]"
+	}
+	return base
+}
+
+fn Node parse_block(){
+	var b = mknode(N_BLOCK)
+	expect_punct("{")
+	while !is_punct("}") {
+		if cur_kind() == TOK_EOF { die_at(cur_line(), "unexpected end of file inside block") }
+		addk(b, parse_stmt())
+	}
+	expect_punct("}")
+	return b
+}
+
+fn Node parse_primary(){
+	var k = cur_kind()
+	var ln = cur_line()
+	if k == TOK_INT {
+		var n = mknode(N_INT)
+		n.ival = toks.items[tp].ival
+		n.line = ln
+		tp = tp + 1
+		return n
+	}
+	if k == TOK_FLOAT {
+		var n = mknode(N_FLOAT)
+		n.fval = toks.items[tp].fval
+		n.line = ln
+		tp = tp + 1
+		return n
+	}
+	if k == TOK_STR {
+		var n = mknode1(N_STR, cur_text())
+		n.line = ln
+		tp = tp + 1
+		return n
+	}
+	if is_kw("true") || is_kw("false") {
+		var n = mknode(N_BOOL)
+		if is_kw("true") { n.ival = 1 } else { n.ival = 0 }
+		n.line = ln
+		tp = tp + 1
+		return n
+	}
+	if k == TOK_ID {
+		var n = mknode1(N_IDENT, cur_text())
+		n.line = ln
+		tp = tp + 1
+		return n
+	}
+	if k == TOK_KW && is_type_kw(cur_text()) {
+		var n = mknode1(N_TYPENAME, cur_text())
+		n.line = ln
+		tp = tp + 1
+		return n
+	}
+	if is_punct("(") {
+		tp = tp + 1
+		var e = parse_expr()
+		expect_punct(")")
+		return e
+	}
+	if is_punct("[") {
+		var n = mknode(N_ARRLIT)
+		n.line = ln
+		tp = tp + 1
+		while !is_punct("]") {
+			addk(n, parse_expr())
+			if is_punct(",") { tp = tp + 1 } else { break }
+		}
+		expect_punct("]")
+		return n
+	}
+	die_at(ln, "unexpected token '" + cur_text() + "' in expression")
+	return mknode(N_INT)
+}
+
+fn Node parse_postfix(){
+	var e = parse_primary()
+	while true {
+		if is_punct("(") {
+			var call = mknode(N_CALL)
+			call.line = cur_line()
+			addk(call, e)
+			tp = tp + 1
+			while !is_punct(")") {
+				addk(call, parse_expr())
+				if is_punct(",") { tp = tp + 1 } else { break }
+			}
+			expect_punct(")")
+			e = call
+			continue
+		}
+		if is_punct(".") {
+			var ln = cur_line()
+			tp = tp + 1
+			var fa = mknode(N_FIELDACC)
+			fa.line = ln
+			fa.sval = expect_member()
+			addk(fa, e)
+			e = fa
+			continue
+		}
+		if is_punct("[") {
+			var ix = mknode(N_INDEX)
+			ix.line = cur_line()
+			tp = tp + 1
+			addk(ix, e)
+			addk(ix, parse_expr())
+			expect_punct("]")
+			e = ix
+			continue
+		}
+		break
+	}
+	return e
+}
+
+fn Node parse_unary(){
+	if is_punct("!") || is_punct("-") {
+		var n = mknode(N_UN)
+		n.sval = cur_text()
+		n.line = cur_line()
+		tp = tp + 1
+		addk(n, parse_unary())
+		return n
+	}
+	return parse_postfix()
+}
+
+fn Node bin_node(string op, Node l, Node r){
+	var n = mknode(N_BIN)
+	n.sval = op
+	addk(n, l)
+	addk(n, r)
+	return n
+}
+
+fn Node parse_mul(){
+	var l = parse_unary()
+	while is_punct("*") || is_punct("/") || is_punct("%") {
+		var op = cur_text()
+		tp = tp + 1
+		l = bin_node(op, l, parse_unary())
+	}
+	return l
+}
+
+fn Node parse_add(){
+	var l = parse_mul()
+	while is_punct("+") || is_punct("-") {
+		var op = cur_text()
+		tp = tp + 1
+		l = bin_node(op, l, parse_mul())
+	}
+	return l
+}
+
+fn Node parse_bitshift(){
+	var l = parse_add()
+	while is_punct("<<") || is_punct(">>") {
+		var op = cur_text()
+		tp = tp + 1
+		l = bin_node(op, l, parse_add())
+	}
+	return l
+}
+
+fn Node parse_bitand(){
+	var l = parse_bitshift()
+	while is_punct("&") {
+		var op = cur_text()
+		tp = tp + 1
+		l = bin_node(op, l, parse_bitshift())
+	}
+	return l
+}
+
+fn Node parse_bitxor(){
+	var l = parse_bitand()
+	while is_punct("^") {
+		var op = cur_text()
+		tp = tp + 1
+		l = bin_node(op, l, parse_bitand())
+	}
+	return l
+}
+
+fn Node parse_bitor(){
+	var l = parse_bitxor()
+	while is_punct("|") {
+		var op = cur_text()
+		tp = tp + 1
+		l = bin_node(op, l, parse_bitxor())
+	}
+	return l
+}
+
+fn Node parse_rel(){
+	var l = parse_bitor()
+	while is_punct("<") || is_punct("<=") || is_punct(">") || is_punct(">=") {
+		var op = cur_text()
+		tp = tp + 1
+		l = bin_node(op, l, parse_bitor())
+	}
+	return l
+}
+
+fn Node parse_eq(){
+	var l = parse_rel()
+	while is_punct("==") || is_punct("!=") {
+		var op = cur_text()
+		tp = tp + 1
+		l = bin_node(op, l, parse_rel())
+	}
+	return l
+}
+
+fn Node parse_and(){
+	var l = parse_eq()
+	while is_punct("&&") {
+		var op = cur_text()
+		tp = tp + 1
+		l = bin_node(op, l, parse_eq())
+	}
+	return l
+}
+
+fn Node parse_or(){
+	var l = parse_and()
+	while is_punct("||") {
+		var op = cur_text()
+		tp = tp + 1
+		l = bin_node(op, l, parse_and())
+	}
+	return l
+}
+
+fn Node parse_expr(){ return parse_or() }
+
+fn Node parse_stmt(){
+	if is_kw("let") || is_kw("var") {
+		var mut = 0
+		if is_kw("var") { mut = 1 }
+		tp = tp + 1
+		var n = mknode(N_LET)
+		n.ival = mut
+		n.line = cur_line()
+		n.sval = expect_id()
+		if is_punct(":") {
+			tp = tp + 1
+			n.tname = parse_type()
+		}
+		if is_punct("=") {
+			tp = tp + 1
+			addk(n, parse_expr())
+		}
+		return n
+	}
+	if (cur_kind() == TOK_KW && is_type_kw(cur_text())) ||
+	   (cur_kind() == TOK_ID && peek_kind(1) == TOK_ID) {
+		var t = parse_type()
+		var n = mknode(N_LET)
+		n.ival = 1
+		n.line = cur_line()
+		n.sval = expect_id()
+		n.tname = t
+		if is_punct("=") {
+			tp = tp + 1
+			addk(n, parse_expr())
+		}
+		return n
+	}
+	if is_kw("if") {
+		var n = mknode(N_IF)
+		n.line = cur_line()
+		tp = tp + 1
+		addk(n, parse_expr())
+		addk(n, parse_block())
+		if is_kw("else") {
+			tp = tp + 1
+			if is_kw("if") {
+				addk(n, parse_stmt())
+			} else {
+				addk(n, parse_block())
+			}
+		}
+		return n
+	}
+	if is_kw("while") {
+		var n = mknode(N_WHILE)
+		n.line = cur_line()
+		tp = tp + 1
+		addk(n, parse_expr())
+		addk(n, parse_block())
+		return n
+	}
+	if is_kw("break") {
+		tp = tp + 1
+		return mknode(N_BREAK)
+	}
+	if is_kw("continue") {
+		tp = tp + 1
+		return mknode(N_CONTINUE)
+	}
+	if is_kw("return") {
+		var n = mknode(N_RET)
+		n.line = cur_line()
+		tp = tp + 1
+		if !is_punct("}") && !is_punct(",") {
+			addk(n, parse_expr())
+		}
+		return n
+	}
+	var e = parse_expr()
+	var ln = cur_line()
+	if is_punct("=") || is_punct("+=") || is_punct("-=") || is_punct("*=") || is_punct("/=") {
+		var a = mknode(N_ASSIGN)
+		a.sval = cur_text()
+		a.line = ln
+		tp = tp + 1
+		addk(a, e)
+		addk(a, parse_expr())
+		return a
+	}
+	if is_punct("++") || is_punct("--") {
+		var a = mknode(N_ASSIGN)
+		a.sval = cur_text()
+		a.line = ln
+		tp = tp + 1
+		addk(a, e)
+		addk(a, mknode(N_INT))
+		return a
+	}
+	var s = mknode(N_EXPRSTMT)
+	s.line = ln
+	addk(s, e)
+	return s
+}
+
+fn Node parse_func(){
+	var f = mknode(N_FUNC)
+	f.ival = 0
+	if is_kw("public") {
+		f.ival = 1
+		tp = tp + 1
+	}
+	if !is_kw("fn") { die_at(cur_line(), "expected 'fn'") }
+	tp = tp + 1
+	f.tname = parse_type()
+	f.sval = expect_id()
+	f.line = cur_line()
+	expect_punct("(")
+	while !is_punct(")") {
+		var pm = mknode(N_PARAM)
+		pm.tname = parse_type()
+		pm.sval = expect_id()
+		addk(f, pm)
+		if is_punct(",") { tp = tp + 1 } else { break }
+	}
+	expect_punct(")")
+	addk(f, parse_block())
+	return f
+}
+
+fn Node parse_struct(){
+	var s = mknode(N_STRUCT)
+	if is_kw("public") { tp = tp + 1 }
+	if !is_kw("struct") { die_at(cur_line(), "expected 'struct'") }
+	tp = tp + 1
+	s.sval = expect_id()
+	expect_punct("{")
+	while !is_punct("}") {
+		var fd = mknode(N_FIELD)
+		if is_kw("public") { tp = tp + 1 }
+		fd.tname = parse_type()
+		fd.sval = expect_id()
+		addk(s, fd)
+	}
+	expect_punct("}")
+	return s
+}
+
+fn Node parse_module(string name){
+	var m = mknode(N_MODULE)
+	m.sval = name
+	while cur_kind() != TOK_EOF {
+		if is_kw("import") {
+			var im = mknode(N_IMPORT)
+			tp = tp + 1
+			// 支持 import a.b.c —— 点号分隔的模块路径，内部转成 a/b/c。
+			// 例如根目录的 main.pg 写 `import src.suanshu` 会加载 src/suanshu.pg。
+			var acc = expect_id()
+			while is_punct(".") {
+				tp = tp + 1
+				acc = acc + "/" + expect_id()
+			}
+			im.sval = acc
+			addk(m, im)
+			continue
+		}
+		if is_kw("public") && peek_kind(1) == TOK_KW && peek_text(1) == "struct" {
+			tp = tp + 1
+			addk(m, parse_struct())
+			continue
+		}
+		if is_kw("struct") {
+			addk(m, parse_struct())
+			continue
+		}
+		if is_kw("public") || is_kw("fn") {
+			addk(m, parse_func())
+			continue
+		}
+		if is_kw("var") || is_kw("let") {
+			var g = mknode(N_GLOBAL)
+			if is_kw("var") { g.ival = 1 } else { g.ival = 0 }
+			tp = tp + 1
+			g.sval = expect_id()
+			expect_punct(":")
+			g.tname = parse_type()
+			if is_punct("=") {
+				tp = tp + 1
+				addk(g, parse_expr())
+			}
+			addk(m, g)
+			continue
+		}
+		die_at(cur_line(), "unexpected top-level token '" + cur_text() + "'")
+	}
+	return m
+}
+
+// ==================================================================
+// 符号查找
+// ==================================================================
+fn StructSig find_struct(string name){
+	if name.len() == 0 { return mkstruct("") }
+	var i = 0
+	while i < structs.items.len() {
+		if structs.items[i].name == name { return structs.items[i] }
+		i = i + 1
+	}
+	return mkstruct("")
+}
+
+fn bool has_struct(string name){
+	if name.len() == 0 { return false }
+	var i = 0
+	while i < structs.items.len() {
+		if structs.items[i].name == name { return true }
+		i = i + 1
+	}
+	return false
+}
+
+fn bool has_fn(string mod, string name){
+	var i = 0
+	while i < fns.items.len() {
+		if fns.items[i].mod == mod && fns.items[i].name == name { return true }
+		i = i + 1
+	}
+	return false
+}
+
+fn FnSig find_fn(string mod, string name){
+	var i = 0
+	while i < fns.items.len() {
+		if fns.items[i].mod == mod && fns.items[i].name == name { return fns.items[i] }
+		i = i + 1
+	}
+	return mkfn("", "", "")
+}
+
+fn Mod find_mod(string name){
+	var i = 0
+	while i < mods.items.len() {
+		if mods.items[i].name == name { return mods.items[i] }
+		i = i + 1
+	}
+	return mkmod("", mknode(N_MODULE))
+}
+
+fn bool has_mod(string name){
+	var i = 0
+	while i < mods.items.len() {
+		if mods.items[i].name == name { return true }
+		i = i + 1
+	}
+	return false
+}
+
+fn bool is_loaded(string path){
+	var i = 0
+	while i < loaded.items.len() {
+		if loaded.items[i] == path { return true }
+		i = i + 1
+	}
+	return false
+}
+
+// ==================================================================
+// C 类型映射
+// ==================================================================
+fn string c_type(string t){
+	if t == "int" { return "long long" }
+	if t == "float" { return "double" }
+	if t == "string" { return "const char *" }
+	if t == "bool" { return "int" }
+	if t == "void" { return "void" }
+	if t == "sb" { return "PgSb *" }
+	if is_arr(t) {
+		var e = arr_elem(t)
+		if e == "int" { return "PgIVec *" }
+		if e == "float" { return "PgFVec *" }
+		if e == "string" { return "PgSVec *" }
+		return "PgGVec *"
+	}
+	return t + " *"
+}
+
+fn string vec_new_fn(string t){
+	var e = arr_elem(t)
+	if e == "int" { return "pg_ivec_new" }
+	if e == "float" { return "pg_fvec_new" }
+	if e == "string" { return "pg_svec_new" }
+	return "pg_gvec_new"
+}
+
+fn string vec_push_fn(string t){
+	var e = arr_elem(t)
+	if e == "int" { return "pg_ivec_push" }
+	if e == "float" { return "pg_fvec_push" }
+	if e == "string" { return "pg_svec_push" }
+	return "pg_gvec_push"
+}
+
+fn string vec_get_fn(string t){
+	var e = arr_elem(t)
+	if e == "int" { return "pg_ivec_get" }
+	if e == "float" { return "pg_fvec_get" }
+	if e == "string" { return "pg_svec_get" }
+	return "pg_gvec_get"
+}
+
+fn string vec_set_fn(string t){
+	var e = arr_elem(t)
+	if e == "int" { return "pg_ivec_set" }
+	if e == "float" { return "pg_fvec_set" }
+	if e == "string" { return "pg_svec_set" }
+	return "pg_gvec_set"
+}
+
+fn string vec_len_fn(string t){
+	var e = arr_elem(t)
+	if e == "int" { return "pg_ivec_len" }
+	if e == "float" { return "pg_fvec_len" }
+	if e == "string" { return "pg_svec_len" }
+	return "pg_gvec_len"
+}
+
+fn string vec_trunc_fn(string t){
+	var e = arr_elem(t)
+	if e == "int" { return "pg_ivec_truncate" }
+	if e == "float" { return "pg_fvec_truncate" }
+	if e == "string" { return "pg_svec_truncate" }
+	return "pg_gvec_truncate"
+}
+
+fn bool elem_needs_cast(string arrtype){
+	var e = arr_elem(arrtype)
+	if e == "int" { return false }
+	if e == "float" { return false }
+	if e == "string" { return false }
+	return true
+}
+
+// ==================================================================
+// 作用域
+// ==================================================================
+fn void scope_push(){
+	sc.names = StringList.new()
+	var noTypes: string[:] = []
+	var noMut: int[:] = []
+	sc.types = noTypes
+	sc.mut = noMut
+}
+
+fn int scope_find(string name){
+	var i = sc.names.items.len() - 1
+	while i >= 0 {
+		if sc.names.items[i] == name { return i }
+		i = i - 1
+	}
+	return -1
+}
+
+fn bool scope_is_local(string name){
+	return scope_find(name) >= 0
+}
+
+fn int scope_mark(){
+	return sc.names.items.len()
+}
+
+fn void scope_restore(int mark){
+	sc.names.items.truncate(mark)
+	sc.types.truncate(mark)
+	sc.mut.truncate(mark)
+}
+
+fn void scope_add(string name, string type, int mut, int line){
+	if scope_find(name) >= 0 {
+		die_at(line, "variable '" + name + "' redeclared in the same block")
+	}
+	sc.names.items.push(name)
+	sc.types.push(type)
+	sc.mut.push(mut)
+}
+
+fn string find_global_in_mod(string mod, string name){
+	var mi = 0
+	while mi < mods.items.len() {
+		var m = mods.items[mi]
+		if m.name == mod {
+			var i = 0
+			while i < nkids(m.ast) {
+				var d = kid(m.ast, i)
+				if d.kind == N_GLOBAL && d.sval == name {
+					return "g_" + m.name + "_" + name
+				}
+				i = i + 1
+			}
+		}
+		mi = mi + 1
+	}
+	return ""
+}
+
+fn string find_global_type_in_mod(string mod, string name){
+	var mi = 0
+	while mi < mods.items.len() {
+		var m = mods.items[mi]
+		if m.name == mod {
+			var i = 0
+			while i < nkids(m.ast) {
+				var d = kid(m.ast, i)
+				if d.kind == N_GLOBAL && d.sval == name { return d.tname }
+				i = i + 1
+			}
+		}
+		mi = mi + 1
+	}
+	return ""
+}
+
+fn string find_global(string name){
+	var mi = 0
+	while mi < mods.items.len() {
+		var m = mods.items[mi]
+		var i = 0
+		while i < nkids(m.ast) {
+			var d = kid(m.ast, i)
+			if d.kind == N_GLOBAL && d.sval == name {
+				return "g_" + m.name + "_" + name
+			}
+			i = i + 1
+		}
+		mi = mi + 1
+	}
+	return ""
+}
+
+fn string find_global_type(string name){
+	var mi = 0
+	while mi < mods.items.len() {
+		var m = mods.items[mi]
+		var i = 0
+		while i < nkids(m.ast) {
+			var d = kid(m.ast, i)
+			if d.kind == N_GLOBAL && d.sval == name { return d.tname }
+			i = i + 1
+		}
+		mi = mi + 1
+	}
+	return ""
+}
+
+fn bool is_os_import(string name){
+	if name == "os" { return true }
+	var mi = 0
+	while mi < mods.items.len() {
+		var m = mods.items[mi]
+		var i = 0
+		while i < nkids(m.ast) {
+			var d = kid(m.ast, i)
+			if d.kind == N_IMPORT && d.sval == name { return true }
+			i = i + 1
+		}
+		mi = mi + 1
+	}
+	return false
+}
+
+// ==================================================================
+// 类型检查
+// ==================================================================
+fn string builtin_os_ret(string name){
+	if name == "print" { return "void" }
+	if name == "write" { return "void" }
+	if name == "eprint" { return "void" }
+	if name == "readFile" { return "string" }
+	if name == "writeFile" { return "bool" }
+	if name == "exists" { return "bool" }
+	if name == "run" { return "int" }
+	if name == "argc" { return "int" }
+	if name == "arg" { return "string" }
+	if name == "exit" { return "void" }
+	if name == "str" { return "string" }
+	if name == "int" { return "int" }
+	if name == "float" { return "float" }
+	if name == "now" { return "int" }
+	if name == "sb" { return "sb" }
+	if name == "writeBytes" { return "bool" }
+	if name == "printInt" { return "void" }
+	if name == "printChar" { return "void" }
+	return ""
+}
+
+fn string method_ret(string recv, string m){
+	if is_arr(recv) {
+		var el = arr_elem(recv)
+		if m == "len" { return "int" }
+		if m == "push" { return "void" }
+		if m == "get" { return el }
+		if m == "set" { return "void" }
+		if m == "truncate" { return "void" }
+		if m == "join" { return "string" }
+		return ""
+	}
+	if recv == "string" {
+		if m == "len" { return "int" }
+		if m == "at" { return "int" }
+		if m == "sub" { return "string" }
+		if m == "cat" { return "string" }
+		if m == "eq" { return "bool" }
+		if m == "indexOf" { return "int" }
+		if m == "contains" { return "bool" }
+		if m == "toInt" { return "int" }
+		if m == "toFloat" { return "float" }
+		if m == "upper" { return "string" }
+		if m == "trim" { return "string" }
+		if m == "startsWith" { return "bool" }
+		if m == "replaceAll" { return "string" }
+		return ""
+	}
+	if recv == "int" {
+		if m == "str" { return "string" }
+		if m == "float" { return "float" }
+		return ""
+	}
+	if recv == "float" {
+		if m == "str" { return "string" }
+		if m == "int" { return "int" }
+		return ""
+	}
+	if recv == "bool" {
+		if m == "str" { return "string" }
+		return ""
+	}
+	if recv == "sb" {
+		if m == "push" { return "void" }
+		if m == "pushInt" { return "void" }
+		if m == "pushFloat" { return "void" }
+		if m == "pushChar" { return "void" }
+		if m == "str" { return "string" }
+		if m == "len" { return "int" }
+		if m == "clear" { return "void" }
+		return ""
+	}
+	return ""
+}
+
+fn string arith_result(string a, string b, int line){
+	if (a == "float" || b == "float") && (a == "int" || a == "float") && (b == "int" || b == "float") {
+		return "float"
+	}
+	if a == "int" && b == "int" { return "int" }
+	if a == "float" && b == "float" { return "float" }
+	die_at(line, "arithmetic on non-numeric operands")
+	return "int"
+}
+
+fn string check_expr(Node e, string hint){
+	if e.kind == N_INT {
+		e.tname = "int"
+		return e.tname
+	}
+	if e.kind == N_FLOAT {
+		e.tname = "float"
+		return e.tname
+	}
+	if e.kind == N_STR {
+		e.tname = "string"
+		return e.tname
+	}
+	if e.kind == N_BOOL {
+		e.tname = "bool"
+		return e.tname
+	}
+	if e.kind == N_TYPENAME {
+		e.tname = "type:" + e.sval
+		return e.tname
+	}
+	if e.kind == N_IDENT {
+		var si = scope_find(e.sval)
+		if si >= 0 {
+			e.tname = sc.types[si]
+			e.csym = "v_" + e.sval
+			return e.tname
+		}
+		var g = find_global(e.sval)
+		if g.len() > 0 {
+			e.tname = find_global_type(e.sval)
+			e.csym = g
+			return e.tname
+		}
+		if e.sval == "os" || is_os_import(e.sval) {
+			e.tname = "module"
+			return e.tname
+		}
+		die_at(e.line, "undefined variable '" + e.sval + "'")
+		return ""
+	}
+	if e.kind == N_INDEX {
+		var bt = check_expr(kid(e, 0), "")
+		var it = check_expr(kid(e, 1), "int")
+		if it != "int" { die_at(e.line, "index must be int") }
+		// 字符串按字节索引，返回 int
+		if bt == "string" {
+			e.tname = "int"
+			return e.tname
+		}
+		if !is_arr(bt) { die_at(e.line, "indexing a non-array value") }
+		e.tname = arr_elem(bt)
+		return e.tname
+	}
+	if e.kind == N_FIELDACC {
+		if kid(e, 0).kind == N_IDENT && !scope_is_local(kid(e, 0).sval) && has_struct(e.sval) {
+			e.tname = e.sval
+			return e.tname
+		}
+		if kid(e, 0).kind == N_IDENT && !scope_is_local(kid(e, 0).sval) && has_mod(kid(e, 0).sval) {
+			var g = find_global_in_mod(kid(e, 0).sval, e.sval)
+			if g.len() > 0 {
+				e.tname = find_global_type_in_mod(kid(e, 0).sval, e.sval)
+				e.csym = g
+				return e.tname
+			}
+		}
+		var bt = check_expr(kid(e, 0), "")
+		if !has_struct(bt) {
+			die_at(e.line, "field access '." + e.sval + "' on non-struct type '" + bt + "'")
+		}
+		var s = find_struct(bt)
+		var i = 0
+		while i < s.fnames.items.len() {
+			if s.fnames.items[i] == e.sval {
+				e.tname = s.ftypes[i]
+				return e.tname
+			}
+			i = i + 1
+		}
+		die_at(e.line, "struct '" + bt + "' has no field '" + e.sval + "'")
+		return ""
+	}
+	if e.kind == N_UN {
+		var t = check_expr(kid(e, 0), "")
+		if e.sval == "!" {
+			e.tname = "bool"
+			return e.tname
+		}
+		if t != "int" && t != "float" { die_at(e.line, "unary '-' needs a number") }
+		e.tname = t
+		return e.tname
+	}
+	if e.kind == N_BIN {
+		var lt = check_expr(kid(e, 0), "")
+		var rt = check_expr(kid(e, 1), "")
+		var op = e.sval
+		if op == "+" {
+			if lt == "string" || rt == "string" {
+				e.tname = "string"
+				return e.tname
+			}
+			e.tname = arith_result(lt, rt, e.line)
+			return e.tname
+		}
+		if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" ||
+		   op == ">=" || op == "&&" || op == "||" {
+			if lt == "string" && rt == "string" && op != "==" && op != "!=" {
+				die_at(e.line, "string only supports == and !=")
+			}
+			e.tname = "bool"
+			return e.tname
+		}
+		if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
+			if (!(lt == "int" || lt == "bool")) || (!(rt == "int" || rt == "bool")) {
+				die_at(e.line, "bitwise operators need int operands")
+			}
+			e.tname = "int"
+			return e.tname
+		}
+		e.tname = arith_result(lt, rt, e.line)
+		return e.tname
+	}
+	if e.kind == N_ARRLIT {
+		var i = 0
+		var el = ""
+		if nkids(e) == 0 {
+			if hint.len() == 0 || !is_arr(hint) {
+				die_at(e.line, "empty array literal needs a type context")
+			}
+			e.tname = hint
+			return e.tname
+		}
+		while i < nkids(e) {
+			var h = ""
+			if hint.len() > 0 && is_arr(hint) { h = arr_elem(hint) }
+			var t = check_expr(kid(e, i), h)
+			if i == 0 {
+				el = t
+			} else if t != el {
+				if t == "int" && el == "float" {
+					el = el
+				} else if t == "float" && el == "int" {
+					el = "float"
+				} else {
+					die_at(e.line, "array literal elements must share one type")
+				}
+			}
+			i = i + 1
+		}
+		e.tname = arr_of(el)
+		return e.tname
+	}
+	if e.kind == N_CALL {
+		return check_call(e, hint)
+	}
+	die_at(e.line, "unsupported expression kind")
+	return ""
+}
+
+fn string check_call(Node e, string hint){
+	var callee = kid(e, 0)
+	var argc = nkids(e) - 1
+	if callee.kind == N_IDENT && has_struct(callee.sval) {
+		var ss = find_struct(callee.sval)
+		if argc != ss.fnames.items.len() {
+			die_at(e.line, "struct constructor arity mismatch")
+		}
+		var i = 0
+		while i < argc {
+			check_expr(kid(e, i + 1), ss.ftypes[i])
+			i = i + 1
+		}
+		e.tname = ss.name
+		e.csym = "mk_" + ss.name
+		return e.tname
+	}
+	if callee.kind == N_IDENT {
+		if !has_fn(cur_mod, callee.sval) {
+			die_at(e.line, "unknown function '" + callee.sval + "' (type or 'module.name')")
+		}
+		var f = find_fn(cur_mod, callee.sval)
+		if argc != f.ptypes.items.len() { die_at(e.line, "argument count mismatch") }
+		var i = 0
+		while i < argc {
+			check_expr(kid(e, i + 1), f.ptypes.items[i])
+			i = i + 1
+		}
+		e.tname = f.ret
+		e.csym = "m_" + f.mod + "_" + f.name
+		return e.tname
+	}
+	if callee.kind == N_FIELDACC {
+		// Type.new() / mod.Type.new()
+		if callee.sval == "new" {
+			var base = kid(callee, 0)
+			var tn = ""
+			if base.kind == N_IDENT && !scope_is_local(base.sval) && has_struct(base.sval) {
+				tn = base.sval
+			} else if base.kind == N_FIELDACC && has_struct(base.sval) {
+				tn = base.sval
+			}
+			if tn.len() > 0 {
+				if argc != 0 { die_at(e.line, "Type.new() takes no arguments") }
+				e.tname = tn
+				e.csym = "zero_" + tn
+				return e.tname
+			}
+		}
+		var base = kid(callee, 0)
+		var mname = callee.sval
+		var is_local = base.kind == N_IDENT && scope_is_local(base.sval)
+		if base.kind == N_IDENT && !is_local && base.sval == "os" {
+			var rt = builtin_os_ret(mname)
+			if rt.len() == 0 { die_at(e.line, "os has no function '" + mname + "'") }
+			var i = 0
+			while i < argc {
+				check_expr(kid(e, i + 1), "")
+				i = i + 1
+			}
+			e.tname = rt
+			e.csym = "os." + mname
+			return e.tname
+		}
+		if base.kind == N_IDENT && !is_local && has_fn(base.sval, mname) {
+			var f = find_fn(base.sval, mname)
+			if argc != f.ptypes.items.len() { die_at(e.line, "argument count mismatch") }
+			var i = 0
+			while i < argc {
+				check_expr(kid(e, i + 1), f.ptypes.items[i])
+				i = i + 1
+			}
+			e.tname = f.ret
+			e.csym = "m_" + f.mod + "_" + f.name
+			return e.tname
+		}
+		if base.kind == N_IDENT && !is_local && !has_fn(base.sval, mname) && !has_mod(base.sval) && base.sval != "os" {
+			// 继续，可能是方法
+		}
+		var bt = check_expr(base, "")
+		var rt = method_ret(bt, mname)
+		if rt.len() == 0 {
+			die_at(e.line, "type '" + bt + "' has no method '." + mname + "'")
+		}
+		e.tname = rt
+		e.csym = "." + mname
+		var i = 0
+		while i < argc {
+			check_expr(kid(e, i + 1), "")
+			i = i + 1
+		}
+		return e.tname
+	}
+	die_at(e.line, "unsupported call form")
+	return ""
+}
+
+// ==================================================================
+// 代码生成
+// ==================================================================
+fn string c_escape(string s){
+	var b = os.sb()
+	var i = 0
+	while i < s.len() {
+		var c = s.at(i)
+		if c == 34 {
+			b.push("\\\"")
+		} else if c == 92 {
+			b.push("\\\\")
+		} else if c == 10 {
+			b.push("\\n")
+		} else if c == 9 {
+			b.push("\\t")
+		} else if c == 13 {
+			b.push("\\r")
+		} else if c < 32 || c > 126 {
+			b.pushChar(92)
+			b.pushChar(120)
+			var hi = (c / 16) % 16
+			var lo = c % 16
+			b.pushChar(hex_digit(hi))
+			b.pushChar(hex_digit(lo))
+			b.push("\"\"")
+		} else {
+			b.pushChar(c)
+		}
+		i = i + 1
+	}
+	return b.str()
+}
+
+fn int hex_digit(int v){
+	if v < 10 { return 48 + v }
+	return 87 + v
+}
+
+fn void gen_to_str(Node e){
+	var t = e.tname
+	if t == "string" {
+		gen_expr(e)
+		return
+	}
+	if t == "int" {
+		ein("pg_int_str(")
+		gen_expr(e)
+		ein(")")
+		return
+	}
+	if t == "float" {
+		ein("pg_float_str(")
+		gen_expr(e)
+		ein(")")
+		return
+	}
+	if t == "bool" {
+		ein("(")
+		gen_expr(e)
+		ein(" ? \"true\" : \"false\")")
+		return
+	}
+	ein("(pg_str_dup(\"<obj>\"))")
+}
+
+fn void gen_os_arg(Node e, int i){
+	gen_expr(kid(e, i))
+}
+
+fn void gen_os_call(Node e, string fname){
+	if fname == "print" {
+		var t = kid(e, 1).tname
+		if t == "int" {
+			ein("pg_print_int(")
+		} else if t == "float" {
+			ein("pg_print_float(")
+		} else if t == "bool" {
+			ein("pg_print_bool(")
+		} else {
+			ein("pg_print_str(")
+		}
+		gen_expr(kid(e, 1))
+		ein(")")
+		return
+	}
+	if fname == "write" {
+		ein("pg_write_str(")
+		gen_expr(kid(e, 1))
+		ein(")")
+		return
+	}
+	if fname == "eprint" {
+		if kid(e, 1).tname == "int" {
+			ein("pg_eprint_int(")
+			gen_expr(kid(e, 1))
+			ein(")")
+		} else {
+			ein("pg_eprint_str(")
+			gen_to_str(kid(e, 1))
+			ein(")")
+		}
+		return
+	}
+	if fname == "readFile" {
+		ein("pg_read_file(")
+		gen_expr(kid(e, 1))
+		ein(")")
+		return
+	}
+	if fname == "writeFile" {
+		ein("pg_write_file(")
+		gen_expr(kid(e, 1))
+		ein(", ")
+		gen_expr(kid(e, 2))
+		ein(")")
+		return
+	}
+	if fname == "exists" {
+		ein("pg_file_exists(")
+		gen_expr(kid(e, 1))
+		ein(")")
+		return
+	}
+	if fname == "run" {
+		ein("pg_run(")
+		gen_expr(kid(e, 1))
+		ein(")")
+		return
+	}
+	if fname == "argc" {
+		ein("pg_os_argc()")
+		return
+	}
+	if fname == "arg" {
+		ein("pg_os_arg(")
+		gen_expr(kid(e, 1))
+		ein(")")
+		return
+	}
+	if fname == "exit" {
+		ein("exit((int)(")
+		gen_expr(kid(e, 1))
+		ein("))")
+		return
+	}
+	if fname == "str" {
+		gen_to_str(kid(e, 1))
+		return
+	}
+	if fname == "int" {
+		if kid(e, 1).tname == "string" {
+			ein("pg_to_int(")
+			gen_expr(kid(e, 1))
+			ein(")")
+		} else {
+			ein("((long long)(")
+			gen_expr(kid(e, 1))
+			ein("))")
+		}
+		return
+	}
+	if fname == "float" {
+		if kid(e, 1).tname == "string" {
+			ein("pg_to_float(")
+			gen_expr(kid(e, 1))
+			ein(")")
+		} else {
+			ein("((double)(")
+			gen_expr(kid(e, 1))
+			ein("))")
+		}
+		return
+	}
+	if fname == "now" {
+		ein("((long long)time((time_t*)0))")
+		return
+	}
+	if fname == "sb" {
+		ein("pg_sb_new()")
+		return
+	}
+	if fname == "writeBytes" {
+		ein("pg_write_bytes(")
+		gen_expr(kid(e, 1))
+		ein(", ")
+		gen_expr(kid(e, 2))
+		ein(")")
+		return
+	}
+	ein("/* unsupported os.")
+	ein(fname)
+	ein(" */ 0")
+}
+
+fn void gen_method(Node e, Node recv, string m){
+	var rt = recv.tname
+	if is_arr(rt) {
+		var el = arr_elem(rt)
+		if m == "len" {
+			ein(vec_len_fn(rt))
+			ein("(")
+			gen_expr(recv)
+			ein(")")
+			return
+		}
+		if m == "push" {
+			ein(vec_push_fn(rt))
+			ein("(")
+			gen_expr(recv)
+			ein(", ")
+			if elem_needs_cast(rt) { ein("(void *)") }
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
+		if m == "set" {
+			ein(vec_set_fn(rt))
+			ein("(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(", ")
+			if elem_needs_cast(rt) { ein("(void *)") }
+			gen_expr(kid(e, 2))
+			ein(")")
+			return
+		}
+		if m == "get" {
+			if elem_needs_cast(rt) {
+				ein("((")
+				ein(c_type(el))
+				ein(")")
+			}
+			ein(vec_get_fn(rt))
+			ein("(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(")")
+			if elem_needs_cast(rt) { ein(")") }
+			return
+		}
+		if m == "truncate" {
+			ein(vec_trunc_fn(rt))
+			ein("(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
+		if m == "join" {
+			ein("\"\"")
+			return
+		}
+	}
+	if rt == "string" {
+		if m == "len" {
+			ein("pg_str_len(")
+			gen_expr(recv)
+			ein(")")
+			return
+		}
+		if m == "at" {
+			ein("pg_str_char(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
+		if m == "sub" {
+			ein("pg_str_sub(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(", ")
+			gen_expr(kid(e, 2))
+			ein(")")
+			return
+		}
+		if m == "cat" {
+			ein("pg_str_cat(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
+		if m == "eq" {
+			ein("pg_str_eq(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
+		if m == "indexOf" {
+			ein("pg_str_index_of(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
+		if m == "contains" {
+			ein("(pg_str_index_of(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(") >= 0)")
+			return
+		}
+		if m == "toInt" {
+			ein("pg_to_int(")
+			gen_expr(recv)
+			ein(")")
+			return
+		}
+		if m == "toFloat" {
+			ein("pg_to_float(")
+			gen_expr(recv)
+			ein(")")
+			return
+		}
+		if m == "upper" {
+			ein("pg_str_upper(")
+			gen_expr(recv)
+			ein(")")
+			return
+		}
+		if m == "trim" {
+			ein("pg_str_trim(")
+			gen_expr(recv)
+			ein(")")
+			return
+		}
+		if m == "startsWith" {
+			ein("pg_str_starts_with(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
+		if m == "replaceAll" {
+			ein("pg_str_replace_all(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(", ")
+			gen_expr(kid(e, 2))
+			ein(")")
+			return
+		}
+	}
+	if rt == "int" && m == "str" {
+		ein("pg_int_str(")
+		gen_expr(recv)
+		ein(")")
+		return
+	}
+	if rt == "int" && m == "float" {
+		ein("((double)(")
+		gen_expr(recv)
+		ein("))")
+		return
+	}
+	if rt == "float" && m == "str" {
+		ein("pg_float_str(")
+		gen_expr(recv)
+		ein(")")
+		return
+	}
+	if rt == "float" && m == "int" {
+		ein("((long long)(")
+		gen_expr(recv)
+		ein("))")
+		return
+	}
+	if rt == "bool" && m == "str" {
+		ein("(")
+		gen_expr(recv)
+		ein(" ? \"true\" : \"false\")")
+		return
+	}
+	if rt == "sb" {
+		if m == "push" {
+			ein("pg_sb_push_str(")
+			gen_expr(recv)
+			ein(", ")
+			gen_to_str(kid(e, 1))
+			ein(")")
+			return
+		}
+		if m == "pushInt" {
+			ein("pg_sb_push_int(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
+		if m == "pushFloat" {
+			ein("pg_sb_push_float(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
+		if m == "pushChar" {
+			ein("pg_sb_push_char(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
+		if m == "str" {
+			ein("pg_sb_copy_str(")
+			gen_expr(recv)
+			ein(")")
+			return
+		}
+		if m == "len" {
+			ein("pg_sb_len(")
+			gen_expr(recv)
+			ein(")")
+			return
+		}
+		if m == "clear" {
+			ein("pg_sb_clear(")
+			gen_expr(recv)
+			ein(")")
+			return
+		}
+	}
+	ein("/* unsupported method .")
+	ein(m)
+	ein(" on ")
+	ein(rt)
+	ein(" */ 0")
+}
+
+fn void gen_expr(Node e){
+	if e.kind == N_INT {
+		OUT.pushInt(e.ival)
+		ein("LL")
+		return
+	}
+	if e.kind == N_FLOAT {
+		OUT.pushFloat(e.fval)
+		return
+	}
+	if e.kind == N_STR {
+		ein("\"")
+		ein(c_escape(e.sval))
+		ein("\"")
+		return
+	}
+	if e.kind == N_BOOL {
+		if e.ival != 0 { ein("1") } else { ein("0") }
+		return
+	}
+	if e.kind == N_IDENT {
+		ein(e.csym)
+		return
+	}
+	if e.kind == N_TYPENAME {
+		if e.sval == "int" {
+			ein("0LL")
+		} else if e.sval == "float" {
+			ein("0.0")
+		} else if e.sval == "string" {
+			ein("\"\"")
+		} else if e.sval == "bool" {
+			ein("0")
+		} else if e.sval == "sb" {
+			ein("pg_sb_new()")
+		} else {
+			ein("((void)0)")
+		}
+		return
+	}
+	if e.kind == N_INDEX {
+		var bt = kid(e, 0).tname
+		var cast = elem_needs_cast(bt)
+		if cast {
+			ein("((")
+			ein(c_type(arr_elem(bt)))
+			ein(")")
+		}
+		ein(vec_get_fn(bt))
+		ein("(")
+		gen_expr(kid(e, 0))
+		ein(", ")
+		gen_expr(kid(e, 1))
+		ein(")")
+		if cast { ein(")") }
+		return
+	}
+	if e.kind == N_FIELDACC {
+		if e.csym.len() > 0 {
+			ein(e.csym)
+			return
+		}
+		ein("(")
+		gen_expr(kid(e, 0))
+		ein(")->")
+		ein(e.sval)
+		return
+	}
+	if e.kind == N_UN {
+		if e.sval == "!" {
+			ein("(!(")
+			gen_expr(kid(e, 0))
+			ein("))")
+		} else {
+			ein("(-(")
+			gen_expr(kid(e, 0))
+			ein("))")
+		}
+		return
+	}
+	if e.kind == N_BIN {
+		var op = e.sval
+		if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
+			ein("(")
+			gen_expr(kid(e, 0))
+			ein(op)
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
+		if op == "+" && e.tname == "string" {
+			ein("pg_str_cat(")
+			gen_to_str(kid(e, 0))
+			ein(", ")
+			gen_to_str(kid(e, 1))
+			ein(")")
+			return
+		}
+		if op == "==" || op == "!=" {
+			if kid(e, 0).tname == "string" && kid(e, 1).tname == "string" {
+				if op == "!=" { ein("(!") }
+				ein("pg_str_eq(")
+				gen_expr(kid(e, 0))
+				ein(", ")
+				gen_expr(kid(e, 1))
+				ein(")")
+				if op == "!=" { ein(")") }
+				return
+			}
+		}
+		ein("(")
+		gen_expr(kid(e, 0))
+		ein(op)
+		gen_expr(kid(e, 1))
+		ein(")")
+		return
+	}
+	if e.kind == N_CALL {
+		var callee = kid(e, 0)
+		var r = e.csym
+		if r.len() == 0 {
+			if callee.kind == N_IDENT && has_struct(callee.sval) {
+				ein("mk_")
+				ein(callee.sval)
+				ein("(")
+				gen_args(e, 0)
+				ein(")")
+				return
+			}
+			if callee.kind == N_FIELDACC && callee.sval == "new" {
+				var base = kid(callee, 0)
+				var tn = ""
+				if base.kind == N_IDENT { tn = base.sval }
+				if base.kind == N_FIELDACC { tn = base.sval }
+				ein("zero_")
+				ein(tn)
+				ein("()")
+				return
+			}
+			die("internal: unresolved call")
+		}
+		if r == "os.print" || r == "os.write" || r == "os.eprint" ||
+		   r == "os.readFile" || r == "os.writeFile" || r == "os.exists" ||
+		   r == "os.run" || r == "os.argc" || r == "os.arg" ||
+		   r == "os.exit" || r == "os.str" || r == "os.int" ||
+		   r == "os.float" || r == "os.now" || r == "os.sb" || r == "os.writeBytes" {
+			gen_os_call(e, r.sub(3, r.len()))
+			return
+		}
+		if r.at(0) == 46 {
+			gen_method(e, kid(callee, 0), r.sub(1, r.len()))
+			return
+		}
+		ein(r)
+		ein("(")
+		gen_args(e, 0)
+		ein(")")
+		return
+	}
+	ein("/* gen_expr: unhandled */0")
+}
+
+fn void gen_args(Node e, int start){
+	var i = start
+	while i < nkids(e) - 1 {
+		if i > start { ein(", ") }
+		gen_expr(kid(e, i + 1))
+		i = i + 1
+	}
+}
+
+fn void gen_block_body(Node b){
+	var i = 0
+	while i < nkids(b) {
+		gen_stmt(kid(b, i))
+		i = i + 1
+	}
+}
+
+fn void gen_decl(Node n){
+	var t = n.tname
+	if is_arr(t) && nkids(n) > 0 && kid(n, 0).kind == N_ARRLIT {
+		var lit = kid(n, 0)
+		nlk()
+		ein(c_type(t))
+		ein(" v_")
+		ein(n.sval)
+		ein(" = ")
+		ein(vec_new_fn(t))
+		ein("();\n")
+		var i = 0
+		while i < nkids(lit) {
+			nlk()
+			ein(vec_push_fn(t))
+			ein("(v_")
+			ein(n.sval)
+			ein(", ")
+			if elem_needs_cast(t) { ein("(void *)") }
+			gen_expr(kid(lit, i))
+			ein(");\n")
+			i = i + 1
+		}
+		return
+	}
+	if nkids(n) > 0 {
+		nlk()
+		ein(c_type(t))
+		ein(" v_")
+		ein(n.sval)
+		ein(" = ")
+		gen_expr(kid(n, 0))
+		ein(";\n")
+		return
+	}
+	nlk()
+	if is_arr(t) {
+		ein(c_type(t))
+		ein(" v_")
+		ein(n.sval)
+		ein(" = ")
+		ein(vec_new_fn(t))
+		ein("();\n")
+	} else if t == "string" {
+		ein("const char *v_")
+		ein(n.sval)
+		ein(" = \"\";\n")
+	} else if t == "float" {
+		ein("double v_")
+		ein(n.sval)
+		ein(" = 0.0;\n")
+	} else if t == "int" {
+		ein("long long v_")
+		ein(n.sval)
+		ein(" = 0;\n")
+	} else if t == "bool" {
+		ein("int v_")
+		ein(n.sval)
+		ein(" = 0;\n")
+	} else if t == "sb" {
+		ein("PgSb *v_")
+		ein(n.sval)
+		ein(" = pg_sb_new();\n")
+	} else {
+		ein(c_type(t))
+		ein(" v_")
+		ein(n.sval)
+		ein(" = (")
+		ein(c_type(t))
+		ein(")pg_alloc(sizeof(")
+		ein(t)
+		ein("));\n")
+	}
+}
+
+fn void gen_if_chain(Node s){
+	ein("if (")
+	gen_expr(kid(s, 0))
+	ein(") {\n")
+	ind = ind + 1
+	gen_block_body(kid(s, 1))
+	ind = ind - 1
+	nlk()
+	ein("}")
+	if nkids(s) > 2 {
+		var els = kid(s, 2)
+		if els.kind == N_IF {
+			ein(" else ")
+			gen_if_chain(els)
+			return
+		}
+		ein(" else {\n")
+		ind = ind + 1
+		gen_block_body(els)
+		ind = ind - 1
+		nlk()
+		ein("}")
+	}
+}
+
+fn void gen_assign(Node s){
+	var lhs = kid(s, 0)
+	nlk()
+	if lhs.kind == N_IDENT {
+		ein(lhs.csym)
+		if s.sval == "=" {
+			ein(" = ")
+			gen_expr(kid(s, 1))
+			ein(";\n")
+		} else if s.sval == "++" {
+			ein("++;\n")
+		} else if s.sval == "--" {
+			ein("--;\n")
+		} else {
+			ein(" ")
+			ein(s.sval)
+			ein(" ")
+			gen_expr(kid(s, 1))
+			ein(";\n")
+		}
+		return
+	}
+	if lhs.kind == N_FIELDACC && lhs.csym.len() > 0 {
+		ein(lhs.csym)
+		if s.sval == "=" {
+			ein(" = ")
+			gen_expr(kid(s, 1))
+			ein(";\n")
+		} else if s.sval == "++" {
+			ein("++;\n")
+		} else if s.sval == "--" {
+			ein("--;\n")
+		} else {
+			ein(" ")
+			ein(s.sval)
+			ein(" ")
+			gen_expr(kid(s, 1))
+			ein(";\n")
+		}
+		return
+	}
+	if lhs.kind == N_FIELDACC {
+		ein("(")
+		gen_expr(kid(lhs, 0))
+		ein(")->")
+		ein(lhs.sval)
+		if s.sval == "=" {
+			ein(" = ")
+			gen_expr(kid(s, 1))
+			ein(";\n")
+		} else if s.sval == "++" {
+			ein("++;\n")
+		} else if s.sval == "--" {
+			ein("--;\n")
+		} else {
+			ein(" ")
+			ein(s.sval)
+			ein(" ")
+			gen_expr(kid(s, 1))
+			ein(";\n")
+		}
+		return
+	}
+	if lhs.kind == N_INDEX {
+		var bt = kid(lhs, 0).tname
+		ein(vec_set_fn(bt))
+		ein("(")
+		gen_expr(kid(lhs, 0))
+		ein(", ")
+		gen_expr(kid(lhs, 1))
+		ein(", ")
+		if elem_needs_cast(bt) { ein("(void *)") }
+		if s.sval == "=" {
+			gen_expr(kid(s, 1))
+		} else if s.sval == "++" {
+			ein("(")
+			ein(vec_get_fn(bt))
+			ein("(")
+			gen_expr(kid(lhs, 0))
+			ein(", ")
+			gen_expr(kid(lhs, 1))
+			ein(") + 1)")
+		} else if s.sval == "--" {
+			ein("(")
+			ein(vec_get_fn(bt))
+			ein("(")
+			gen_expr(kid(lhs, 0))
+			ein(", ")
+			gen_expr(kid(lhs, 1))
+			ein(") - 1)")
+		} else {
+			ein("(")
+			ein(vec_get_fn(bt))
+			ein("(")
+			gen_expr(kid(lhs, 0))
+			ein(", ")
+			gen_expr(kid(lhs, 1))
+			ein(") ")
+			ein(s.sval.sub(0, 1))
+			ein(" ")
+			gen_expr(kid(s, 1))
+			ein(")")
+		}
+		ein(");\n")
+		return
+	}
+	die_at(s.line, "bad assignment target")
+}
+
+fn void gen_stmt(Node s){
+	if s.kind == N_LET {
+		gen_decl(s)
+		return
+	}
+	if s.kind == N_ASSIGN {
+		gen_assign(s)
+		return
+	}
+	if s.kind == N_EXPRSTMT {
+		nlk()
+		gen_expr(kid(s, 0))
+		ein(";\n")
+		return
+	}
+	if s.kind == N_IF {
+		nlk()
+		gen_if_chain(s)
+		ein("\n")
+		return
+	}
+	if s.kind == N_WHILE {
+		nlk()
+		ein("while (")
+		gen_expr(kid(s, 0))
+		ein(") {\n")
+		ind = ind + 1
+		gen_block_body(kid(s, 1))
+		ind = ind - 1
+		nlk()
+		ein("}\n")
+		return
+	}
+	if s.kind == N_BREAK {
+		nlk()
+		ein("break;\n")
+		return
+	}
+	if s.kind == N_CONTINUE {
+		nlk()
+		ein("continue;\n")
+		return
+	}
+	if s.kind == N_RET {
+		nlk()
+		if nkids(s) > 0 {
+			if cur_ret == "void" {
+				ein("return;\n")
+			} else {
+				ein("return ")
+				gen_expr(kid(s, 0))
+				ein(";\n")
+			}
+		} else {
+			ein("return;\n")
+		}
+		return
+	}
+	if s.kind == N_BLOCK {
+		nlk()
+		ein("{\n")
+		ind = ind + 1
+		gen_block_body(s)
+		ind = ind - 1
+		nlk()
+		ein("}\n")
+		return
+	}
+	die_at(s.line, "unsupported statement in codegen")
+}
+
+// ==================================================================
+// 类型检查 - 语句
+// ==================================================================
+fn void check_decl(Node n){
+	var t = n.tname
+	if nkids(n) > 0 {
+		var hint = t
+		var it = check_expr(kid(n, 0), hint)
+		if t.len() == 0 {
+			t = it
+		} else if is_arr(t) && it != t {
+			if kid(n, 0).kind != N_ARRLIT {
+				die_at(n.line, "cannot initialise '" + t + "' with '" + it + "'")
+			}
+		} else if !is_arr(t) && it != t {
+			if !(t == "float" && it == "int") && !(t == "string" && it == "int") {
+				die_at(n.line, "cannot initialise '" + t + "' with '" + it + "'")
+			}
+		}
+	} else {
+		if t.len() == 0 { die_at(n.line, "declaration needs a type or an initialiser") }
+	}
+	n.tname = t
+	scope_add(n.sval, t, n.ival, n.line)
+}
+
+fn void check_stmt(Node s){
+	if s.kind == N_LET {
+		check_decl(s)
+		return
+	}
+	if s.kind == N_EXPRSTMT {
+		check_expr(kid(s, 0), "")
+		return
+	}
+	if s.kind == N_ASSIGN {
+		check_assign(s)
+		return
+	}
+	if s.kind == N_IF {
+		var ct = check_expr(kid(s, 0), "bool")
+		if ct != "bool" && ct != "int" { die_at(s.line, "if condition must be bool") }
+		check_block(kid(s, 1))
+		if nkids(s) > 2 {
+			var els = kid(s, 2)
+			if els.kind == N_IF {
+				check_stmt(els)
+			} else {
+				check_block(els)
+			}
+		}
+		return
+	}
+	if s.kind == N_WHILE {
+		var ct = check_expr(kid(s, 0), "bool")
+		if ct != "bool" && ct != "int" { die_at(s.line, "while condition must be bool") }
+		check_block(kid(s, 1))
+		return
+	}
+	if s.kind == N_BREAK { return }
+	if s.kind == N_CONTINUE { return }
+	if s.kind == N_RET {
+		if nkids(s) > 0 {
+			var t = check_expr(kid(s, 0), cur_ret)
+			if t.len() > 5 && t.sub(0, 5) == "type:" {
+				var base = t.sub(5, t.len())
+				if cur_ret != "void" && cur_ret != base {
+					die_at(s.line, "return type mismatch")
+				}
+				return
+			}
+			if cur_ret != "void" && t != cur_ret && !(cur_ret == "float" && t == "int") {
+				die_at(s.line, "return type mismatch")
+			}
+		} else if cur_ret != "void" {
+			die_at(s.line, "missing return value")
+		}
+		return
+	}
+	if s.kind == N_BLOCK {
+		check_block(s)
+		return
+	}
+	die_at(s.line, "unsupported statement")
+}
+
+fn void check_assign(Node s){
+	var lhs = kid(s, 0)
+	var lt = ""
+	if lhs.kind == N_IDENT {
+		lt = check_expr(lhs, "")
+		var si = scope_find(lhs.sval)
+		if si >= 0 && sc.mut[si] == 0 {
+			die_at(s.line, "'" + lhs.sval + "' is a 'let' binding and cannot be assigned")
+		}
+	} else if lhs.kind == N_FIELDACC {
+		lt = check_expr(lhs, "")
+	} else if lhs.kind == N_INDEX {
+		lt = check_expr(lhs, "")
+	} else {
+		die_at(s.line, "assignment target must be a variable, field or element")
+	}
+	if s.sval != "=" && s.sval != "++" && s.sval != "--" {
+		check_expr(kid(s, 1), lt)
+	} else if s.sval == "=" {
+		var rt = check_expr(kid(s, 1), lt)
+		if lt != rt && !(lt == "float" && rt == "int") && !(is_arr(lt) && lt == rt) {
+			die_at(s.line, "type mismatch: '" + lt + "' = '" + rt + "'")
+		}
+	}
+}
+
+fn void check_block(Node b){
+	var mark = scope_mark()
+	var i = 0
+	while i < nkids(b) {
+		check_stmt(kid(b, i))
+		i = i + 1
+	}
+	scope_restore(mark)
+}
+
+// ==================================================================
+// 模块加载
+// ==================================================================
+fn string dirname_of(string path){
+	var i = path.len() - 1
+	while i >= 0 {
+		if path.at(i) == 47 || path.at(i) == 92 { return path.sub(0, i) }
+		i = i - 1
+	}
+	return "."
+}
+
+// 模块名 = 文件名去扩展名。模块名会进 C 符号，所以不能含路径分隔符。
+fn string strip_ext(string path){
+	var i = path.len() - 1
+	var slash = 0
+	var j = 0
+	while j < path.len() {
+		if path.at(j) == 47 || path.at(j) == 92 { slash = j + 1 }
+		j = j + 1
+	}
+	while i >= slash {
+		if path.at(i) == 46 { return path.sub(slash, i) }
+		i = i - 1
+	}
+	return path.sub(slash, path.len())
+}
+
+// 模块的唯一标识：用「相对路径去扩展名」，用于判重和 import 解析。
+// 与模块名（进 C 符号）分开，是因为前者要唯一、后者要合法。
+fn string mod_key(string path){
+	var i = path.len() - 1
+	while i >= 0 {
+		if path.at(i) == 46 { break }
+		i = i - 1
+	}
+	var end = path.len()
+	if i > 0 { end = i }
+	var out = ""
+	var j = 0
+	while j < end {
+		var c = path.at(j)
+		if c == 92 { out = out + "/" } else { out = out + path.sub(j, j + 1) }
+		j = j + 1
+	}
+	return out
+}
+
+// name 是否以 prefix 开头（只用后端已支持的 len/sub/eq 实现）
+fn bool has_prefix(string name, string prefix){
+	if name.len() < prefix.len() { return false }
+	return name.sub(0, prefix.len()) == prefix
+}
+
+// name 里是否含有 '/'（跨目录导入）
+fn bool has_slash(string name){
+	var i = 0
+	while i < name.len() {
+		if name.at(i) == 47 { return true }
+		i = i + 1
+	}
+	return false
+}
+
+// import 查找顺序：
+//   1) 带路径的名字（a/b）：先按「项目根相对」找，即 a/b.pg
+//      这样根目录的 main.pg 写 `import src.suanshu` 直接命中 src/suanshu.pg
+//   2) 同级目录：发起 import 的文件所在目录下的 <name>.pg
+//   3) src/ 目录：标准库（asm/pe/rt/x86/emit/pgc 等），
+//      让 src/ 内的文件可以互相 `import asm`
+//   4) -I 追加的目录，按命令行顺序
+fn string resolve_import(string from_file, string name){
+	var cand = ""
+	// 1) 带路径 -> 项目根相对
+	if has_slash(name) {
+		cand = name + ".pg"
+		if os.exists(cand) { return cand }
+	}
+	// 2) 同级
+	cand = dirname_of(from_file) + "/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	// 3) src/ 及其子目录兜底（裸名可以在任一子目录里）
+	cand = "src/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	cand = "src/core/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	cand = "src/arch/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	cand = "src/plat/win/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	cand = "src/plat/linux/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	// 带点号的模块名（arch.asm / plat.win.rt）在换成 / 之后也能命中
+	var slash = ""
+	var di = 0
+	while di < name.len() {
+		if name.at(di) == 46 { slash = slash + "/" } else { slash = slash + name.sub(di, di + 1) }
+		di = di + 1
+	}
+	cand = "src/" + slash + ".pg"
+	if os.exists(cand) { return cand }
+	// 4) -I
+	var i = 0
+	while i < include_dirs.items.len() {
+		cand = include_dirs.items[i] + "/" + name + ".pg"
+		if os.exists(cand) { return cand }
+		i = i + 1
+	}
+	die("cannot find module '" + name + "' (looked for " + name + ".pg in project root, same dir, src/, and -I dirs)")
+	return ""
+}
+
+fn void add_module_sigs(string base, Node m){
+	var i = 0
+	while i < nkids(m) {
+		var d = kid(m, i)
+		if d.kind == N_FUNC {
+			var f = mkfn(base, d.sval, d.tname)
+			var j = 0
+			while j < nkids(d) - 1 {
+				f.ptypes.items.push(kid(d, j).tname)
+				f.pnames.items.push(kid(d, j).sval)
+				j = j + 1
+			}
+			if has_fn(base, d.sval) {
+				die("duplicate function '" + base + "." + d.sval + "'")
+			}
+			fns.items.push(f)
+		}
+		if d.kind == N_STRUCT {
+			var st = mkstruct(d.sval)
+			var j = 0
+			while j < nkids(d) {
+				st.fnames.items.push(kid(d, j).sval)
+				st.ftypes.push(kid(d, j).tname)
+				j = j + 1
+			}
+			if has_struct(st.name) {
+				die("duplicate struct '" + st.name + "'")
+			}
+			structs.items.push(st)
+		}
+		i = i + 1
+	}
+}
+
+fn void load_module(string path){
+	if is_loaded(path) { return }
+	var src = os.readFile(path)
+	if src.len() == 0 {
+		die("cannot read source file '" + path + "'")
+	}
+	var base = strip_ext(path)
+	loaded.items.push(path)
+	cur_file = path
+	// 每个模块独立词法：清空缓冲，避免跨文件/跨次累积
+	toks = TokList.new()
+	ntoks = 0
+	tp = 0
+	lex(src)
+	var m = parse_module(base)
+	var i = 0
+	while i < nkids(m) {
+		var d = kid(m, i)
+		if d.kind == N_IMPORT {
+			if d.sval != "os" {
+				load_module(resolve_import(path, d.sval))
+			}
+		}
+		i = i + 1
+	}
+	mods.items.push(mkmod(base, m))
+	add_module_sigs(base, m)
+}
+
+// ==================================================================
+// 输出
+// ==================================================================
+fn void emit_struct_def(StructSig s){
+	ein("struct ")
+	ein(s.name)
+	ein(" {\n")
+	ind = ind + 1
+	var i = 0
+	while i < s.fnames.items.len() {
+		nlk()
+		ein(c_type(s.ftypes[i]))
+		ein(" ")
+		ein(s.fnames.items[i])
+		ein(";")
+		i = i + 1
+	}
+	ind = ind - 1
+	ein("\n};\n")
+	ein("static ")
+	ein(s.name)
+	ein(" *mk_")
+	ein(s.name)
+	ein("(")
+	if s.fnames.items.len() == 0 {
+		ein("void")
+	}
+	i = 0
+	while i < s.fnames.items.len() {
+		if i > 0 { ein(", ") }
+		ein(c_type(s.ftypes[i]))
+		ein(" v_")
+		ein(s.fnames.items[i])
+		i = i + 1
+	}
+	ein(") {\n")
+	ind = ind + 1
+	nlk()
+	ein(s.name)
+	ein(" *p = (")
+	ein(s.name)
+	ein(" *)pg_alloc(sizeof(")
+	ein(s.name)
+	ein("));\n")
+	i = 0
+	while i < s.fnames.items.len() {
+		nlk()
+		ein("p->")
+		ein(s.fnames.items[i])
+		ein(" = v_")
+		ein(s.fnames.items[i])
+		ein(";\n")
+		i = i + 1
+	}
+	nlk()
+	ein("return p;\n")
+	ind = ind - 1
+	ein("}\n")
+
+	ein("static ")
+	ein(s.name)
+	ein(" *zero_")
+	ein(s.name)
+	ein("(void) {\n")
+	ind = ind + 1
+	nlk()
+	ein(s.name)
+	ein(" *p = (")
+	ein(s.name)
+	ein(" *)pg_alloc(sizeof(")
+	ein(s.name)
+	ein("));\n")
+	i = 0
+	while i < s.fnames.items.len() {
+		var ft = s.ftypes[i]
+		nlk()
+		if is_arr(ft) {
+			ein("p->")
+			ein(s.fnames.items[i])
+			ein(" = ")
+			ein(vec_new_fn(ft))
+			ein("();\n")
+		} else if ft == "string" {
+			ein("p->")
+			ein(s.fnames.items[i])
+			ein(" = \"\";\n")
+		} else if ft == "float" {
+			ein("p->")
+			ein(s.fnames.items[i])
+			ein(" = 0.0;\n")
+		} else if ft == "int" || ft == "bool" {
+			ein("p->")
+			ein(s.fnames.items[i])
+			ein(" = 0;\n")
+		} else if ft == "sb" {
+			ein("p->")
+			ein(s.fnames.items[i])
+			ein(" = pg_sb_new();\n")
+		} else {
+			ein("p->")
+			ein(s.fnames.items[i])
+			ein(" = zero_")
+			ein(ft)
+			ein("();\n")
+		}
+		i = i + 1
+	}
+	nlk()
+	ein("return p;\n")
+	ind = ind - 1
+	ein("}\n")
+}
+
+fn void emit_proto(FnSig f){
+	ein("static ")
+	ein(c_type(f.ret))
+	ein(" m_")
+	ein(f.mod)
+	ein("_")
+	ein(f.name)
+	ein("(")
+	if f.ptypes.items.len() == 0 { ein("void") }
+	var i = 0
+	while i < f.ptypes.items.len() {
+		if i > 0 { ein(", ") }
+		ein(c_type(f.ptypes.items[i]))
+		ein(" v_")
+		ein(f.pnames.items[i])
+		i = i + 1
+	}
+	ein(");\n")
+}
+
+fn void emit_func(Node fnode, string mod){
+	var fsig = find_fn(mod, fnode.sval)
+	var body = kid(fnode, nkids(fnode) - 1)
+	cur_mod = mod
+	cur_ret = fnode.tname
+	ind = 0
+	scope_push()
+	var i = 0
+	while i < fsig.pnames.items.len() {
+		scope_add(fsig.pnames.items[i], fsig.ptypes.items[i], 1, fnode.line)
+		i = i + 1
+	}
+	var mark = scope_mark()
+	i = 0
+	while i < nkids(body) {
+		check_stmt(kid(body, i))
+		i = i + 1
+	}
+	scope_restore(mark)
+
+	ein("static ")
+	ein(c_type(fnode.tname))
+	ein(" m_")
+	ein(mod)
+	ein("_")
+	ein(fnode.sval)
+	ein("(")
+	if fsig.ptypes.items.len() == 0 { ein("void") }
+	i = 0
+	while i < fsig.ptypes.items.len() {
+		if i > 0 { ein(", ") }
+		ein(c_type(fsig.ptypes.items[i]))
+		ein(" v_")
+		ein(fsig.pnames.items[i])
+		i = i + 1
+	}
+	ein(") {\n")
+	ind = 1
+	gen_block_body(body)
+	ind = 0
+	ein("}\n")
+}
+
+fn void emit_global(string mod, Node d){
+	ein("static ")
+	ein(c_type(d.tname))
+	ein(" g_")
+	ein(mod)
+	ein("_")
+	ein(d.sval)
+	ein(";\n")
+}
+
+fn void emit_init(string mod, Node m){
+	ein("static void init_")
+	ein(mod)
+	ein("(void) {\n")
+	ind = 1
+	var i = 0
+	while i < nkids(m) {
+		var d = kid(m, i)
+		if d.kind == N_GLOBAL {
+			cur_mod = mod
+			cur_ret = "void"
+			scope_push()
+			if nkids(d) > 0 {
+				check_expr(kid(d, 0), d.tname)
+				nlk()
+				ein("g_")
+				ein(mod)
+				ein("_")
+				ein(d.sval)
+				ein(" = ")
+				gen_expr(kid(d, 0))
+				ein(";\n")
+			} else if is_arr(d.tname) {
+				nlk()
+				ein("g_")
+				ein(mod)
+				ein("_")
+				ein(d.sval)
+				ein(" = ")
+				ein(vec_new_fn(d.tname))
+				ein("();\n")
+			}
+			ind = 1
+		}
+		i = i + 1
+	}
+	ind = 0
+	ein("}\n")
+}
+
+// ==================================================================
+// main
+// ==================================================================
+// 供其它前端复用的入口：清空状态后加载入口模块。
+// 注意：调用方模块自己也是通过 load_module 载入的，
+// 这里必须保留 include_dirs（由命令行 -I 提供），不能清空。
+var compiling: bool = false
+
+fn void compile_program(string entry){
+	ensure_keys()
+	if compiling { return }
+	compiling = true
+	ntoks = 0
+	tp = 0
+	toks = TokList.new()
+	mods = ModList.new()
+	fns = FnList.new()
+	structs = StructList.new()
+	// loaded 里保留已载入的库模块（含本编译器自身），避免重复解析
+	cur_file = ""
+	load_module(entry)
+	// 解析之后必须做一遍类型检查：
+	// 后端的代码生成完全依赖节点上的 tname（字段偏移、数组元素宽度等），
+	// 只 parse 不 check 会让 tname 全空，生成出全零偏移的代码。
+	check_all()
+	compiling = false
+}
+
+// 对所有已加载模块的函数体做类型检查
+fn void check_all(){
+	var mi = 0
+	while mi < mods.items.len() {
+		var m = mods.items[mi]
+		var i = 0
+		while i < nkids(m.ast) {
+			var d = kid(m.ast, i)
+			if d.kind == N_FUNC { check_function(m.name, d) }
+			i = i + 1
+		}
+		mi = mi + 1
+	}
+}
+
+fn void check_function(string mod, Node fnode){
+	var fsig = find_fn(mod, fnode.sval)
+	var body = kid(fnode, nkids(fnode) - 1)
+	cur_mod = mod
+	cur_ret = fnode.tname
+	scope_push()
+	var i = 0
+	while i < fsig.pnames.items.len() {
+		scope_add(fsig.pnames.items[i], fsig.ptypes.items[i], 1, fnode.line)
+		i = i + 1
+	}
+	var mark = scope_mark()
+	i = 0
+	while i < nkids(body) {
+		check_stmt(kid(body, i))
+		i = i + 1
+	}
+	scope_restore(mark)
+}
+
+// 结构体查询（供后端计算字段偏移）
+fn StructSig struct_lookup(string name){ return find_struct(name) }
+fn bool struct_exists(string name){ return has_struct(name) }
+fn int struct_field_count(string name){
+	var s = find_struct(name)
+	if s.name.len() == 0 { return 0 }
+	return s.fnames.items.len()
+}
+
+// 全局变量的目标符号名（g_mod_name）
+fn string node_csym_of(string mod, string name){
+	return "g_" + mod + "_" + name
+}
+
+// AST 访问辅助（供后端使用）
+fn int node_kind(Node n){ return n.kind }
+fn Node node_kid(Node n, int i){ return kid(n, i) }
+fn int node_nkids(Node n){ return nkids(n) }
+
+fn void usage(){
+	os.eprint("pgc - PureG self-hosted compiler (stage 1)")
+	os.eprint("usage: pgc -o <out.c> [-I <dir>]... <entry.pg>")
+	os.exit(2)
+}
+

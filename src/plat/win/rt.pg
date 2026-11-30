@@ -360,7 +360,16 @@ fn void rt_emit_arg(Asm a, PeImage p, RtImports r){
 fn void rt_emit_exists(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RAX)                       // lpFileName
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.get_file_attributes), 1)
-	asm.cmp_ri(a, asm.RAX, -1)
+	// GetFileAttributesA 返回 32 位值：失败是 0xFFFFFFFF。
+	// x64 下 rax 是 0x00000000FFFFFFFF，直接 cmp rax,-1 永不相等，
+	// 结果恒为「存在」——模块解析因此会加载不存在的路径。
+	// 只比较低 32 位，并显式用 32 位寄存器的语义。
+	if asm.is64(a) {
+		asm.mov_ri(a, asm.RCX, -1)
+		asm.cmp_rr32(a, asm.RAX, asm.RCX)
+	} else {
+		asm.cmp_ri(a, asm.RAX, -1)
+	}
 	var lbl = asm.asm_label(a)
 	var done = asm.asm_label(a)
 	asm.jcc(a, asm.CC_NE, lbl, 0)
@@ -818,9 +827,18 @@ fn void rt_emit_write_bytes(Asm a, PeImage p, RtImports r){
 	// mov_rm 是 mov reg,[base+disp]，直接写会读到元素值而不是地址。
 	asm.mov_rm(a, asm.RDX, asm.RBX, RT_ARR_PTR_OFF)
 	asm.mov_rr(a, asm.RAX, asm.RDI)
-	asm.shl_ri(a, asm.RAX, 2)
+	// 元素宽度随目标变：x64 是 8 字节
+	if asm.is64(a) {
+		asm.shl_ri(a, asm.RAX, 3)
+	} else {
+		asm.shl_ri(a, asm.RAX, 2)
+	}
 	asm.add_rr(a, asm.RDX, asm.RAX)
-	asm.mov_rm32(a, asm.RDX, asm.RDX, 0)         // rdx = 元素值（4 字节）
+	if asm.is64(a) {
+		asm.mov_rm(a, asm.RDX, asm.RDX, 0)
+	} else {
+		asm.mov_rm32(a, asm.RDX, asm.RDX, 0)
+	}
 	asm.mov_rr(a, asm.RAX, asm.RSI)
 	asm.add_rr(a, asm.RAX, asm.RDI)
 	asm.mov_br(a, asm.RAX, 0, asm.RDX)           // buf[i] = dl
@@ -1110,7 +1128,9 @@ fn void gen_arr_grow_bytes(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RDI)
 
 	asm.mov_rr(a, asm.RBX, asm.RAX)              // rbx = 头
-	asm.mov_rm(a, asm.RCX, asm.RBX, RT_ARR_CAP_OFF)
+	// cap 是 4 字节字段：用 mov_rm 读 8 字节会把 ptr 低半部一起读进来，
+	// newcap 变成一个巨大数，分配直接爆掉（长字符串常量必崩的根因）
+	asm.mov_rm32(a, asm.RCX, asm.RBX, RT_ARR_CAP_OFF)
 	asm.shl_ri(a, asm.RCX, 1)                    // newcap
 	asm.push_r(a, asm.RCX)
 	asm.mov_rr(a, asm.RAX, asm.RCX)

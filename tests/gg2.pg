@@ -1,0 +1,5 @@
+import gg1
+fn void main(){
+	gg1.push1(5)
+	os.printInt(gg1.getln())
+}

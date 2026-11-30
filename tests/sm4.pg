@@ -1,0 +1,4 @@
+import sm3
+fn void main(){
+	os.printInt(sm3.f2(20))
+}

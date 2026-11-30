@@ -1,0 +1,10 @@
+import core.emit
+fn void main(){
+	var sb = [0]
+	var i = 0
+	while i < 20 {
+		sb.push(65 + i)
+		i = i + 1
+	}
+	os.printInt(sb.len())
+}

@@ -1,0 +1,4 @@
+import sub.mini
+fn void main(){
+	os.printInt(sub.mini.f1())
+}

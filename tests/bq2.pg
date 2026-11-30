@@ -1,0 +1,4 @@
+import bq1
+fn void main(){
+	os.printInt(bq1.q0(1))
+}

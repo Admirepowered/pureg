@@ -1,0 +1,4 @@
+import bs3
+fn void main(){
+	os.printInt(bs3.h0())
+}

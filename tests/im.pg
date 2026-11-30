@@ -1,0 +1,4 @@
+import core.pgc
+fn void main(){
+	os.printInt(1)
+}

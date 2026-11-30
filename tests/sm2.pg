@@ -1,0 +1,4 @@
+import sm1
+fn void main(){
+	os.printInt(sm1.f1(41))
+}

@@ -1,0 +1,13 @@
+struct S {
+	public int a
+	public string h
+}
+fn S mk(){
+	var p = S.new()
+	p.h = "abcdefghijklmnop"
+	return p
+}
+fn void main(){
+	var q = mk()
+	os.print(q.h)
+}

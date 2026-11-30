@@ -1,0 +1,33 @@
+struct Fn {
+	public string name
+	public int id
+}
+struct FnList {
+	public Fn[:] items
+}
+struct Img {
+	public int[:] text
+	public int[:] data
+	public int entry
+	public FnList imports
+	public string dll
+	public int mode
+}
+fn Img mk(int m){
+	var p = Img.new()
+	p.entry = 5
+	p.dll = "kernel32.dll"
+	p.mode = m
+	var i = 0
+	while i < 10 {
+		p.text.push(65 + i)
+		i = i + 1
+	}
+	return p
+}
+fn void main(){
+	var q = mk(64)
+	os.printInt(q.mode)
+	os.printInt(q.text.len())
+	os.print(q.dll)
+}

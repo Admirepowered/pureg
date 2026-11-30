@@ -1,0 +1,5 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	os.print(pgc.resolve_import("tests/x.pg", "arch.pe"))
+}

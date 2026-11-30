@@ -1,0 +1,110 @@
+// ===================================================================
+// lib/pe.pg — PE32 (Windows x86) 可执行文件生成器
+//
+// 直接拼字节，不依赖链接器：
+//   DOS 头 + DOS stub + PE 签名 + COFF 头 + 可选头 + 节表 + 节内容
+//
+// 只导入 kernel32.dll 的少量 API。我们的运行时用
+// LoadLibraryA/GetProcAddress 自行解析其余 API，因此导入表很小。
+//
+// 布局策略（全部按 FILE_ALIGN=0x200 / SECTION_ALIGN=0x1000）：
+//   RVA   0x1000  .text      代码  + 只读数据（字符串池、导入名）
+//   RVA   0x2000  .data      全局变量（可写）
+//   RVA   0x3000  .idata     导入描述符 / INT / IAT
+//
+// .text 与只读数据放同一节，基址固定 0x400000、无重定位，
+// 于是后端可以用绝对地址直接寻址，代码生成简单很多。
+// ===================================================================
+
+var IMAGE_BASE: int = 0x400000
+var FILE_ALIGN: int = 0x200
+var SEC_ALIGN: int = 0x1000
+
+var DATA_RVA: int = 0x1000
+var IDATA_RVA: int = 0x2000
+var TEXT_RVA: int = 0x3000
+
+struct PgOut {
+	public int[:] b
+}
+
+fn PgOut out_new(){
+	return PgOut.new()
+}
+
+fn void pb(PgOut w, int v){
+	w.b.push(v & 0xFF)
+}
+
+fn void pw(PgOut w, int v){
+	w.b.push(v & 0xFF)
+	w.b.push((v >> 8) & 0xFF)
+}
+
+fn void pd(PgOut w, int v){
+	w.b.push(v & 0xFF)
+	w.b.push((v >> 8) & 0xFF)
+	w.b.push((v >> 16) & 0xFF)
+	w.b.push((v >> 24) & 0xFF)
+}
+
+fn void pfill(PgOut w, int upto){
+	while w.b.len() < upto {
+		pb(w, 0)
+	}
+}
+
+fn int align_up(int v, int a){
+	if a <= 1 { return v }
+	var r = v % a
+	if r == 0 { return v }
+	return v + (a - r)
+}
+
+// ------------------------------------------------------------------
+// 导入表
+// ------------------------------------------------------------------
+struct ImportFn {
+	public string name
+}
+
+struct ImportFnList {
+	public ImportFn[:] items
+}
+
+struct PeImage {
+	public int[:] text        // 代码 + 只读数据的完整 .text 内容
+	public int[:] data        // .data 初始内容
+	public int entry_rva
+	public int text_rva
+	public int data_rva
+	public int idata_rva
+	public ImportFnList imports
+	public string dll
+	public int mode           // asm.MODE32 / asm.MODE64
+}
+
+// x64 也用 400000 基址。
+//
+// PureG 的 int 是 32 位，无法表示 0x140000000 这类高地址；
+// 而 x64 允许把映像加载到 4MB 处（远低于 2GB，任何加载器都接受）。
+// 这样后端所有地址计算仍用 32 位整数，movabs 写出的高 32 位自然是 0。
+fn int pe_imgbase(int mode){
+	return IMAGE_BASE
+}
+
+fn bool pe_is64(PeImage p){
+	return p.mode == 64
+}
+
+fn PeImage pe_new(){
+	return pe_new_mode(32)
+}
+
+fn PeImage pe_new_mode(int mode){
+	var p = PeImage.new()
+	p.entry_rva = TEXT_RVA
+	p.dll = "kernel32.dll"
+	// .data 必须预留出运行时槽区的空间。
+	// 之前这里留空，导致 .data 虚拟大小为 0，所有 rt_slot 写入
+	// （RT_STDOUT / RT_NUMBUF / RT_SCRATCH ...）都越界落到节外内存。

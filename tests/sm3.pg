@@ -1,0 +1,2 @@
+import sm1
+public fn int f2(int a){ return sm1.f1(a) * 2 }

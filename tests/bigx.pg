@@ -1,0 +1,28 @@
+struct Big {
+	public int[:] a
+	public int[:] b
+	public int c
+	public int d
+	public int e
+	public int f
+	public int g
+	public string h
+	public int i
+}
+fn Big mk(int m){
+	var p = Big.new()
+	p.c = 1
+	p.h = "dll"
+	p.i = m
+	var k = 0
+	while k < 256 {
+		p.b.push(0)
+		k = k + 1
+	}
+	return p
+}
+fn void main(){
+	var q = mk(64)
+	os.printInt(q.i)
+	os.printInt(q.b.len())
+}

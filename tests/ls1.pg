@@ -1,0 +1,4 @@
+fn void main(){
+	var s = "abcdefghij"
+	os.print(s)
+}

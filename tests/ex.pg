@@ -1,0 +1,5 @@
+fn void main(){
+	os.printInt(os.exists("tests/x/arch.pe.pg"))
+	os.printInt(os.exists("src/arch/pe.pg"))
+	os.printInt(os.exists("不存在的文件.pg"))
+}

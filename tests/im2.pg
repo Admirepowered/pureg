@@ -1,0 +1,4 @@
+import arch.pe
+fn void main(){
+	os.printInt(1)
+}
