@@ -1,0 +1,4 @@
+import n1
+fn void main(){
+	os.printInt(n1.f3("ab", "cde", 7))
+}

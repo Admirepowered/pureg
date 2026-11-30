@@ -984,8 +984,11 @@ fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
 	// 含嵌套块、不重用）。保底值只用来兜住「统计漏了某种节点」的情况，
 	// 不能设太大：x64 下每槽 8 字节，保底 1280 意味着每帧 10KB，
 	// 而 parse_expr 有 7 层递归链，很快就把 1MB 栈耗尽。
-	var nslots = count_local_vars(fnode) + 16
-	var floor_slots = 768
+	// 统计值再乘 1.5 倍余量：count_local_vars 只数 var/参数，
+	// 而表达式求值过程还会额外占用若干槽（中间结果、循环临时）。
+	var nslots = count_local_vars(fnode)
+	nslots = nslots + nslots / 2 + 32
+	var floor_slots = 256
 	if nslots < floor_slots { nslots = floor_slots }
 	var framesz = nslots * 4
 	if asm.is64(a) { framesz = asm.align16(nslots * 8) }

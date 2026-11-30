@@ -1,0 +1,5 @@
+import core.emit
+fn void main(){
+	os.printInt(emit.host_mode())
+	os.printInt(emit.HOST_BITS)
+}

@@ -1,0 +1,9 @@
+fn bool ends_with(string s, string suf){
+	if s.len() < suf.len() { return false }
+	return s.sub(s.len() - suf.len(), s.len()) == suf
+}
+fn void main(){
+	os.printInt(ends_with("abc.pg", ".pg"))
+	os.printInt(ends_with("ab", ".pg"))
+	os.printInt(os.exists("main.pg"))
+}

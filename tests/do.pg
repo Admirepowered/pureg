@@ -1,0 +1,11 @@
+fn string default_output(string entry){
+	if entry.len() >= 3 {
+		if entry.sub(entry.len() - 3, entry.len()) == ".pg" {
+			return entry.sub(0, entry.len() - 3) + ".exe"
+		}
+	}
+	return entry + ".exe"
+}
+fn void main(){
+	os.print(default_output("tests/x.pg"))
+}
