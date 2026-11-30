@@ -308,7 +308,7 @@ fn int[:] pe_build(PeImage p){
 	pw(w, 3)                         // Subsystem = CUI
 	pw(w, 0x0140)                    // NX_COMPAT|TERMINAL_SERVER_AWARE（与常规链接器一致，不要 DYNAMIC_BASE）
 	pd(w, 0x100000)                  // StackReserve
-	pd(w, 0x10000)                   // StackCommit
+	pd(w, 0x100000)                  // StackCommit：深度递归，4KB 不够
 	pd(w, 0x100000)                  // HeapReserve
 	pd(w, 0x1000)                    // HeapCommit
 	pd(w, 0)                         // LoaderFlags
