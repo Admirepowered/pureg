@@ -1,0 +1,20 @@
+struct S {
+	public int f0
+	public int f1
+	public int f2
+	public int f3
+}
+var g: S[:] = []
+fn void addit(){
+	var t = S.new()
+	t.f0 = 10
+	t.f1 = 11
+	t.f2 = 12
+	t.f3 = 13
+	g.push(t)
+}
+fn void main(){
+	addit()
+	os.printInt(g.len())
+	os.printInt(g[0].f0)
+}

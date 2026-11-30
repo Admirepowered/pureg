@@ -1,0 +1,10 @@
+struct S {
+	public int f0
+	public int f1
+	public int f2
+}
+fn void main(){
+	var t = S.new()
+	t.f2 = 7
+	os.printInt(t.f2)
+}

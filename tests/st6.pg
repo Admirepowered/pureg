@@ -1,0 +1,10 @@
+struct Tok {
+	public int kind
+}
+var toks: Tok[:] = []
+fn void main(){
+	var t = Tok.new()
+	t.kind = 5
+	toks.push(t)
+	os.printInt(toks.len())
+}

@@ -1,0 +1,9 @@
+fn void f4(int a, string b, int c, int d){
+	os.printInt(a)
+	os.print(b)
+	os.printInt(c)
+	os.printInt(d)
+}
+fn void main(){
+	f4(6, "fn", 11, 1)
+}

@@ -1,0 +1,8 @@
+struct Tok {
+	public int kind
+	public string text
+}
+var toks: Tok[:] = []
+fn void main(){
+	os.printInt(1)
+}

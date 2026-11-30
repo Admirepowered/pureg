@@ -1,0 +1,10 @@
+struct Tok {
+	public int kind
+	public float fval
+}
+fn void main(){
+	var t = Tok.new()
+	t.kind = 5
+	t.fval = 0.0
+	os.printInt(t.kind)
+}

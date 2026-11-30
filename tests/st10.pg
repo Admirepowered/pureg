@@ -1,0 +1,16 @@
+struct Tok {
+	public int kind
+}
+var toks: Tok[:] = []
+fn void adder(int k){
+	var t = Tok.new()
+	t.kind = k
+	toks.push(t)
+}
+fn void main(){
+	adder(6)
+	adder(2)
+	os.printInt(toks.len())
+	os.printInt(toks[0].kind)
+	os.printInt(toks[1].kind)
+}

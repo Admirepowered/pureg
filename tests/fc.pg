@@ -1,0 +1,6 @@
+import core.pgc
+import core.emit
+fn void main(){
+	pgc.compile_program("tests/sf4.pg")
+	os.printInt(pgc.struct_field_count("S"))
+}

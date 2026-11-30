@@ -1,0 +1,9 @@
+import core.emit
+import plat.win.rt
+fn void main(){
+	rt.rt_set_mode(64)
+	os.printInt(rt.RT_MODE)
+	os.printInt(emit.field_step())
+	rt.rt_set_mode(32)
+	os.printInt(emit.field_step())
+}

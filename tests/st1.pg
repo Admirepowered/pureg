@@ -1,0 +1,16 @@
+struct Tok {
+	public int kind
+	public string text
+	public int ival
+	public float fval
+	public int line
+}
+var toks: Tok[:] = []
+fn void main(){
+	var t = Tok.new()
+	t.kind = 6
+	t.text = "fn"
+	toks.push(t)
+	os.printInt(toks.len())
+	os.printInt(toks[0].kind)
+}

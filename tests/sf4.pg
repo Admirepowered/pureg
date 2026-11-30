@@ -1,0 +1,9 @@
+struct S {
+	public int f0
+	public int f1
+	public int f2
+	public int f3
+}
+fn void main(){
+	os.printInt(4)
+}

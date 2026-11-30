@@ -1,0 +1,8 @@
+import core.emit
+fn void main(){
+	emit.set_mode(64)
+	os.printInt(emit.CUR_MODE)
+	os.printInt(emit.field_step())
+	os.printInt(emit.elem_step())
+	os.printInt(emit.arr_hdr_size())
+}

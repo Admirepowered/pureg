@@ -1,0 +1,4 @@
+fn int f(int a){ return a + 1 }
+fn void main(){
+	os.printInt(f(41))
+}

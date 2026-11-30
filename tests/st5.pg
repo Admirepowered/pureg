@@ -1,0 +1,4 @@
+fn void main(){
+	var toks: int[:] = []
+	os.printInt(1)
+}

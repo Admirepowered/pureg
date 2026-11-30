@@ -1,0 +1,21 @@
+struct Tok {
+	public int kind
+	public string text
+	public int ival
+	public float fval
+	public int line
+}
+var toks: Tok[:] = []
+fn void push1(int k, string tx, int v, int ln){
+	var t = Tok.new()
+	t.kind = k
+	t.text = tx
+	t.ival = v
+	t.fval = 0.0
+	t.line = ln
+	toks.push(t)
+}
+fn void main(){
+	push1(6, "fn", 11, 1)
+	push1(2, "void", 22, 1)
+}

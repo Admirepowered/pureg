@@ -1,0 +1,21 @@
+struct T {
+	public int kind
+}
+fn void main(){
+	var ts: T[:] = []
+	var i = 0
+	while i < 200 {
+		var t = T.new()
+		t.kind = i
+		ts.push(t)
+		i = i + 1
+	}
+	os.printInt(ts.len())
+	var bad = 0
+	i = 0
+	while i < 200 {
+		if ts[i].kind != i { bad = bad + 1 }
+		i = i + 1
+	}
+	os.printInt(bad)
+}
