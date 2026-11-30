@@ -1,0 +1,6 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.lex("42")
+	os.printInt(pgc.ntoks)
+	os.printInt(pgc.toks.items[0].ival)
+}

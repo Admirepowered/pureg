@@ -1276,6 +1276,65 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				lgen_trim(c, asm.RAX)
 				return
 			}
+		if mm == "toInt" && argc == 0 {
+			// 字符串转整数：可选负号 + 十进制，遇到非数字停止
+			var tiMark = lslot_mark()
+			var vtS = lslot_add("$tiS")
+			var vtI = lslot_add("$tiI")
+			var vtN = lslot_add("$tiN")
+			var vtG = lslot_add("$tiG")
+			lgen_expr(c, recv)
+			asm.mov_mr(a, asm.RBP, vtS, asm.RAX)
+			asm.mov_ri(a, asm.RCX, 0)
+			asm.mov_mr(a, asm.RBP, vtI, asm.RCX)
+			asm.mov_ri(a, asm.RCX, 1)
+			asm.mov_mr(a, asm.RBP, vtN, asm.RCX)
+			// 槽是 rbp 偏移，里面是上一层留下的垃圾，必须先清零
+			asm.mov_ri(a, asm.RCX, 0)
+			asm.mov_mr(a, asm.RBP, vtG, asm.RCX)
+			// 负号
+			asm.mov_rm(a, asm.RBX, asm.RBP, vtS)
+			asm.movzx_mem(a, asm.RAX, asm.RBX)
+			asm.cmp_ri(a, asm.RAX, 45)
+			var tPos = asm.asm_label(a)
+			asm.jcc(a, asm.CC_NE, tPos, 0)
+			asm.mov_ri(a, asm.RCX, -1)
+			asm.mov_mr(a, asm.RBP, vtN, asm.RCX)
+			asm.mov_ri(a, asm.RCX, 1)
+			asm.mov_mr(a, asm.RBP, vtG, asm.RCX)
+			asm.asm_bind(a, tPos)
+
+			var tL = asm.asm_label(a)
+			var tD = asm.asm_label(a)
+			asm.asm_bind(a, tL)
+			asm.mov_rm(a, asm.RBX, asm.RBP, vtS)
+			asm.mov_rm(a, asm.RCX, asm.RBP, vtG)
+			asm.add_rr(a, asm.RBX, asm.RCX)
+			asm.movzx_mem(a, asm.RAX, asm.RBX)
+			// '0'..'9'
+			asm.cmp_ri(a, asm.RAX, 48)
+			asm.jcc(a, asm.CC_L, tD, 0)
+			asm.cmp_ri(a, asm.RAX, 57)
+			asm.jcc(a, asm.CC_G, tD, 0)
+			asm.sub_ri(a, asm.RAX, 48)
+			asm.mov_rm(a, asm.RDI, asm.RBP, vtI)
+			asm.mov_ri(a, asm.RSI, 10)
+			asm.imul_rr(a, asm.RDI, asm.RSI)
+			asm.add_rr(a, asm.RDI, asm.RAX)
+			asm.mov_mr(a, asm.RBP, vtI, asm.RDI)
+			asm.inc_r(a, asm.RCX)
+			asm.mov_mr(a, asm.RBP, vtG, asm.RCX)
+			// 防御：跑过 24 个字符就收手，避免源串没有 NUL 时死循环
+			asm.cmp_ri(a, asm.RCX, 24)
+			asm.jcc(a, asm.CC_GE, tD, 0)
+			asm.jmp_rel32(a, tL, 0)
+			asm.asm_bind(a, tD)
+			asm.mov_rm(a, asm.RAX, asm.RBP, vtI)
+			asm.mov_rm(a, asm.RCX, asm.RBP, vtN)
+			asm.imul_rr(a, asm.RAX, asm.RCX)
+			lslot_release(tiMark)
+			return
+		}
 		if mm == "at" && argc == 1 {
 				var atMark = lslot_mark()
 				var atS = lslot_add("$atS")
@@ -1516,7 +1575,7 @@ fn void lgen_stmt(LCtx c, pgc.Node s){
 			lgen_expr(c, pgc.node_kid(s, 1))
 			asm.mov_rr(a, asm.RCX, asm.RAX)
 			asm.mov_rm(a, asm.RAX, asm.RBP, faB)
-			var ffo = lfield_off(pgc.node_kid(lhs, 0).tname, lhs.sval)
+			var ffo = lfield_off(lfield_base_ty(lhs), lhs.sval)
 			asm.mov_mr(a, asm.RAX, ffo, asm.RCX)
 			lslot_release(faMark)
 			return
@@ -2011,6 +2070,11 @@ fn void lgen_arr_elem_addr(LCtx c){
 
 // 结构体字段偏移：统一 8 字节/字段
 fn int lfield_off(string ty, string field){
+	if ty.len() == 0 { return 0 }
+	// 基址是数组下标时 tname 可能是 T[:] 也可能已是 T，两种都剥一次后缀
+	if ty.len() > 3 {
+		if ty.sub(ty.len() - 3, ty.len()) == "[:]" { ty = ty.sub(0, ty.len() - 3) }
+	}
 	var sp = pgc.struct_lookup(ty)
 	var i = 0
 	var off = 0
@@ -2262,8 +2326,17 @@ fn void lgen_struct_new_rec(LCtx c, string tn){
 	var sp = pgc.struct_lookup(tn)
 	var fi = 0
 	while fi < sp.fnames.items.len() {
-		if pgc.is_arr(sp.ftypes[fi]) {
+		var ft = sp.ftypes[fi]
+		if pgc.is_arr(ft) {
 			lgen_arr_new(c)
+			asm.mov_rr(a, asm.RCX, asm.RAX)
+			asm.mov_rm(a, asm.RAX, asm.RBP, vH)
+			asm.mov_mr(a, asm.RAX, fi * 8, asm.RCX)
+		} else if ft.eq(tn) {
+			// 自引用字段（链表式）：留 0，交给使用者自行赋值
+		} else if pgc.struct_exists(ft) {
+			// 嵌套结构体字段：递归构造，否则访问它的数组会解引用空指针
+			lgen_struct_new_rec(c, ft)
 			asm.mov_rr(a, asm.RCX, asm.RAX)
 			asm.mov_rm(a, asm.RAX, asm.RBP, vH)
 			asm.mov_mr(a, asm.RAX, fi * 8, asm.RCX)
@@ -2281,4 +2354,15 @@ fn bool lmod_exists(string n){
 		i = i + 1
 	}
 	return false
+}
+// 求「字段赋值的基址类型」。
+// 基址可能是 a[i]（N_INDEX，tname 已是元素类型），
+// 也可能是 a.b[i] 这种多层，需要逐层试到能命中字段为止。
+fn string lfield_base_ty(pgc.Node fieldNode){
+	var b = pgc.node_kid(fieldNode, 0)
+	if b.tname.len() > 0 { return b.tname }
+	if pgc.node_kind(b) == pgc.N_INDEX && pgc.nkids(b) > 0 {
+		return pgc.node_kid(b, 0).tname
+	}
+	return ""
 }

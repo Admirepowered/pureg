@@ -1,0 +1,11 @@
+struct LFn {
+	public int label
+	public int off
+}
+var LFN_ITEMS: LFn[:] = []
+fn void main(){
+	var f = LFn.new()
+	LFN_ITEMS.push(f)
+	LFN_ITEMS[0].label = 42
+	os.printInt(LFN_ITEMS[0].label)
+}

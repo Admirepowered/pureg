@@ -2774,10 +2774,13 @@ fn void load_module(string path){
 	var base = strip_ext(path)
 	loaded.items.push(path)
 	cur_file = path
-	// 每个模块独立词法：清空缓冲，避免跨文件/跨次累积
+	// 每个模块独立词法：清空缓冲，避免跨文件/跨次累积。
+	// scope 也必须清空 —— 它记录的是「当前函数体内已声明的名字」，
+	// 跨模块残留会让下一个模块的变量被误判成重复声明。
 	toks = TokList.new()
 	ntoks = 0
 	tp = 0
+	sc = Scope.new()
 	lex(src)
 	var m = parse_module(base)
 	var i = 0

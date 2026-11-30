@@ -1,0 +1,12 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.compile_program("src/arch/codegen.pg")
+	os.printInt(pgc.ntoks)
+	var mx = 0
+	var i = 0
+	while i < pgc.ntoks {
+		if pgc.toks.items[i].line > mx { mx = pgc.toks.items[i].line }
+		i = i + 1
+	}
+	os.printInt(mx)
+}

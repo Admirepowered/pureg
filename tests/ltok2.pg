@@ -1,0 +1,17 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.compile_program("tests/min3.pg")
+	os.printInt(pgc.ntoks)
+	os.printInt(pgc.toks.items[1].kind)
+	os.printInt(pgc.toks.items[1].line)
+	var i = 0
+	var found = -1
+	while i < pgc.ntoks {
+		if pgc.toks.items[i].kind == 2 {
+			if found < 0 { found = i }
+		}
+		i = i + 1
+	}
+	os.printInt(found)
+	if found >= 0 { os.printInt(pgc.toks.items[found].ival) }
+}

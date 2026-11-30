@@ -1,0 +1,11 @@
+struct T {
+	public int a
+	public int b
+}
+var arr: T[:] = []
+fn void main(){
+	var t = T.new()
+	arr.push(t)
+	arr[0].b = 5
+	os.printInt(arr[0].b)
+}

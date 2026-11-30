@@ -1,0 +1,14 @@
+struct Tok {
+	public int kind
+	public int ival
+}
+struct L {
+	public Tok[:] items
+}
+var tl: L = L.new()
+fn void main(){
+	var t = Tok.new()
+	tl.items.push(t)
+	tl.items[0].ival = 77
+	os.printInt(tl.items[0].ival)
+}

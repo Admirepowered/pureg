@@ -1,0 +1,22 @@
+struct S {
+	public string[:] names
+}
+var sc: S = S.new()
+fn void add(string n){
+	sc.names.push(n)
+}
+fn int find(string n){
+	var i = sc.names.len() - 1
+	while i >= 0 {
+		if sc.names[i] == n { return i }
+		i = i - 1
+	}
+	return -1
+}
+fn void main(){
+	add("aa")
+	add("bb")
+	os.printInt(sc.names.len())
+	os.printInt(find("bb"))
+	os.printInt(find("zz"))
+}

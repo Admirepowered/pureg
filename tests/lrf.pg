@@ -1,0 +1,4 @@
+fn void main(){
+	var s = os.readFile("src/arch/codegen.pg")
+	os.printInt(s.len())
+}

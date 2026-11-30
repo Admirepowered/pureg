@@ -1,0 +1,11 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.compile_program("tests/min3.pg")
+	os.printInt(pgc.structs.items.len())
+	var i = 0
+	while i < pgc.structs.items.len() {
+		os.print(pgc.structs.items[i].name)
+		os.print(" ")
+		i = i + 1
+	}
+}

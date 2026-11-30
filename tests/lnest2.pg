@@ -1,0 +1,13 @@
+struct Inner {
+	public int[:] items
+}
+struct Outer {
+	public Inner sub
+}
+var o: Outer = Outer.new()
+fn void main(){
+	o.sub.items.push(5)
+	o.sub.items.push(6)
+	os.printInt(o.sub.items.len())
+	os.printInt(o.sub.items[1])
+}

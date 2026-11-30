@@ -1,0 +1,4 @@
+import arch.asm
+fn void main(){
+	os.printInt(1)
+}

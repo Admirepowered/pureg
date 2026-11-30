@@ -1,0 +1,16 @@
+struct Tok {
+	public int kind
+	public int ival
+}
+var toks: Tok[:] = []
+fn void main(){
+	var t = Tok.new()
+	t.kind = 2
+	toks.push(t)
+	toks.items[0].ival = 77
+	var i = 0
+	while i < toks.items.len() {
+		os.printInt(toks.items[i].ival)
+		i = i + 1
+	}
+}

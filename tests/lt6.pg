@@ -1,0 +1,6 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.compile_program("tests/min3.pg")
+	var tl = pgc.toks
+	os.printInt(tl.items.len())
+}

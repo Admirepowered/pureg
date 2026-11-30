@@ -1,0 +1,16 @@
+struct Tok {
+	public int kind
+	public string text
+	public int ival
+	public int line
+}
+fn void main(){
+	var t = Tok.new()
+	t.ival = 9
+	t.kind = 2
+	t.text = "x"
+	t.line = 1
+	os.printInt(t.ival)
+	os.printInt(t.kind)
+	os.printInt(t.line)
+}

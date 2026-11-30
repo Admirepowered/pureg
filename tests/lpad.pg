@@ -1,0 +1,11 @@
+struct Buf {
+	public int[:] b
+}
+var w: Buf = Buf.new()
+fn void main(){
+	var upto = 20
+	while w.b.len() < upto {
+		w.b.push(0)
+	}
+	os.printInt(w.b.len())
+}

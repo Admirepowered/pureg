@@ -1,0 +1,18 @@
+struct E {
+	public string name
+	public int lbl
+}
+var ITEMS: E[:] = []
+fn void add(string n, int l){
+	var e = E.new()
+	e.name = n
+	e.lbl = l
+	ITEMS.push(e)
+}
+fn void main(){
+	add("aa", 1)
+	add("bb", 2)
+	os.printInt(ITEMS.len())
+	os.print(ITEMS[1].name)
+	os.printInt(ITEMS[1].lbl)
+}

@@ -1,0 +1,6 @@
+import plat.linux.emit_linux
+fn void main(){
+	os.printInt(1)
+	var x = 5
+	os.printInt(x)
+}

@@ -1,0 +1,4 @@
+fn void main(){
+	os.printInt("42".toInt())
+	os.printInt("-7".toInt())
+}

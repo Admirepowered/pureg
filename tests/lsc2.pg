@@ -1,0 +1,10 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.sc = pgc.Scope.new()
+	pgc.scope_add("a", "int", 0, 1)
+	os.printInt(pgc.scope_find("a"))
+	os.printInt(pgc.scope_find("b"))
+	pgc.scope_add("b", "int", 0, 1)
+	os.printInt(pgc.scope_find("b"))
+	os.printInt(pgc.sc.names.items.len())
+}

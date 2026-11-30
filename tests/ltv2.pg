@@ -1,0 +1,16 @@
+struct Tok {
+	public int kind
+	public int ival
+}
+struct TL {
+	public Tok[:] items
+}
+var toks: TL = TL.new()
+var ntoks: int = 0
+fn void main(){
+	var t = Tok.new()
+	toks.items.push(t)
+	ntoks = ntoks + 1
+	toks.items[ntoks - 1].ival = 55
+	os.printInt(toks.items[0].ival)
+}

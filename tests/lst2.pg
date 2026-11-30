@@ -1,0 +1,17 @@
+struct St {
+	public string[:] fnames
+	public string[:] ftypes
+}
+var structs: St[:] = []
+fn void main(){
+	var st = St.new()
+	st.fnames.push("aa")
+	st.ftypes.push("int")
+	structs.push(st)
+	var i = 0
+	while i < st.fnames.len() {
+		os.print(st.fnames[i])
+		i = i + 1
+	}
+	os.printInt(structs.len())
+}
