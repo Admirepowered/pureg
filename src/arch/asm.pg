@@ -857,11 +857,16 @@ fn void win_call(Asm a, int iat_addr, int nargs){
 	if nstack < 0 { nstack = 0 }
 	var frame = align16(32 + nstack * 8)
 
-	// 对齐在编译期算定，不用运行时分支。
-	// 但调用点可能已经 push 过奇数个值，rsp 未必对齐，
-	// 所以额外留 8 字节垫片，保证 (rsp - frame2) 一定是 16 的倍数。
+	// call 时 rsp 必须 16 字节对齐。
+	//
+	// 调用点的 rsp 相对 16 边界可能是 0 或 8，取决于本函数序言
+	// （push rbp 会让它偏 8）以及此前是否 push 过奇数值。
+	// 这里无法在编译期得知，于是用 and 强制对齐 —— 但 and 之后
+	// 无法用固定偏移恢复，所以先把原 rsp 存进 .data 槽。
 	var frame2 = align16(frame + 8)
+	mov_ea_r(a, SLOT_RSP_SAVE, RSP)
 	sub_ri(a, RSP, frame2)
+	and_ri(a, RSP, -16)
 
 	// 栈参数写到 shadow space 之后
 	var si = 4
@@ -888,9 +893,8 @@ fn void win_call(Asm a, int iat_addr, int nargs){
 	}
 
 	call_ea(a, iat_addr)
-	// 恢复：必须加回实际 sub 掉的 frame2（含对齐垫片），
-	// 用 frame 会让栈每调用一次偏移 8 字节，累积后全线错位。
-	add_ri(a, RSP, frame2)
+	// 从槽里精确恢复调用前的 rsp（and 之后无法用固定偏移恢复）
+	mov_r_ea(a, RSP, SLOT_RSP_SAVE)
 	win_args_reset(a)
 }
 // 向上取整到 16 的倍数（对齐用）

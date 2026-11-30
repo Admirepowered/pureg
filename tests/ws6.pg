@@ -1,0 +1,6 @@
+fn void main(){
+	os.printInt(1)
+	var fd = os.socket()
+	os.printInt(2)
+	os.exit(0)
+}
