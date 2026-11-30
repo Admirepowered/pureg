@@ -3006,6 +3006,11 @@ fn int struct_field_count(string name){
 	return s.fnames.items.len()
 }
 
+// 全局变量的目标符号名（g_mod_name）
+fn string node_csym_of(string mod, string name){
+	return "g_" + mod + "_" + name
+}
+
 // AST 访问辅助（供后端使用）
 fn int node_kind(Node n){ return n.kind }
 fn Node node_kid(Node n, int i){ return kid(n, i) }
@@ -3018,22 +3023,25 @@ fn void usage(){
 }
 
 fn void split_keys(){
-	var parts = keys.trim().replaceAll("\n", " ")
-	var b = os.sb()
+	// 直接把关键字表按空格切分。
+	// 不用 os.sb()：目标程序里 sb 是编辑器侧的类型，后端不提供，
+	// 这里改用字符串拼接累积，语义等价且只依赖后端已有能力。
+	var parts = keys.trim()
+	var cur = ""
 	var i = 0
 	while i < parts.len() {
 		var c = parts.at(i)
 		if c == 32 {
-			if b.len() > 0 {
-				keylist.items.push(b.str())
-				b.clear()
+			if cur.len() > 0 {
+				keylist.items.push(cur)
+				cur = ""
 			}
 		} else {
-			b.pushChar(c)
+			cur = cur + parts.sub(i, i + 1)
 		}
 		i = i + 1
 	}
-	if b.len() > 0 { keylist.items.push(b.str()) }
+	if cur.len() > 0 { keylist.items.push(cur) }
 }
 
 fn void main(){

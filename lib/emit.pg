@@ -150,6 +150,20 @@ fn void gen_bin(Ctx c, FnTable ft, pgc.Node e){
 		}
 		return
 	}
+	if op == "&&" || op == "||" {
+		// 逻辑运算：把两个操作数都归一成 0/1 再合成
+		// 栈上是左值（已求值），eax 是右值
+		asm.mov_rr(a, asm.RCX, asm.RAX)
+		asm.pop_r(a, asm.RAX)
+		normalize01(a, asm.RAX)
+		normalize01(a, asm.RCX)
+		if op == "&&" {
+			asm.and_rr(a, asm.RAX, asm.RCX)
+		} else {
+			asm.or_rr(a, asm.RAX, asm.RCX)
+		}
+		return
+	}
 	if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
 		x86.gen_cmp(c.cur, op)
 		return
@@ -248,6 +262,11 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				rt.rt_emit_print_int_err(a, c.img, c.rti)
 				return
 			}
+			if m == "sb" {
+				// sb = 字节缓冲，复用数组布局 [len][cap][data 1字节/元素]
+				gen_arr_new(c)
+				return
+			}
 			if m == "argc" {
 				// 入口桩把 argc/argv 存进 .data 的两个槽
 				asm.mov_r_ea(a, asm.RAX, pe.IMAGE_BASE + pe.DATA_RVA + 48)
@@ -271,6 +290,17 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				rt.rt_emit_write_file(a, c.img, c.rti)
 				return
 			}
+			if m == "writeBytes" {
+				// writeBytes(path, int[]) —— 数组每元素 1 字节
+				var a1 = pgc.kid(e, 1)
+				var a2 = pgc.kid(e, 2)
+				gen_expr(c, ft, a2)
+				asm.mov_rr(a, asm.RCX, asm.RAX)      // rcx = 数组句柄
+				gen_expr(c, ft, a1)
+				asm.mov_rr(a, asm.RDX, asm.RAX)      // rdx = 路径
+				rt.rt_emit_write_bytes(a, c.img, c.rti)
+				return
+			}
 			if m == "arg" {
 				gen_expr(c, ft, pgc.kid(e, 1))
 				rt.rt_emit_arg(a, c.img, c.rti)
@@ -288,6 +318,48 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				asm.mov_ri(a, asm.RBX, 1)
 				rt.rt_emit_print(a, c.img, c.rti)
 				asm.add_ri(a, asm.RSP, 4)
+				return
+			}
+		}
+	}
+
+	// sb 方法（rcv.tname == "sb"）：与数组共用布局，元素 1 字节
+	if callee.kind == pgc.N_FIELDACC {
+		var rcvb = pgc.kid(callee, 0)
+		if rcvb.tname == "sb" {
+			if callee.sval == "pushChar" && argc == 1 {
+				gen_expr(c, ft, rcvb)
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.pop_r(a, asm.RCX)
+				asm.mov_rr(a, asm.RAX, asm.RAX)
+				rt.rt_emit_sb_push_byte(a, c.img, c.rti)
+				return
+			}
+			if callee.sval == "push" && argc == 1 {
+				// 追加整个字符串
+				gen_expr(c, ft, rcvb)
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.pop_r(a, asm.RCX)
+				rt.rt_emit_sb_push_str(a, c.img, c.rti)
+				return
+			}
+			if callee.sval == "len" && argc == 0 {
+				gen_expr(c, ft, rcvb)
+				asm.mov_rm(a, asm.RAX, asm.RAX, ARR_LEN_OFF)
+				return
+			}
+			if callee.sval == "str" && argc == 0 {
+				gen_expr(c, ft, rcvb)
+				rt.rt_emit_sb_str(a, c.img, c.rti)
+				return
+			}
+			if callee.sval == "clear" && argc == 0 {
+				gen_expr(c, ft, rcvb)
+				asm.mov_ri(a, asm.RCX, 0)
+				asm.mov_mr(a, asm.RAX, ARR_LEN_OFF, asm.RCX)
+				asm.mov_ri(a, asm.RAX, 0)
 				return
 			}
 		}
@@ -326,6 +398,31 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				gen_expr(c, ft, rcv)
 				return
 			}
+			if callee.sval == "trim" && argc == 0 {
+				gen_expr(c, ft, rcv)
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				rt.rt_emit_trim(a, c.img, c.rti)
+				return
+			}
+			if callee.sval == "replaceAll" && argc == 2 {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RSI, asm.RAX)      // from
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.mov_rr(a, asm.RDX, asm.RAX)      // to
+				gen_expr(c, ft, rcv)
+				asm.mov_rr(a, asm.RDI, asm.RAX)      // src
+				rt.rt_emit_replace_all(a, c.img, c.rti)
+				return
+			}
+			if callee.sval == "eq" && argc == 1 {
+				gen_expr(c, ft, rcv)
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RSI, asm.RAX)
+				asm.pop_r(a, asm.RDI)
+				rt.rt_emit_streq(a)
+				return
+			}
 		}
 		if rcv.tname == "int" {
 			if callee.sval == "str" && argc == 0 {
@@ -340,15 +437,17 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 	if callee.kind == pgc.N_FIELDACC {
 		var recv = pgc.kid(callee, 0)
 		if callee.sval == "push" && argc == 1 {
-			gen_expr(c, ft, recv)
-			asm.push_r(a, asm.RAX)
-			gen_expr(c, ft, pgc.kid(e, 1))
-			asm.push_r(a, asm.RAX)
+			// 先把数组句柄算进 eax，再求值拉到栈上
+			gen_expr(c, ft, recv)                        // eax = 数组句柄
+			asm.push_r(a, asm.RAX)                       // 栈: [arr]
+			gen_expr(c, ft, pgc.kid(e, 1))               // eax = 值
+			asm.push_r(a, asm.RAX)                       // 栈: [val][arr]
+			// 从栈上取 arr 放回 eax
 			asm.mov_rr(a, asm.RAX, asm.RSP)
-			asm.add_ri(a, asm.RAX, 4)
-			asm.mov_rm(a, asm.RAX, asm.RAX, 0)          // 该位置是 arr
-			gen_arr_push_value(c)
-			asm.add_ri(a, asm.RSP, 4)                   // 丢掉 arr 槽
+			asm.mov_rm(a, asm.RAX, asm.RAX, 4)
+			asm.pop_r(a, asm.RCX)                        // rcx = val
+			asm.add_ri(a, asm.RSP, 4)                    // 丢掉 arr 槽
+			gen_arr_push_reg(c, asm.RCX)                 // arr 在 eax，值在 rcx
 			asm.mov_ri(a, asm.RAX, 0)
 			return
 		}
@@ -359,7 +458,8 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 		}
 	}
 
-	// Type.new() —— 堆上分配 nfields*4 字节并清零（rt_emit_alloc 用 HEAP_ZERO_MEMORY）
+	// Type.new() —— 堆上分配 nfields*4 字节；
+	// 数组字段必须初始化为一个真正的空数组句柄，不能留 0（0 就是空指针）。
 	if callee.kind == pgc.N_FIELDACC && callee.sval == "new" {
 		var tn = pgc.kid(callee, 0).sval
 		if pgc.struct_exists(tn) {
@@ -367,6 +467,21 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			if nfields < 1 { nfields = 1 }
 			asm.mov_ri(a, asm.RAX, nfields * 4)
 			rt.rt_emit_alloc(a, c.img, c.rti)
+			// 逐个字段：数组类型就地 new 一个空数组
+			var sp = pgc.struct_lookup(tn)
+			var fi = 0
+			while fi < sp.fnames.items.len() {
+				if pgc.is_arr(sp.ftypes[fi]) {
+					asm.push_r(a, asm.RAX)
+					asm.push_r(a, asm.RAX)
+					gen_arr_new(c)                       // eax = 空数组
+					asm.mov_rr(a, asm.RCX, asm.RAX)
+					asm.pop_r(a, asm.RAX)
+					asm.mov_mr(a, asm.RAX, fi * 4, asm.RCX)
+					asm.pop_r(a, asm.RAX)
+				}
+				fi = fi + 1
+			}
 			return
 		}
 	}
@@ -419,11 +534,17 @@ fn void gen_expr(Ctx c, FnTable ft, pgc.Node e){
 	}
 	if e.kind == pgc.N_IDENT {
 		var off = x86.slot_find(c.cur, e.sval)
-		if off == 0x7FFFFFFF {
-			asm.mov_ri(a, asm.RAX, 0)
-		} else {
+		if off != 0x7FFFFFFF {
 			asm.mov_rm(a, asm.RAX, asm.RBP, off)
+			return
 		}
+		// 不是局部变量 -> 当前模块的同名全局
+		var sym = pgc.node_csym_of(c.cur_mod_of, e.sval)
+		if glob_find(GLOBALS, sym) >= 0 {
+			asm.mov_r_ea(a, asm.RAX, global_addr(c, sym))
+			return
+		}
+		asm.mov_ri(a, asm.RAX, 0)
 		return
 	}
 	if e.kind == pgc.N_BIN {
@@ -476,6 +597,11 @@ fn int field_offset(string ty, string field){
 
 fn void gen_field(Ctx c, FnTable ft, pgc.Node e){
 	var a = c.a
+	// mod.GLOBAL：跨模块全局变量，直接按符号地址读写
+	if e.csym.len() > 0 {
+		asm.mov_r_ea(a, asm.RAX, global_addr(c, e.csym))
+		return
+	}
 	gen_expr(c, ft, pgc.kid(e, 0))
 	var off = field_offset(pgc.kid(e, 0).tname, e.sval)
 	if off < 0 { off = 0 }
@@ -526,7 +652,18 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 			var off = x86.slot_find(c.cur, lhs.sval)
 			if off != 0x7FFFFFFF {
 				asm.mov_mr(a, asm.RBP, off, asm.RAX)
+				return
 			}
+			var gsym = pgc.node_csym_of(c.cur_mod_of, lhs.sval)
+			if glob_find(GLOBALS, gsym) >= 0 {
+				asm.mov_ea_r(a, global_addr(c, gsym), asm.RAX)
+			}
+			return
+		}
+		if lhs.kind == pgc.N_FIELDACC && lhs.csym.len() > 0 {
+			// mod.GLOBAL 赋值
+			gen_expr(c, ft, pgc.kid(s, 1))
+			asm.mov_ea_r(a, global_addr(c, lhs.csym), asm.RAX)
 			return
 		}
 		if lhs.kind == pgc.N_FIELDACC {
@@ -687,6 +824,49 @@ fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
 // 靠 call 进入。如果入口桩和执行流"掉"进第一个函数体，那个
 // `ret` 会弹出加载器没压过的返回地址 —— 这正是之前崩溃的原因。
 // ------------------------------------------------------------------
+// ------------------------------------------------------------------
+// 全局变量地址分配
+//
+// .data 前 128 字节留给运行时槽（rt.pg），全局变量从 128 起每 4 字节一个。
+// 注意：结构体类型的全局（如 pgc 的 ModList）需要的是"指针槽"，
+// 因为 struct 在目标代码里本身就是指针。
+// ------------------------------------------------------------------
+var GLOBAL_BASE: int = 128
+
+struct GlobEntry {
+	public string sym
+	public int off
+}
+
+struct GlobTable {
+	public GlobEntry[:] items
+}
+
+fn void glob_add(GlobTable g, string sym){
+	var e = GlobEntry.new()
+	e.sym = sym
+	e.off = GLOBAL_BASE + g.items.len() * 4
+	g.items.push(e)
+}
+
+fn int glob_find(GlobTable g, string sym){
+	var i = 0
+	while i < g.items.len() {
+		if g.items[i].sym == sym { return g.items[i].off }
+		i = i + 1
+	}
+	return -1
+}
+
+// 由 build 填充，gen_field / 全局赋值共用
+var GLOBALS: GlobTable = GlobTable.new()
+
+fn int global_addr(Ctx c, string sym){
+	var off = glob_find(GLOBALS, sym)
+	if off < 0 { return 0 }
+	return pe.IMAGE_BASE + pe.DATA_RVA + off
+}
+
 fn void add_include(string dir){
 	pgc.ensure_keys()
 	pgc.include_dirs.items.push(dir)
@@ -723,6 +903,25 @@ fn int build(string entry, string out_path){
 				fnt_bind(ft, m.name, d.sval, asm.asm_label(a))
 			}
 			i = i + 1
+		}
+		mi = mi + 1
+	}
+
+	// ---- 1.5) 登记所有全局变量 ----
+	// 跨模块全局在后端是 .data 里的固定槽，必须先分配地址再生成代码。
+	GLOBALS = GlobTable.new()
+	mi = 0
+	while mi < pgc.mods.items.len() {
+		var mg = pgc.mods.items[mi]
+		var ig = 0
+		while ig < pgc.nkids(mg.ast) {
+			var dg = pgc.kid(mg.ast, ig)
+			if dg.kind == pgc.N_GLOBAL {
+				if glob_find(GLOBALS, pgc.node_csym_of(mg.name, dg.sval)) < 0 {
+					glob_add(GLOBALS, pgc.node_csym_of(mg.name, dg.sval))
+				}
+			}
+			ig = ig + 1
 		}
 		mi = mi + 1
 	}
@@ -768,6 +967,22 @@ fn int build(string entry, string out_path){
 	// argc/argv：用 kernel32!GetCommandLineA 得到命令行，
 	// 再简单切分（空格分隔，跳过第一个 token 里的程序名）
 	rt.rt_emit_cmdline_args(a, img, rti)
+
+	// 全局变量初始化（在调用 main 之前执行）
+	mi = 0
+	while mi < pgc.mods.items.len() {
+		var mg2 = pgc.mods.items[mi]
+		var ig2 = 0
+		while ig2 < pgc.nkids(mg2.ast) {
+			var dg2 = pgc.kid(mg2.ast, ig2)
+			if dg2.kind == pgc.N_GLOBAL && pgc.nkids(dg2) > 0 {
+				gen_expr(c, ft, pgc.kid(dg2, 0))
+				asm.mov_ea_r(a, global_addr(c, pgc.node_csym_of(mg2.name, dg2.sval)), asm.RAX)
+			}
+			ig2 = ig2 + 1
+		}
+		mi = mi + 1
+	}
 
 	var main_mod = ""
 	mi = 0
@@ -871,6 +1086,41 @@ fn void gen_arrlit(Ctx c, FnTable ft, pgc.Node e){
 	asm.pop_r(a, asm.RAX)
 }
 
+// eax = 数组句柄，rcx = 值：追加
+//
+// 布局：[len][cap][data...]；容量不足时先扩容。
+// 全程只用 ebx/esi/edi 与 eax/ecx/edx，且每步都从内存重读 len/cap，
+// 避免跨调用持有寄存器。
+fn void gen_arr_push_reg(Ctx c, int valreg){
+	var a = c.a
+	var no_grow = asm.asm_label(a)
+
+	asm.mov_rr(a, asm.RBX, asm.RAX)              // rbx = arr
+	asm.mov_rm(a, asm.RDX, asm.RBX, ARR_LEN_OFF) // len
+	asm.mov_rm(a, asm.RDI, asm.RBX, ARR_CAP_OFF) // cap
+	asm.cmp_rr(a, asm.RDX, asm.RDI)
+	asm.jcc(a, asm.CC_L, no_grow, 0)
+
+	asm.push_r(a, valreg)
+	asm.push_r(a, asm.RBX)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	gen_arr_grow(c)
+	asm.mov_rr(a, asm.RBX, asm.RAX)              // 扩容后新句柄
+	asm.pop_r(a, asm.RCX)                        // 旧句柄（丢弃）
+	asm.pop_r(a, valreg)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+
+	asm.asm_bind(a, no_grow)
+	asm.mov_rm(a, asm.RDX, asm.RBX, ARR_LEN_OFF)
+	asm.mov_rr(a, asm.RSI, asm.RDX)
+	asm.shl_ri(a, asm.RSI, 2)
+	asm.add_ri(a, asm.RSI, ARR_DATA_OFF)
+	asm.add_rr(a, asm.RSI, asm.RBX)
+	asm.mov_mr(a, asm.RSI, 0, valreg)
+	asm.inc_r(a, asm.RDX)
+	asm.mov_mr(a, asm.RBX, ARR_LEN_OFF, asm.RDX)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+}
 // 栈顶是值，eax 是数组句柄；把值追加到末尾
 fn void gen_arr_push_value(Ctx c){
 	var a = c.a
@@ -938,5 +1188,18 @@ fn void gen_arr_grow(Ctx c){
 	asm.mov_mr(a, asm.RDX, 0, asm.RDI)
 	asm.inc_r(a, asm.RSI)
 	asm.jmp_rel32(a, lbl, 0)
+	asm.asm_bind(a, done)
+}
+
+// 把寄存器里的值归一成 0 或 1（非零 -> 1）
+fn void normalize01(Asm a, int reg){
+	var nz = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	asm.test_rr(a, reg, reg)
+	asm.jcc(a, asm.CC_NE, nz, 0)
+	asm.mov_ri(a, reg, 0)
+	asm.jmp_rel32(a, done, 0)
+	asm.asm_bind(a, nz)
+	asm.mov_ri(a, reg, 1)
 	asm.asm_bind(a, done)
 }
