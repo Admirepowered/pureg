@@ -1,0 +1,8 @@
+import core.emit
+import plat.linux.emit_linux
+
+fn void main(){
+	// 双后端共存测试：只调用 Linux 分支
+	var n = emit_linux.linux_build("tests/ls9.pg", "build/dual.elf")
+	os.printInt(n)
+}

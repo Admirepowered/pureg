@@ -69,12 +69,14 @@ fn string default_output(string entry){
 // 本编译器自身的目标位数。
 // pg.exe 由 gcc 编译，当前工具链是 x86_64-w64-mingw32，
 // 所以默认生成 64 位镜像（与自身一致）。交叉编译用 --target 覆盖。
+
 fn int self_mode(){
 	return emit.host_mode()
 }
 
 fn void main(){
 	var argc = os.argc()
+
 	var out_path = ""
 	var src = ""
 	var mode = self_mode()
@@ -93,6 +95,7 @@ fn void main(){
 			mode = 32
 		} else if a == "--target=x64" || a == "--target=64" {
 			mode = 64
+
 		} else if a == "-h" || a == "--help" {
 			usage()
 		} else if src.len() == 0 {

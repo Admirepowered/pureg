@@ -1,0 +1,8 @@
+fn void main(){
+	var s = os.readFile("tests/lcat.pg")
+	os.printInt(s.len())
+	var ok = os.writeBytes("/tmp/out.txt", "hello world")
+	os.printInt(ok)
+	var t = os.readFile("/tmp/out.txt")
+	os.print(t)
+}

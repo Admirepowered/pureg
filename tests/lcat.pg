@@ -1,0 +1,6 @@
+fn void main(){
+	var a = "abc"
+	var b = "def"
+	os.print(a.cat(b))
+	os.printInt(a.cat(b).len())
+}

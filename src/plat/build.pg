@@ -1,0 +1,34 @@
+// ===================================================================
+// plat/build.pg — 平台分派层
+//
+// main.pg 只依赖这一层，不直接依赖 PE 或 ELF 后端。
+// 这样同一份编译器源码在 Windows 上产出 PE、在 Linux 上产出 ELF。
+//
+// HOST_KIND 由编译期决定：
+//   1 = Windows（PE32 / PE32+）
+//   2 = Linux  （ELF64）
+//
+// 目前 Linux 后端的语言覆盖度低于 Windows 后端，所以两个分支
+// 不共享实现，而是各自 import 自己的后端模块。
+// ===================================================================
+
+// 宿主平台
+var HOST_WIN: int = 1
+var HOST_LINUX: int = 2
+
+var HOST_KIND: int = HOST_WIN
+
+fn void set_host(int k){
+	HOST_KIND = k
+}
+
+fn string host_name(){
+	if HOST_KIND == HOST_LINUX { return "linux" }
+	return "windows"
+}
+
+// 默认输出扩展名
+fn string out_ext(){
+	if HOST_KIND == HOST_LINUX { return ".elf" }
+	return ".exe"
+}

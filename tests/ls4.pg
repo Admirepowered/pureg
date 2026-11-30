@@ -1,0 +1,5 @@
+fn void main(){
+	var s = "abcdef"
+	var t = s.sub(0, 3)
+	os.exit(t.len())
+}

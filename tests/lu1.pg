@@ -1,0 +1,7 @@
+fn void usage(){
+	os.eprint("pg <-> PureG compiler")
+	os.exit(1)
+}
+fn void main(){
+	usage()
+}

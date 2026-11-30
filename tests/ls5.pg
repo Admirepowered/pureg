@@ -1,0 +1,5 @@
+fn void main(){
+	var s = "abcdef"
+	os.print(s.sub(1, 4))
+	os.printInt(s.sub(1, 4).len())
+}

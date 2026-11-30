@@ -1,0 +1,86 @@
+// ===================================================================
+// main_linux.pg — PureG 编译器的 Linux 入口（ELF64 后端）
+//
+// 与根目录的 main.pg 对应，但目标格式是 Linux ELF：
+//   main.pg        -> Windows PE32/PE32+
+//   main_linux.pg  -> Linux ELF64
+//
+// 两者共用同一个前端（core/pgc）与同一个 AST，只是后端不同。
+// 分开成两个入口，是为了让 Windows 版的自举链完全不受 Linux
+// 后端影响 —— 一旦把两个后端放进同一个 main，两份运行时的全局
+// 符号会在 C 后端里撞车（init_rt 之类），自举立刻断掉。
+//
+// 用法（在 Linux 上）：
+//   pg_linux <源文件> [-o 输出]
+// ===================================================================
+
+import plat.linux.emit_linux
+
+fn void usage(){
+	os.eprint("pg (linux) — PureG compiler, ELF64 backend")
+	os.eprint("usage: pg_linux [options] [source]")
+	os.eprint("  source   省略时在当前目录查找 main.pg")
+	os.eprint("  -o NAME  输出文件名（默认同名 .elf）")
+	os.eprint("  -h       显示帮助")
+	os.exit(1)
+}
+
+fn bool ends_with(string s, string suf){
+	if s.len() < suf.len() { return false }
+	return s.sub(s.len() - suf.len(), s.len()) == suf
+}
+
+fn string resolve_entry(string arg){
+	if arg.len() == 0 {
+		if os.exists("main.pg") { return "main.pg" }
+		os.eprint("pg: 当前目录没有 main.pg")
+		os.exit(1)
+	}
+	if ends_with(arg, ".pg") {
+		if !os.exists(arg) {
+			os.eprint("pg: 找不到源文件 " + arg)
+			os.exit(1)
+		}
+		return arg
+	}
+	var cand = arg + "/main.pg"
+	if os.exists(cand) { return cand }
+	os.eprint("pg: 目录里没有 main.pg: " + arg)
+	os.exit(1)
+	return ""
+}
+
+fn string default_output(string entry){
+	if ends_with(entry, ".pg") {
+		return entry.sub(0, entry.len() - 3) + ".elf"
+	}
+	return entry + ".elf"
+}
+
+fn void main(){
+	var argc = os.argc()
+	var out_path = ""
+	var src = ""
+	var i = 1
+	while i < argc {
+		var a = os.arg(i)
+		if a == "-o" {
+			i = i + 1
+			if i >= argc { usage() }
+			out_path = os.arg(i)
+		} else if a == "-h" || a == "--help" {
+			usage()
+		} else if src.len() == 0 {
+			src = a
+		} else {
+			usage()
+		}
+		i = i + 1
+	}
+
+	var entry = resolve_entry(src)
+	if out_path.len() == 0 { out_path = default_output(entry) }
+
+	var n = emit_linux.linux_build(entry, out_path)
+	os.print("pg: " + entry + " -> " + out_path + "  (x64 ELF64, " + n.str() + " bytes)")
+}
