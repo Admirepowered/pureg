@@ -175,8 +175,6 @@ fn void rt_emit_print_int(Asm a, PeImage p, RtImports r){
 
 	// 恢复非易失寄存器
 	asm.add_ri(a, asm.RSP, 8)
-	asm.pop_r(a, asm.RDI)
-	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 
@@ -242,8 +240,6 @@ fn void rt_emit_print_int_err(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RCX)
 	asm.call_ea(a, pe.pe_iat_addr(p, r.write_file))
 
-	asm.pop_r(a, asm.RDI)
-	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 
@@ -589,8 +585,6 @@ fn void rt_emit_itoa(Asm a, PeImage p, RtImports r){
 	asm.asm_bind(a, lbl_sign)
 	// 结果直接指向 buf 内的字符串（不复制，调用方要自己负责生命周期）
 	asm.mov_rr(a, asm.RAX, asm.RBX)
-	asm.pop_r(a, asm.RDI)
-	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 
@@ -703,15 +697,45 @@ fn void rt_emit_write_bytes(Asm a, PeImage p, RtImports r){
 	asm.cmp_ri(a, asm.RAX, -1)
 	asm.jcc(a, asm.CC_E, fail, 0)
 
-	// WriteFile(h, &data[0], len, &written, 0)
+	// 数组元素是 4 字节 int（值域 0-255），但文件里必须是紧凑的字节流。
+	// 先压紧到临时缓冲区再写，否则每个字节后面跟着 3 个 0。
 	asm.mov_rm(a, asm.RDX, asm.RBX, 0)           // len
-	asm.lea(a, asm.RCX, asm.RBX, 8)              // &data[0]
+	asm.push_r(a, asm.RBX)
+	asm.mov_rr(a, asm.RAX, asm.RDX)
+	asm.add_ri(a, asm.RAX, 1)
+	asm.push_r(a, asm.RDX)                       // 保存 len（alloc 会破坏 edx）
+	rt_emit_alloc(a, p, r)
+	asm.mov_rr(a, asm.RSI, asm.RAX)              // rsi = 紧凑缓冲
+	asm.pop_r(a, asm.RDI)                        // rdi = len
+
+	asm.mov_ri(a, asm.RCX, 0)                    // i
+	var packloop = asm.asm_label(a)
+	var packdone = asm.asm_label(a)
+	asm.asm_bind(a, packloop)
+	asm.cmp_rr(a, asm.RCX, asm.RDI)
+	asm.jcc(a, asm.CC_GE, packdone, 0)
+	asm.mov_rr(a, asm.RDX, asm.RBX)
+	asm.add_ri(a, asm.RDX, ARR_DATA_OFF)
+	asm.mov_rr(a, asm.RAX, asm.RCX)
+	asm.shl_ri(a, asm.RAX, 2)
+	asm.add_rr(a, asm.RDX, asm.RAX)
+	asm.mov_rm(a, asm.RDX, asm.RDX, 0)           // 元素值
+	asm.mov_rr(a, asm.RAX, asm.RSI)
+	asm.add_rr(a, asm.RAX, asm.RCX)
+	asm.mov_br(a, asm.RAX, 0, asm.RDX)           // buf[i] = dl
+	asm.inc_r(a, asm.RCX)
+	asm.jmp_rel32(a, packloop, 0)
+	asm.asm_bind(a, packdone)
+
+	// WriteFile(h, buf, len, &written, 0)
 	asm.push_i(a, 0)
 	asm.push_imm32(a, rt_slot(RT_TMP3))
-	asm.push_r(a, asm.RDX)
-	asm.push_r(a, asm.RCX)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RSI)
 	asm.push_ea(a, rt_slot(RT_TMP1))
 	asm.call_ea(a, pe.pe_iat_addr(p, r.write_file))
+
+	asm.pop_r(a, asm.RBX)
 
 	// CloseHandle
 	asm.push_ea(a, rt_slot(RT_TMP1))
@@ -802,8 +826,6 @@ fn void rt_emit_trim(Asm a, PeImage p, RtImports r){
 	asm.mov_bai_at(a, asm.RDX, 0)
 	asm.mov_rr(a, asm.RAX, asm.RDI)
 
-	asm.pop_r(a, asm.RDI)
-	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 // edi = 左串, esi = 右串 -> eax = 1/0
@@ -1007,8 +1029,6 @@ fn void gen_arr_grow_bytes(Asm a, PeImage p, RtImports r){
 
 	asm.asm_bind(a, d)
 	asm.mov_rr(a, asm.RAX, asm.RDI)
-	asm.pop_r(a, asm.RDI)
-	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 // eax = sb 句柄，rcx = 字符串指针：整串追加。返回 eax = 句柄
@@ -1038,8 +1058,6 @@ fn void rt_emit_sb_push_str(Asm a, PeImage p, RtImports r){
 
 	asm.asm_bind(a, d)
 	asm.mov_rr(a, asm.RAX, asm.RBX)
-	asm.pop_r(a, asm.RDI)
-	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 
@@ -1092,7 +1110,5 @@ fn void rt_emit_str_to_int(Asm a, PeImage p, RtImports r){
 	asm.neg_r(a, asm.RAX)
 	asm.asm_bind(a, skipneg)
 
-	asm.pop_r(a, asm.RDI)
-	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }

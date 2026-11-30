@@ -450,8 +450,14 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 	if callee.kind == pgc.N_FIELDACC {
 		var recv = pgc.kid(callee, 0)
 		if callee.sval == "push" && argc == 1 {
-			// 先把数组句柄算进 eax，再求值拉到栈上
-			gen_expr(c, ft, recv)                        // eax = 数组句柄
+			// 先把数组句柄算进 eax，再求值拉到栈上。
+			// 注意：接收者可能是嵌套字段（如 fa.kids.items 中的 kids），
+			// 此时 gen_expr 返回的是中间结构体指针，需要再解引用一次
+			// 才能拿到数组句柄本身。
+			gen_expr(c, ft, recv)                        // eax = 数组句柄或结构体指针
+			if !pgc.is_arr(recv.tname) {
+				asm.mov_rm(a, asm.RAX, asm.RAX, 0)       // 解引用取 items
+			}
 			asm.push_r(a, asm.RAX)                       // 栈: [arr]
 			gen_expr(c, ft, pgc.kid(e, 1))               // eax = 值
 			asm.push_r(a, asm.RAX)                       // 栈: [val][arr]
@@ -466,6 +472,9 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 		}
 		if callee.sval == "len" && argc == 0 {
 			gen_expr(c, ft, recv)
+			if !pgc.is_arr(recv.tname) {
+				asm.mov_rm(a, asm.RAX, asm.RAX, 0)
+			}
 			asm.mov_rm(a, asm.RAX, asm.RAX, ARR_LEN_OFF)
 			return
 		}
@@ -480,14 +489,22 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			if nfields < 1 { nfields = 1 }
 			asm.mov_ri(a, asm.RAX, nfields * 4)
 			rt.rt_emit_alloc(a, c.img, c.rti)
-			// 逐个字段：数组类型就地 new 一个空数组
+			// 逐个字段做默认初始化：
+			//   数组字段 -> 空数组句柄（0 是空指针，不能留）
+			//   结构体字段 -> 递归 new（否则是空指针，后续字段访问必崩）
 			var sp = pgc.struct_lookup(tn)
 			var fi = 0
 			while fi < sp.fnames.items.len() {
-				if pgc.is_arr(sp.ftypes[fi]) {
+				var ft2 = sp.ftypes[fi]
+				if pgc.is_arr(ft2) || pgc.struct_exists(ft2) {
 					asm.push_r(a, asm.RAX)
 					asm.push_r(a, asm.RAX)
-					gen_arr_new(c)                       // eax = 空数组
+					if pgc.is_arr(ft2) {
+						gen_arr_new(c)                   // eax = 空数组
+					} else {
+						// 递归构造该字段的结构体
+						gen_struct_new(c, ft2)
+					}
 					asm.mov_rr(a, asm.RCX, asm.RAX)
 					asm.pop_r(a, asm.RAX)
 					asm.mov_mr(a, asm.RAX, fi * 4, asm.RCX)
@@ -628,6 +645,10 @@ fn void gen_index(Ctx c, FnTable ft, pgc.Node e){
 	var a = c.a
 	var base_ty = pgc.kid(e, 0).tname
 	gen_expr(c, ft, pgc.kid(e, 0))
+	// 嵌套字段场景：中间结构体指针需要再解引用才是数组句柄
+	if !pgc.is_arr(base_ty) && base_ty != "string" {
+		asm.mov_rm(a, asm.RAX, asm.RAX, 0)
+	}
 	asm.push_r(a, asm.RAX)
 	gen_expr(c, ft, pgc.kid(e, 1))
 	if base_ty == "string" {
@@ -1217,4 +1238,33 @@ fn void normalize01(Asm a, int reg){
 	asm.asm_bind(a, nz)
 	asm.mov_ri(a, reg, 1)
 	asm.asm_bind(a, done)
+}
+
+// eax = 新建的结构体（字段按默认值初始化）。
+// 与 gen_call 里的 Type.new() 逻辑一致，抽出来供递归字段使用。
+fn void gen_struct_new(Ctx c, string tn){
+	var a = c.a
+	var nfields = pgc.struct_field_count(tn)
+	if nfields < 1 { nfields = 1 }
+	asm.mov_ri(a, asm.RAX, nfields * 4)
+	rt.rt_emit_alloc(a, c.img, c.rti)
+	var sp = pgc.struct_lookup(tn)
+	var fi = 0
+	while fi < sp.fnames.items.len() {
+		var ft2 = sp.ftypes[fi]
+		if pgc.is_arr(ft2) || pgc.struct_exists(ft2) {
+			asm.push_r(a, asm.RAX)
+			asm.push_r(a, asm.RAX)
+			if pgc.is_arr(ft2) {
+				gen_arr_new(c)
+			} else {
+				gen_struct_new(c, ft2)
+			}
+			asm.mov_rr(a, asm.RCX, asm.RAX)
+			asm.pop_r(a, asm.RAX)
+			asm.mov_mr(a, asm.RAX, fi * 4, asm.RCX)
+			asm.pop_r(a, asm.RAX)
+		}
+		fi = fi + 1
+	}
 }

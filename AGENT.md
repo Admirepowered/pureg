@@ -1,0 +1,219 @@
+# AGENT.md — PureG 开发指南
+
+> 本文件随项目演进持续更新。每轮实质变更记录在 [AGENT/](AGENT/) 目录下的独立 md 文件中，
+> 命名格式 `AGENT/NNNN-<slug>.md`，编号递增。
+
+---
+
+## 项目是什么
+
+PureG 是一门小型静态类型语言。它有两条独立的编译链：
+
+| 链 | 输入 | 输出 | 依赖外部工具链？ |
+|---|---|---|---|
+| **Phase A** 自举 | `self/pgc.pg` | C 源码 | 需要 gcc（编译 C） |
+| **Phase B** 原生 | 任意 `.pg` | Windows PE32 | **不需要**，纯手写机器码 |
+
+Phase B 是项目的核心价值：`pg.exe` 自己拼 x86 指令、自己拼 PE 头、自己不依赖 CRT。
+
+---
+
+## 目录职责
+
+```
+stage0/pg0.c        C 写的第一代编译器（只用于把 pgc.pg 变成 pg1.exe）
+self/pgc.pg         PureG 写的编译器（Phase A 主体，输出 C）
+bin/pg.pg           Phase B 驱动：命令行、入口发现、依赖递归
+lib/asm.pg          x86-32 机器码编码器（标签 + 前向回填）
+lib/pe.pg           PE32 文件生成器
+lib/rt.pg           无 libc 运行时（print/printInt/字符串/文件 IO，全手写汇编）
+lib/emit.pg         AST → 机器码
+lib/x86.pg          表达式代码生成原语
+lib/ntsys.pg        int 0x2E 系统调用层（含实测结论）
+runtime/pg_runtime.h  Phase A 两个 stage 共用的 C 运行时
+tests/              语言测试 + 各层自检
+demo/               示例程序
+build.ps1           一键构建
+```
+
+---
+
+## 构建
+
+```powershell
+pwsh build.ps1 -Test      # 完整构建 + fixpoint + 测试
+```
+
+产物：
+
+| 文件 | 说明 |
+|---|---|
+| `build/pg0.exe` | C 引导编译器 |
+| `build/pg1.exe` | pg0 编出的 PureG 编译器 |
+| `build/pg2.exe` | 纯自举编译器（fixpoint 已达成） |
+| `build/pg.exe` | **原生后端编译器，直接产 exe** |
+
+`pg2.c == pg3.c`（SHA256）是 Phase A 的验收条件。
+
+---
+
+## 关键设计约束（改动前必读）
+
+### 1. Phase A 必须输出逐字节确定的 C
+
+模块按 import 的后序 DFS、函数按声明顺序、无哈希遍历、无时间戳。
+任何非确定性都会让 fixpoint 失败。
+
+### 2. Phase B 的节布局是固定常量
+
+```
+.data  : RVA 0x1000   （后端在生成指令时就写死绝对地址）
+.idata : RVA 0x2000   （IAT 地址必须编译期可知）
+.text  : RVA 0x3000   （常量池在前，代码在后）
+```
+
+原因：后端生成 `mov [0x401000], eax` 这类绝对寻址指令，`.data` 地址必须
+在代码生成期就确定。如果把节顺序改成 `.data` 依赖代码长度，就形成循环依赖。
+
+### 3. Phase B 的寄存器约定
+
+- 函数调用：cdecl（调用方清栈）
+- 返回值：`eax`
+- 表达式中间值：压栈
+- **只用低位寄存器 `eax/ebx/ecx/edx/esi/edi/ebp`**
+  高位寄存器 `r8-r15` 的字节形式在 32 位下不存在，`mov [mem], r8`
+  只能选 `al/cl/dl/bl`，用错会静默写错字节。
+
+### 4. 入口桩不能"掉"进函数体
+
+`.text` 布局必须是 `[常量池][入口桩][函数体...]`，入口桩末尾是
+`call main; mov eax,0; call ExitProcess`，绝不能顺延执行到函数体，
+否则函数体的 `ret` 会弹出加载器没压过的地址。
+
+### 5. 全局变量必须在 `.data` 里显式分配槽位
+
+`GLOBALS` 表由 `build` 在代码生成前填充。裸标识符查找顺序是
+**局部槽 → 当前模块同名全局**，跨模块用 `mod.GLOBAL`。
+
+---
+
+## 已知技术债
+
+按风险从高到低排列。**新增已知问题时必须在此登记。**
+
+### TD-0 结构体字段必须递归初始化（已修复，留档警示）
+
+`Type.new()` 曾只给数组字段分配空数组句柄，结构体类型字段留 0（空指针）。
+`fa.kids.items.push(x)` 直接解引用空指针。
+
+已修复：抽出 `gen_struct_new` 递归构造。**新增复合类型字段时，
+必须同步检查 `Type.new()` 的初始化逻辑。**
+
+### TD-1 数组扩容后旧句柄失效（高风险）
+
+**现象**：`items.push(x)` 触发扩容时，`gen_arr_grow` 会 `HeapAlloc` 新块并
+把旧数据拷过去，返回新句柄。但调用方变量（如 `items`）仍指向**旧块**，
+后续所有读写都落到已废弃的内存上。
+
+**当前规避**：`ARR_INIT_CAP = 4096`。初始容量给足，正常使用不会触发扩容。
+
+**为什么没修**：两个正经修法成本都高。
+
+| 方案 | 代价 |
+|---|---|
+| 固定头 + 可搬移数据（头在堆上稳定，头内存 data 指针） | 所有数组访问多一次间接寻址，`gen_index`/`push`/`len` 全要改 |
+| 句柄即指针，扩容时要求调用方回写 | 需要改动调用约定的返回值语义，`arr.push()` 不再能当语句丢弃 |
+
+**风险场景**（未来一定会遇到）：
+
+- 单个数组元素数 > 4096（例如解析大文件的行索引、收集所有 token）
+- 递归深度 × 数组分配量放大（`pgc` 自己就有 `toks`、`mods`、`fns` 等多张表）
+- 用户写 `while` 循环收集数据的程序，很容易突破 4096
+
+**触发后的表现**：不崩溃，但**读到旧数据 / 写入丢失**，是最难查的一类 bug。
+
+**建议修复顺序**：先做「固定头 + 可搬移数据」——把数组改成
+`struct { int[:] data }` 的句柄语义，头本身不移动。改动集中在
+`ARR_*` 常量与 `gen_arr_*` 三个函数，后端其余部分不用动。
+
+### TD-2 无内存回收（中风险）
+
+`HeapAlloc` 只借不还。编译器是短命批处理进程无所谓，但用户程序如果长时间
+运行 + 循环里分配字符串，会持续增长。**当前不做 GC，明确接受。**
+
+### TD-3 float 按整数截断（低风险）
+
+后端把 `float` 字面量直接截断成 `int`。目标场景（文档、网络交互）用不到
+浮点运算，但要做图形/统计就必须补定点或 x87。
+
+### TD-4 trim/replaceAll/substr 返回堆内存（低风险）
+
+每次都 `HeapAlloc` 新串，不释放。配合 TD-2，长循环里拼接字符串会涨内存。
+
+### TD-5 字符串比较是逐字节线性扫描（低风险）
+
+`==` 走 `rt_emit_streq`，O(n)。没有长度前缀，所以必须先扫到 NUL。
+
+---
+
+## 系统调用：实测结论
+
+32 位 Windows 的用户态→内核入口是 `int 0x2E`，参数契约 `eax=服务号、edx=指向栈上参数数组`。
+
+**本机（Win11 x64 + WOW64）实测**：
+
+- 无参数调用能进内核并返回 `STATUS_SUCCESS`
+- 任何带指针参数的调用都会 `0xC0000005`
+
+原因：WOW64 把 32 位 `int 0x2E` 转成 64 位调用，参数契约与原生 x86 不同。
+
+**因此当前策略**：
+
+| 阶段 | 系统调用 |
+|---|---|
+| x86-32（当前） | kernel32 导入 —— 稳定、已验证 |
+| x64（计划） | 原生 `syscall` + 版本化 SSDT 表 |
+
+索引表与探测代码保留在 `lib/ntsys.pg`，x64 阶段复用。
+
+---
+
+## 调试方法论（这个项目踩过的坑总结）
+
+1. **不要相信 PowerShell 的 `%ERRORLEVEL%`**——`cmd /c "prog & echo %ERRORLEVEL%"` 会提前展开。
+   用 `Start-Process -PassThru` 读 `.ExitCode`。
+
+2. **PE 崩溃先看退出码**：
+   - `0xC0000005` → 访问冲突（越界/空指针/未映射页）
+   - `0xC0000135` → DLL NOT FOUND（导入表 dll 名错）
+   - `0xC0000139` → ENTRYPOINT_NOT FOUND（INT/IAT 指向错误）
+   - "不是有效的 Win32 应用程序" → PE 头结构错误
+
+3. **`objdump -D -b binary -m i386 --adjust-vma=<rva>`** 是验证生成代码的主要手段。
+   先算出节的 raw 偏移，dump 出来再反汇编，逐条对照预期。
+
+4. **Python `struct` 手工解析 PE** 比任何工具都快：
+   ```python
+   lf = struct.unpack_from('<I', d, 0x3c)[0]
+   opt = lf + 24
+   ```
+   用来验证字段偏移、节表、导入链。
+
+5. **探针法定位编译器崩溃**：在后端目标函数里插 `os.eprint("[marker]")`，
+   重新编译后跑，看最后一个打印的 marker。比读代码快十倍。
+
+6. **`pfill` 只向后填充**：如果当前长度已经超过目标偏移，它静默什么都不做，
+   导致后续所有写入错位。写节内容时必须严格按 raw 偏移递增。
+
+---
+
+## 变更日志
+
+| 编号 | 日期 | 摘要 |
+|---|---|---|
+| [0001](AGENT/0001-bootstrap-and-native-backend.md) | 初始 | Phase A 自举 fixpoint + Phase B 原生 PE 后端 |
+| [0002](AGENT/0002-backend-language-coverage.md) | 后续 | 后端子集扩展：struct / 数组 / 字符串 / 全局 |
+| [0003](AGENT/0003-sb-and-global-string-pool.md) | 后续 | sb 字节缓冲 + 全局字符串常量池（关键修复） |
+| [0004](AGENT/0004-known-issues-and-tech-debt.md) | 本轮 | 数组扩容技术债登记 + 栈大小 + 自举进度 |
+| [0005](AGENT/0005-nested-struct-field-push.md) | 本轮 | 嵌套结构体字段 push 崩溃定位 |
+| [0006](AGENT/0006-struct-field-init-and-stack-balance.md) | 本轮 | 结构体字段递归初始化 + substr 栈平衡 + writeBytes 压紧 |
