@@ -1,0 +1,4 @@
+fn void main(){
+	var r = "a-b-c".replaceAll("-", "+")
+	os.exit(r.len())
+}

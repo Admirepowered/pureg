@@ -1,0 +1,7 @@
+import plat.win.rt
+import arch.asm
+import arch.pe
+fn void main(){
+	var s = "a-b-c"
+	os.printInt(s.len())
+}

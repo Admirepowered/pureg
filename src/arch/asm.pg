@@ -263,11 +263,15 @@ fn void movzx_r_mem(Asm a, int dst, int base){
 }
 
 // movzx r32, byte [r32]   (reg 不能同时是 dst 和 base 除非同值)
+// movzx r32, byte [base]
+//
+// 必须走 modrm_mem：base 为 RBP/R13 时 mod=00 表示 "无基址"，
+// 直接写 (dst<<3)+base 会把后随字节当位移读，整条指令错位。
 fn void movzx_mem(Asm a, int dst, int base){
 	rex(a, 0, dst, base)
 	b8(a, 0x0F)
 	b8(a, 0xB6)
-	b8(a, ((dst & 7) << 3) + (base & 7))
+	modrm_mem(a, dst, base, 0)
 }
 
 // mov byte [r32], imm8

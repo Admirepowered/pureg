@@ -964,11 +964,21 @@ fn void rt_emit_replace_all(Asm a, PeImage p, RtImports r){
 	// from[0] -> edx, to[0] -> edi
 	asm.movzx_mem(a, asm.RDX, asm.RBP)
 	asm.mov_rr(a, asm.RAX, asm.RSP)
-	asm.add_ri(a, asm.RAX, 4)
+	// 栈顶是 len（后压），to 在 len 之上；x64 每项 8 字节
+	if asm.is64(a) {
+		asm.add_ri(a, asm.RAX, 8)
+	} else {
+		asm.add_ri(a, asm.RAX, 4)
+	}
 	asm.mov_rm(a, asm.RAX, asm.RAX, 0)           // rax = to 指针
 	asm.movzx_mem(a, asm.RDI, asm.RAX)           // rdi = to[0]
-	asm.pop_r(a, asm.RCX)                        // 栈: to
-	asm.add_ri(a, asm.RSP, 4)                    // 丢掉 to
+	asm.pop_r(a, asm.RCX)                        // rcx = len
+	// push 宽度随目标变：x86 是 4 字节，x64 是 8 字节
+	if asm.is64(a) {
+		asm.add_ri(a, asm.RSP, 8)
+	} else {
+		asm.add_ri(a, asm.RSP, 4)
+	}
 
 	asm.mov_ri(a, asm.RBP, 0)                     // i = 0
 	var cp = asm.asm_label(a)
@@ -1252,5 +1262,96 @@ fn void rt_emit_upper(Asm a, PeImage p, RtImports r){
 
 	asm.pop_r(a, asm.RDI)
 	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}
+// ==================================================================
+// 字符串查找
+// ==================================================================
+
+// edi = haystack, esi = needle -> eax = 首次出现的下标，找不到返回 -1
+fn void rt_emit_index_of(Asm a, PeImage p, RtImports r){
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RBP)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+
+	asm.mov_rr(a, asm.RBX, asm.RDI)              // rbx = haystack
+	asm.mov_rr(a, asm.RBP, asm.RSI)              // rbp = needle
+
+	// 空 needle 返回 0
+	asm.movzx_mem(a, asm.RAX, asm.RBP)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	var notempty = asm.asm_label(a)
+	asm.jcc(a, asm.CC_NE, notempty, 0)
+	asm.mov_ri(a, asm.RAX, 0)
+	var done0 = asm.asm_label(a)
+	asm.jmp_rel32(a, done0, 0)
+	asm.asm_bind(a, notempty)
+
+	// needle[0] -> rdx
+	asm.movzx_mem(a, asm.RDX, asm.RBP)
+
+	asm.mov_ri(a, asm.RSI, 0)                    // i = 0
+	var outer = asm.asm_label(a)
+	var found = asm.asm_label(a)
+	var next = asm.asm_label(a)
+	var notfound = asm.asm_label(a)
+	asm.asm_bind(a, outer)
+	// 若 haystack[i] == 0 结束
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.add_rr(a, asm.RAX, asm.RSI)
+	asm.movzx_mem(a, asm.RCX, asm.RAX)
+	asm.test_rr(a, asm.RCX, asm.RCX)
+	asm.jcc(a, asm.CC_E, notfound, 0)
+	// 首字符不同 -> 下一个位置
+	asm.cmp_rr(a, asm.RCX, asm.RDX)
+	asm.jcc(a, asm.CC_NE, next, 0)
+
+	// 逐字符比较
+	asm.mov_ri(a, asm.RDI, 0)                    // j = 0
+	var inner = asm.asm_label(a)
+	var inner_ok = asm.asm_label(a)
+	var inner_fail = asm.asm_label(a)
+	var inner_end = asm.asm_label(a)
+	asm.asm_bind(a, inner)
+	// needle[j] == 0 -> 完全匹配
+	asm.mov_rr(a, asm.RAX, asm.RBP)
+	asm.add_rr(a, asm.RAX, asm.RDI)
+	asm.movzx_mem(a, asm.RCX, asm.RAX)
+	asm.test_rr(a, asm.RCX, asm.RCX)
+	asm.jcc(a, asm.CC_E, found, 0)
+	// haystack[i+j] == 0 -> 不匹配
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.add_rr(a, asm.RAX, asm.RSI)
+	asm.add_rr(a, asm.RAX, asm.RDI)
+	asm.movzx_mem(a, asm.RDX, asm.RAX)
+	asm.test_rr(a, asm.RDX, asm.RDX)
+	asm.jcc(a, asm.CC_E, inner_fail, 0)
+	asm.cmp_rr(a, asm.RCX, asm.RDX)
+	asm.jcc(a, asm.CC_NE, inner_fail, 0)
+	asm.inc_r(a, asm.RDI)
+	asm.jmp_rel32(a, inner, 0)
+
+	asm.asm_bind(a, inner_fail)
+	asm.movzx_mem(a, asm.RDX, asm.RBP)           // 恢复 needle[0]
+	asm.jmp_rel32(a, next, 0)
+
+	asm.asm_bind(a, found)
+	asm.mov_rr(a, asm.RAX, asm.RSI)
+	var done1 = asm.asm_label(a)
+	asm.jmp_rel32(a, done1, 0)
+
+	asm.asm_bind(a, next)
+	asm.inc_r(a, asm.RSI)
+	asm.jmp_rel32(a, outer, 0)
+
+	asm.asm_bind(a, notfound)
+	asm.mov_ri(a, asm.RAX, -1)
+
+	asm.asm_bind(a, done1)
+	asm.asm_bind(a, done0)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBP)
 	asm.pop_r(a, asm.RBX)
 }

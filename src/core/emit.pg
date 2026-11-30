@@ -425,6 +425,50 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				rt.rt_emit_replace_all(a, c.img, c.rti)
 				return
 			}
+			if callee.sval == "indexOf" && argc == 1 {
+				// 约定：edi = haystack, esi = needle
+				gen_expr(c, ft, rcv)
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RSI, asm.RAX)
+				rt.rt_emit_index_of(a, c.img, c.rti)
+				return
+			}
+			if callee.sval == "contains" && argc == 1 {
+				gen_expr(c, ft, rcv)
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RSI, asm.RAX)
+				rt.rt_emit_index_of(a, c.img, c.rti)
+				// >= 0 即包含
+				var no = asm.asm_label(a)
+				asm.cmp_ri(a, asm.RAX, 0)
+				asm.jcc(a, asm.CC_L, no, 0)
+				asm.mov_ri(a, asm.RAX, 1)
+				var fin = asm.asm_label(a)
+				asm.jmp_rel32(a, fin, 0)
+				asm.asm_bind(a, no)
+				asm.mov_ri(a, asm.RAX, 0)
+				asm.asm_bind(a, fin)
+				return
+			}
+			if callee.sval == "startsWith" && argc == 1 {
+				gen_expr(c, ft, rcv)
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RSI, asm.RAX)
+				rt.rt_emit_index_of(a, c.img, c.rti)
+				var no2 = asm.asm_label(a)
+				var fin2 = asm.asm_label(a)
+				asm.cmp_ri(a, asm.RAX, 0)
+				asm.jcc(a, asm.CC_NE, no2, 0)
+				asm.mov_ri(a, asm.RAX, 1)
+				asm.jmp_rel32(a, fin2, 0)
+				asm.asm_bind(a, no2)
+				asm.mov_ri(a, asm.RAX, 0)
+				asm.asm_bind(a, fin2)
+				return
+			}
 			if callee.sval == "toInt" && argc == 0 {
 				gen_expr(c, ft, rcv)
 				asm.mov_rr(a, asm.RDI, asm.RAX)
