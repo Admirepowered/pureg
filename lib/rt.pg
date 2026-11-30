@@ -45,7 +45,7 @@ var RT_STDERR: int = 4        // dword  hStdErr
 var RT_HEAP: int = 8          // dword  hHeap
 var RT_WRITTEN: int = 12      // dword  WriteFile 的 lpNumberOfBytesWritten
 var RT_NUMBUF: int = 16       // 24 字节整数转字符串缓冲，占用 [16, 40)
-var RT_DATA_SIZE: int = 256    // 覆盖所有槽（最高 RT_SCRATCH2=80）
+var RT_DATA_SIZE: int = 256    // 覆盖所有槽（最高 RT_SCRATCH3=84）
 
 fn int rt_slot(int off){
 	return pe.IMAGE_BASE + pe.DATA_RVA + off
@@ -280,6 +280,7 @@ var RT_TMP4: int = 68
 var RT_TMP5: int = 72
 var RT_SCRATCH: int = 76      // 通用暂存（避免栈暂存）
 var RT_SCRATCH2: int = 80     // 数组 push 的接收者暂存
+var RT_SCRATCH3: int = 84     // gen_arr_new 的头指针暂存
 
 // eax = index，返回 argv[index]（C 字符串指针）
 fn void rt_emit_arg(Asm a, PeImage p, RtImports r){
@@ -984,9 +985,13 @@ fn void rt_emit_sb_push_byte(Asm a, PeImage p, RtImports r){
 	asm.mov_rm(a, asm.RDI, asm.RBX, RT_ARR_CAP_OFF)
 	asm.cmp_rr(a, asm.RCX, asm.RDI)
 	asm.jcc(a, asm.CC_L, no_grow, 0)
+	// 扩容会破坏 edx（它被当成循环临时），所以先把待写入的字节推到栈上，
+	// 扩容后再取回 —— 否则每次跨越 cap 边界的那个字节都会丢。
+	asm.push_r(a, asm.RDX)
 	asm.mov_rr(a, asm.RAX, asm.RBX)
 	gen_arr_grow_bytes(a, p, r)
 	asm.mov_rr(a, asm.RBX, asm.RAX)
+	asm.pop_r(a, asm.RDX)
 
 	asm.asm_bind(a, no_grow)
 	asm.mov_rm(a, asm.RCX, asm.RBX, RT_ARR_LEN_OFF) // rcx = len

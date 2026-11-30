@@ -1126,11 +1126,14 @@ fn void gen_arr_new(Ctx c){
 	var a = c.a
 	asm.mov_ri(a, asm.RAX, ARR_HDR_SIZE)
 	rt.rt_emit_alloc(a, c.img, c.rti)
-	asm.push_r(a, asm.RAX)
+	// 头指针存数据槽，不用栈：alloc 内部有 push/pop，
+	// 一旦任何一处失衡，栈上暂存的头就会变成别的对象，
+	// 之后 [eax+8]=data 会写坏那块内存（症状：字符串第 8 字节变 08）。
+	asm.mov_ea_r(a, rt.rt_slot(rt.RT_SCRATCH3), asm.RAX)
 	asm.mov_ri(a, asm.RAX, ARR_INIT_CAP * 4)
 	rt.rt_emit_alloc(a, c.img, c.rti)
 	asm.mov_rr(a, asm.RCX, asm.RAX)
-	asm.pop_r(a, asm.RAX)
+	asm.mov_r_ea(a, asm.RAX, rt.rt_slot(rt.RT_SCRATCH3))
 	asm.mov_mr(a, asm.RAX, ARR_PTR_OFF, asm.RCX)
 	asm.mov_ri(a, asm.RCX, ARR_INIT_CAP)
 	asm.mov_mr(a, asm.RAX, ARR_CAP_OFF, asm.RCX)

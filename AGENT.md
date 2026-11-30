@@ -253,6 +253,18 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
 
 ---
 
+## 验收条件
+
+以下全部满足即视为闭环完成：
+
+1. `pwsh build.ps1` 全部 OK（Phase A fixpoint + Phase B）
+2. `pg.exe -I lib -I self -I bin -o self.exe bin/pg.pg` 成功
+3. `self.exe` 编译 `bin/pg.pg` 得到 `self2.exe`
+4. **`self.exe` 与 `self2.exe` 的 SHA256 完全相同**
+5. `self.exe` 编译的普通程序能运行且输出正确
+
+当前状态：全部达成（见 [0012](AGENT/0012-bootstrap-loop-complete.md)）。
+
 ## 变更日志
 
 | 编号 | 日期 | 摘要 |
@@ -268,3 +280,4 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
 | [0009](AGENT/0009-three-stage-bootstrap.md) | 本轮 | 三级自举贯通；原生 fixpoint 待达成 |
 | [0010](AGENT/0010-cross-module-constant-silent-zero.md) | 本轮 | **跨模块常量裸名静默变 0**（stdout 被写成 cap）+ .data 节从未分配 |
 | [0011](AGENT/0011-fixed-stack-frame-overflow.md) | 本轮 | 栈帧固定 256 字节导致局部槽溢出 |
+| [0012](AGENT/0012-bootstrap-loop-complete.md) | 本轮 | **自举闭环完成** + sb 扩容丢字节（最后一个根因） |
