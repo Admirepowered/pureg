@@ -1,0 +1,6 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	pgc.load_module("tests/q4.pg")
+	os.exit(pgc.struct_field_count("S"))
+}

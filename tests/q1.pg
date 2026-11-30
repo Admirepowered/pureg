@@ -1,0 +1,8 @@
+struct S {
+	public int f0
+}
+fn void main(){
+	var n = S.new()
+	n.f0 = 0
+	os.printInt(n.f0)
+}

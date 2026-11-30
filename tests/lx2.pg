@@ -1,0 +1,6 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	pgc.lex("fn void main(){}")
+	os.printInt(pgc.ntoks)
+}

@@ -1,0 +1,12 @@
+struct S {
+	public int f0
+	public int f1
+	public int f2
+}
+fn void main(){
+	var n = S.new()
+	n.f0 = 0
+	n.f1 = 1
+	n.f2 = 2
+	os.printInt(n.f0)
+}

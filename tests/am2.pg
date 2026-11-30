@@ -1,0 +1,7 @@
+import arch.asm
+fn void main(){
+	var a = asm.asm_new_mode(0x403000, 64)
+	os.printInt(a.mode)
+	var b = asm.asm_new_mode(0x403000, 32)
+	os.printInt(b.mode)
+}

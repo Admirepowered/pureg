@@ -62,8 +62,9 @@ fn void rt_set_mode(int mode){
 // emit 侧按 global_base() + 全局数量 * 槽宽 再补足。
 // 这里给足一个较大的基数，避免追加前就写越界。
 fn int rt_data_size(){
-	if RT_MODE == 64 { return 256 }
-	return RT_DATA_SIZE
+	// 与 emit.global_base() 对齐：全局变量从 512 起分配，
+	// .data 至少要先留够这段运行时槽区
+	return 512
 }
 
 // 槽的字节偏移。

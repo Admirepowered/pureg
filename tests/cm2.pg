@@ -1,0 +1,10 @@
+import core.emit
+fn void main(){
+	emit.set_mode(64)
+	os.printInt(emit.CUR_MODE)
+	emit.set_mode(32)
+	os.printInt(emit.CUR_MODE)
+	emit.set_mode(64)
+	os.printInt(emit.CUR_MODE)
+	os.printInt(emit.field_step())
+}

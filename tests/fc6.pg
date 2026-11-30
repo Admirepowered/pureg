@@ -1,0 +1,10 @@
+import core.pgc
+import core.emit
+fn void main(){
+	emit.set_mode(64)
+	pgc.ensure_keys()
+	var src = "struct S {`n public int f0`n public int f1`n public int f2`n public int f3`n}"
+	pgc.lex(src)
+	var m = pgc.parse_module("t")
+	os.printInt(pgc.nkids(m))
+}

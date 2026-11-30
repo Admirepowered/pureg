@@ -1,0 +1,12 @@
+import core.pgc
+import core.emit
+fn void main(){
+	emit.set_mode(64)
+	pgc.ensure_keys()
+	pgc.lex("struct S { public int f0 public int f1 public int f2 public int f3 }")
+	var m = pgc.parse_module("t")
+	pgc.register_structs(m)
+	os.printInt(pgc.structs.items.len())
+	os.printInt(pgc.struct_field_count("S"))
+	os.printInt(emit.field_step())
+}

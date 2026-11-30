@@ -1,0 +1,10 @@
+import core.pgc
+import core.emit
+import arch.asm
+fn void main(){
+	var a = asm.asm_new_mode(0x403000, 64)
+	pgc.ensure_keys()
+	pgc.load_module("tests/q4.pg")
+	os.printInt(pgc.structs.items.len())
+	os.printInt(pgc.struct_field_count("S"))
+}

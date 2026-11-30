@@ -1,0 +1,10 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	pgc.load_module("tests/q4.pg")
+	os.printInt(pgc.structs.items.len())
+	var st = pgc.find_struct("S")
+	os.print(st.name)
+	os.printInt(st.fnames.items.len())
+	os.printInt(pgc.struct_field_count("S"))
+}

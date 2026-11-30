@@ -1,0 +1,7 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	pgc.lex("fn void main(){}")
+	var m = pgc.parse_module("t")
+	os.printInt(pgc.nkids(m))
+}

@@ -721,6 +721,10 @@ fn void gen_expr(Ctx c, FnTable ft, pgc.Node e){
 // 不直接读 rt.RT_MODE：那是 rt 模块的全局，跨模块读取在 x64 下
 // 曾有读到旧值的情况（building 期算出的尺寸与生成代码不一致）。
 // build_target 一开始就写这个变量，后续所有布局计算都以它为准。
+//
+// 注意：这里必须是「编译目标」的模式，而不是本编译器自身的位数。
+// 它由 build_target 在设置完 img/rti 之后立刻写入，之前所有布局
+// 计算都读它。
 var CUR_MODE: int = 32
 
 fn void set_mode(int mode){ CUR_MODE = mode }
@@ -730,6 +734,21 @@ fn bool is64b(){ return CUR_MODE == 64 }
 fn int field_step(){
 	if is64b() { return 8 }
 	return 4
+}
+
+fn int field_offset_asm(Asm a, string ty, string field){
+	var s = pgc.struct_lookup(ty)
+	if s.name.len() == 0 { return -1 }
+	var step = 4
+	if asm.is64(a) { step = 8 }
+	var off = 0
+	var i = 0
+	while i < s.fnames.items.len() {
+		if s.fnames.items[i] == field { return off }
+		off = off + step
+		i = i + 1
+	}
+	return -1
 }
 
 fn int field_offset(string ty, string field){
@@ -754,7 +773,7 @@ fn void gen_field(Ctx c, FnTable ft, pgc.Node e){
 		return
 	}
 	gen_expr(c, ft, pgc.kid(e, 0))
-	var off = field_offset(pgc.kid(e, 0).tname, e.sval)
+	var off = field_offset_asm(a, pgc.kid(e, 0).tname, e.sval)
 	if off < 0 { off = 0 }
 	// 字段宽度：int 类字段是 4 字节；指针类（结构体 / 数组 / 字符串）
 	// 在 x64 下是 8 字节。用 64 位读 int 字段会把相邻字段一起读进来
@@ -850,7 +869,7 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 			gen_expr(c, ft, pgc.kid(s, 1))
 			asm.push_r(a, asm.RAX)
 			gen_expr(c, ft, pgc.kid(lhs, 0))
-			var foff = field_offset(pgc.kid(lhs, 0).tname, lhs.sval)
+			var foff = field_offset_asm(a, pgc.kid(lhs, 0).tname, lhs.sval)
 			if foff < 0 { foff = 0 }
 			asm.pop_r(a, asm.RCX)
 			if field_is_ptr(pgc.kid(lhs, 0).tname, lhs.sval) {
@@ -1050,9 +1069,14 @@ fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
 // —— 表现为数组 push、字符串缓冲随机读到垃圾。
 var GLOBAL_BASE: int = 128
 
+// 全局变量的起始偏移。
+//
+// 必须是个「不依赖运行时状态」的常量：global_base 自己会被
+// 用来给 CUR_MODE 这类全局分配地址，如果它又依赖 CUR_MODE，
+// 就成了循环依赖（地址随模式变化 → 读回旧值 → 尺寸算错）。
+// 统一取 512，x86 多浪费几百字节 .data，x64 正好够运行时槽区。
 fn int global_base(){
-	if is64b() { return 256 }
-	return 128
+	return 512
 }
 
 struct GlobEntry {
@@ -1498,7 +1522,13 @@ fn void gen_struct_new(Ctx c, string tn){
 	var a = c.a
 	var nfields = pgc.struct_field_count(tn)
 	if nfields < 1 { nfields = 1 }
-	asm.mov_ri(a, asm.RAX, nfields * field_step())
+	// 用 Asm 自身的 mode（一定已设置），不依赖全局 CUR_MODE
+	// 用 CUR_MODE（emit 自己的全局，build_target 一开始就写好），
+	// 不依赖 asm.is64 —— 后者要读 Asm 结构体的 mode 字段，
+	// 而 Asm 自身的分配早于模式确定，存在读到未初始化值的风险。
+	var st1 = 4
+	if asm.is64(a) { st1 = 8 }
+	asm.mov_ri(a, asm.RAX, nfields * st1)
 	rt.rt_emit_alloc(a, c.img, c.rti)
 	var sp = pgc.struct_lookup(tn)
 	var fi = 0
