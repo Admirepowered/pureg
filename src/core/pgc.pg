@@ -1261,6 +1261,13 @@ fn string builtin_os_ret(string name){
 	if name == "writeBytes" { return "bool" }
 	if name == "printInt" { return "void" }
 	if name == "printChar" { return "void" }
+	// 网络（Linux 后端实现；Windows 侧同样需要 TCP）
+	if name == "socket" { return "int" }
+	if name == "connect" { return "int" }
+	if name == "send" { return "int" }
+	if name == "recv" { return "int" }
+	if name == "recvbuf" { return "string" }
+	if name == "close" { return "void" }
 	return ""
 }
 

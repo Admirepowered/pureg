@@ -1,0 +1,9 @@
+fn void main(){
+	var fd = os.socket()
+	var rc = os.connect(fd, "124.237.177.164", 80)
+	var req = "GET / HTTP/1.0\r\nHost: baidu.com\r\nConnection: close\r\n\r\n"
+	var n = os.send(fd, req)
+	os.printInt(n)
+	var got = os.recv(fd)
+	os.close(fd)
+}

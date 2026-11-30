@@ -1,0 +1,15 @@
+fn void main(){
+	// 连接 baidu.com:80 并发送 HTTP/1.0 请求
+	var fd = os.socket()
+	os.printInt(fd)
+
+	var rc = os.connect(fd, "124.237.177.164", 80)
+	os.printInt(rc)
+
+	var req = "GET / HTTP/1.0\r\nHost: baidu.com\r\nConnection: close\r\n\r\n"
+	os.send(fd, req)
+
+	var n = os.recv(fd)
+	os.printInt(n)
+	os.close(fd)
+}

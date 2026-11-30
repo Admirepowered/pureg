@@ -122,3 +122,146 @@ fn void lrt_emit_alloc(Asm a){
 	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
+
+// ==================================================================
+// 网络：BSD socket（Linux syscall）
+//
+// 目的：能访问 http://baidu.com 这类明文 HTTP 站点。
+// 只用 IPv4 + TCP，够覆盖目标场景。
+// ==================================================================
+
+var SYS_SOCKET: int = 41
+var SYS_CONNECT: int = 42
+var SYS_SENDTO: int = 44
+var SYS_RECVFROM: int = 45
+var SYS_CLOSE: int = 3
+var SYS_POLL: int = 7
+
+var AF_INET: int = 2
+var SOCK_STREAM: int = 1
+
+// sockaddr_in 结构（16 字节）放在 .data 里
+//   [0:2][2:2] sin_family   AF_INET
+//   [2:2]      sin_port     大端
+//   [4:4]      sin_addr     大端 IPv4
+//   [8:8]      sin_zero
+var LRT_SOCKADDR: int = 64
+
+// 收包缓冲（.data 内）
+var LRT_RECVBUF: int = 128
+var LRT_RECVBUF_SIZE: int = 8192
+
+// ------------------------------------------------------------------
+// socket(AF_INET, SOCK_STREAM, 0) -> fd
+//   out: rax = fd（负数表示失败）
+// ------------------------------------------------------------------
+fn void lrt_emit_socket(Asm a){
+	asm.mov_ri(a, asm.RAX, SYS_SOCKET)
+	asm.mov_ri(a, asm.RDI, AF_INET)
+	asm.mov_ri(a, asm.RSI, SOCK_STREAM)
+	asm.mov_ri(a, asm.RDX, 0)
+	asm.syscall(a)
+}
+
+// ------------------------------------------------------------------
+// connect(fd, ip_be, port_be)
+//   in: rdi = fd, rsi = ip（网络字节序的 32 位）, rdx = port（网络字节序的 16 位）
+//   out: rax = 0 成功
+//
+// 先把 sockaddr_in 写进 .data，再调 connect。
+// ------------------------------------------------------------------
+fn void lrt_emit_connect(Asm a){
+	var sa = lrt_slot(LRT_SOCKADDR)
+
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDX)
+
+	// sin_family = AF_INET（2 字节，主机序）
+	asm.mov_ri(a, asm.RBX, sa)
+	asm.mov_ri(a, asm.RCX, AF_INET)
+	asm.mov_mr(a, asm.RBX, 0, asm.RCX)      // 写 8 字节，覆盖 family+port
+	// port：低 16 位覆盖
+	asm.mov_rr(a, asm.RCX, asm.RDX)
+	asm.shl_ri(a, asm.RCX, 16)
+	asm.add_ri(a, asm.RCX, AF_INET)
+	asm.mov_mr(a, asm.RBX, 0, asm.RCX)
+	// sin_addr：写偏移 4
+	asm.mov_mr(a, asm.RBX, 4, asm.RSI)
+	// sin_zero：写偏移 8
+	asm.mov_ri(a, asm.RCX, 0)
+	asm.mov_mr(a, asm.RBX, 8, asm.RCX)
+
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RSI)
+
+	// connect(fd, &sockaddr, 16)
+	asm.mov_ri(a, asm.RAX, SYS_CONNECT)
+	asm.mov_rr(a, asm.RDI, asm.RDI)
+	asm.mov_ri(a, asm.RSI, sa)
+	asm.mov_ri(a, asm.RDX, 16)
+	asm.syscall(a)
+
+	asm.pop_r(a, asm.RBX)
+}
+
+// ------------------------------------------------------------------
+// send(fd, buf, len) -> 写入字节数
+//   in: rdi = fd, rsi = buf, rdx = len
+// ------------------------------------------------------------------
+fn void lrt_emit_send(Asm a){
+	asm.mov_ri(a, asm.RAX, SYS_SENDTO)
+	asm.mov_ri(a, asm.R10, 0)
+	asm.mov_ri(a, asm.R8, 0)
+	asm.mov_ri(a, asm.R9, 0)
+	asm.syscall(a)
+}
+
+// ------------------------------------------------------------------
+// recv(fd, buf, len) -> 读到的字节数（0 = 对端关闭）
+//   in: rdi = fd, rsi = buf, rdx = len
+//   out: rax = 字节数
+// ------------------------------------------------------------------
+fn void lrt_emit_recv(Asm a){
+	asm.mov_ri(a, asm.RAX, SYS_RECVFROM)
+	asm.mov_ri(a, asm.R10, 0)
+	asm.mov_ri(a, asm.R8, 0)
+	asm.mov_ri(a, asm.R9, 0)
+	asm.syscall(a)
+}
+
+// ------------------------------------------------------------------
+// close(fd)
+// ------------------------------------------------------------------
+fn void lrt_emit_close(Asm a){
+	asm.mov_ri(a, asm.RAX, SYS_CLOSE)
+	asm.syscall(a)
+}
+
+// ------------------------------------------------------------------
+// 把点分十进制 IP 转成网络字节序的 32 位值
+//   编译期完成：这里只在生成目标代码时算，不是运行时函数
+// ------------------------------------------------------------------
+fn int ip_be(string s){
+	var parts: int[:] = []
+	var cur = 0
+	var i = 0
+	while i < s.len() {
+		var ch = s.at(i)
+		if ch == 46 {
+			parts.push(cur)
+			cur = 0
+		} else {
+			cur = cur * 10 + (ch - 48)
+		}
+		i = i + 1
+	}
+	parts.push(cur)
+	if parts.len() != 4 { return 0 }
+	// 网络字节序：第一个八位组在最低地址，即最低字节
+	return (parts[3] << 24) | (parts[2] << 16) | (parts[1] << 8) | parts[0]
+}
+
+fn int port_be(int p){
+	return ((p & 0xFF) << 8) | ((p >> 8) & 0xFF)
+}

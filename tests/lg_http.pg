@@ -1,0 +1,5 @@
+import plat.linux.emit_linux
+fn void main(){
+	var n = emit_linux.linux_build("tests/http1.pg", "build/http1.elf")
+	os.printInt(n)
+}

@@ -458,7 +458,104 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				asm.mov_ri(a, asm.RAX, 0)
 				return
 			}
+			if m == "socket" {
+				rt.lrt_emit_socket(a)
+				return
+			}
+			if m == "connect" {
+				// connect(fd, "ip", port)
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.push_r(a, asm.RAX)
+				var ipnode = pgc.node_kid(e, 2)
+				var portnode = pgc.node_kid(e, 3)
+				var ipv = rt.ip_be(ipnode.sval)
+				var ptv = rt.port_be(portnode.ival)
+				asm.mov_rm(a, asm.RDI, asm.RSP, 0)
+				asm.mov_ri(a, asm.RSI, ipv)
+				asm.mov_ri(a, asm.RDX, ptv)
+				rt.lrt_emit_connect(a)
+				asm.add_ri(a, asm.RSP, 8)
+				return
+			}
+			if m == "send" {
+				// send(fd, str) —— 先算长度
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.push_r(a, asm.RAX)          // fd
+				lgen_expr(c, pgc.node_kid(e, 2))
+				asm.mov_rr(a, asm.RSI, asm.RAX) // buf
+				// 长度
+				asm.mov_ri(a, asm.RCX, 0)
+				var l1 = asm.asm_label(a)
+				var d1 = asm.asm_label(a)
+				asm.asm_bind(a, l1)
+				asm.mov_rr(a, asm.RDX, asm.RSI)
+				asm.add_rr(a, asm.RDX, asm.RCX)
+				asm.movzx_mem(a, asm.RAX, asm.RDX)
+				asm.test_rr(a, asm.RAX, asm.RAX)
+				asm.jcc(a, asm.CC_E, d1, 0)
+				asm.inc_r(a, asm.RCX)
+				asm.jmp_rel32(a, l1, 0)
+				asm.asm_bind(a, d1)
+				asm.mov_rr(a, asm.RDX, asm.RCX)
+				asm.pop_r(a, asm.RDI)
+				rt.lrt_emit_send(a)
+				return
+			}
+			if m == "recv" {
+				// recv(fd) -> 读进 .data 缓冲，返回字节数。
+				// 不在这里打印：调用方要用返回值判断，打印会与之耦合。
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				asm.mov_ri(a, asm.RSI, elf.elf_imgbase(64) + elf.ELF_DATA_RVA + rt.LRT_RECVBUF)
+				asm.mov_ri(a, asm.RDX, rt.LRT_RECVBUF_SIZE - 1)
+				rt.lrt_emit_recv(a)
+				// 补 NUL，方便当字符串用
+				asm.push_r(a, asm.RAX)
+				asm.mov_ri(a, asm.RCX, elf.elf_imgbase(64) + elf.ELF_DATA_RVA + rt.LRT_RECVBUF)
+				asm.add_rr(a, asm.RCX, asm.RAX)
+				asm.mov_ri(a, asm.RDX, 0)
+				asm.mov_br(a, asm.RCX, 0, asm.RDX)
+				asm.pop_r(a, asm.RAX)
+				return
+			}
+			if m == "recvbuf" {
+				// 返回缓冲区地址（配合 recv 使用）
+				asm.mov_ri(a, asm.RAX, elf.elf_imgbase(64) + elf.ELF_DATA_RVA + rt.LRT_RECVBUF)
+				return
+			}
+			if m == "close" {
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				rt.lrt_emit_close(a)
+				return
+			}
 			asm.mov_ri(a, asm.RAX, 0)
+			return
+		}
+	}
+
+	// 内置方法：string.len / arr.len 等都按「首字节起扫到 NUL 或读取头」
+	if pgc.node_kind(callee) == pgc.N_FIELDACC {
+		var recv = pgc.node_kid(callee, 0)
+		var mm = callee.sval
+		if mm == "len" && argc == 0 {
+			lgen_expr(c, recv)
+			// 数组与字符串都按「数到 NUL」处理（数组元素是 int，
+			// 但本后端目前只用于字符串场景，先统一成字符串语义）
+			asm.mov_rr(a, asm.RSI, asm.RAX)
+			asm.mov_ri(a, asm.RCX, 0)
+			var ll = asm.asm_label(a)
+			var ld = asm.asm_label(a)
+			asm.asm_bind(a, ll)
+			asm.mov_rr(a, asm.RDX, asm.RSI)
+			asm.add_rr(a, asm.RDX, asm.RCX)
+			asm.movzx_mem(a, asm.RAX, asm.RDX)
+			asm.test_rr(a, asm.RAX, asm.RAX)
+			asm.jcc(a, asm.CC_E, ld, 0)
+			asm.inc_r(a, asm.RCX)
+			asm.jmp_rel32(a, ll, 0)
+			asm.asm_bind(a, ld)
+			asm.mov_rr(a, asm.RAX, asm.RCX)
 			return
 		}
 	}
@@ -781,8 +878,12 @@ fn int linux_build(string entry, string out_path){
 	asm.asm_finish(a)
 	img.text = a.buf
 
-	// .data 补足到全局区之后
+	// .data 补足到全局区之后，也要覆盖运行时缓冲
+	// （接收缓冲在 LRT_RECVBUF，大小 LRT_RECVBUF_SIZE；
+	//   不覆盖它会让 recv 的 syscall 拿到越界地址，返回 -EFAULT）
 	var need = LGLOBAL_BASE + LGLOB_SYMS.len() * 8 + 64
+	var rt_need = rt.LRT_RECVBUF + rt.LRT_RECVBUF_SIZE + 64
+	if rt_need > need { need = rt_need }
 	while img.data.len() < need {
 		img.data.push(0)
 	}

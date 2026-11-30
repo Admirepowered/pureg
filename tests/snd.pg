@@ -1,0 +1,8 @@
+fn void main(){
+	var fd = os.socket()
+	os.printInt(fd)
+	var req = "GET / HTTP/1.0\r\n\r\n"
+	os.printInt(req.len())
+	os.send(fd, req)
+	os.printInt(1)
+}

@@ -1,0 +1,5 @@
+fn void main(){
+	var req = "GET / HTTP/1.0\r\n\r\n"
+	os.printInt(req.len())
+	os.print(req)
+}
