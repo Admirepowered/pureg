@@ -1,0 +1,6 @@
+import gl1
+fn void main(){
+	gl1.setg(42)
+	os.printInt(gl1.getg())
+	os.printInt(gl1.g)
+}

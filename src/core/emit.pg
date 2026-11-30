@@ -271,8 +271,8 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				return
 			}
 			if m == "argc" {
-				// 入口桩把 argc/argv 存进 .data 的两个槽
-				asm.mov_r_ea(a, asm.RAX, rt.rt_slot(48))
+				// 入口桩把 argc 存进 .data 的 RT_ARGC 槽（4 字节计数）
+				asm.mov_r_ea(a, asm.RAX, rt.rt_slot(rt.RT_ARGC))
 				return
 			}
 			if m == "exists" {
@@ -711,14 +711,25 @@ fn void gen_expr(Ctx c, FnTable ft, pgc.Node e){
 // 字段偏移由 pgc 的 structs 表给出（与编译器自身看到的一致），
 // 因此这里只需查表算偏移，不需要另外的元数据。
 // ------------------------------------------------------------------
+// 结构体字段偏移。
+//
+// 步长必须跟目标位数一致：x86 每字段 4 字节，x64 每字段 8 字节
+// （指针、int 统一按槽宽排布，与 struct_new 的分配保持一致）。
+// 用固定 4 会让 x64 下第二个字段起全部错位 —— 表现为读到野指针。
+fn int field_step(){
+	if rt.RT_MODE == 64 { return 8 }
+	return 4
+}
+
 fn int field_offset(string ty, string field){
 	var s = pgc.struct_lookup(ty)
 	if s.name.len() == 0 { return -1 }
+	var step = field_step()
 	var off = 0
 	var i = 0
 	while i < s.fnames.items.len() {
 		if s.fnames.items[i] == field { return off }
-		off = off + 4
+		off = off + step
 		i = i + 1
 	}
 	return -1
@@ -1020,7 +1031,18 @@ fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
 // 注意：结构体类型的全局（如 pgc 的 ModList）需要的是"指针槽"，
 // 因为 struct 在目标代码里本身就是指针。
 // ------------------------------------------------------------------
+// 全局变量从运行时槽之后开始。
+//
+// x86 的槽是 4 字节、最高用到 84，所以 128 起就安全。
+// x64 的槽宽翻倍（rt_slot 里 off*2），最高用到 84*2=168，
+// 若仍从 128 起分配，全局变量会盖掉 RT_SCRATCH/SCRATCH2/SCRATCH3
+// —— 表现为数组 push、字符串缓冲随机读到垃圾。
 var GLOBAL_BASE: int = 128
+
+fn int global_base(){
+	if rt.RT_MODE == 64 { return 256 }
+	return 128
+}
 
 struct GlobEntry {
 	public string sym
@@ -1038,7 +1060,7 @@ fn void glob_add(GlobTable g, string sym){
 	e.sym = sym
 	var step = 4
 	if rt.RT_MODE == 64 { step = 8 }
-	e.off = GLOBAL_BASE + g.items.len() * step
+	e.off = global_base() + g.items.len() * step
 	g.items.push(e)
 }
 
@@ -1141,6 +1163,15 @@ fn int build_target(string entry, string out_path, int mode){
 			ig = ig + 1
 		}
 		mi = mi + 1
+	}
+
+	// ---- 1.6) 按全局变量数量补足 .data ----
+	// 全局变量地址是 global_base() + i*槽宽，必须保证 .data 真的这么长，
+	// 否则写全局会越界，把别处的数据（如 mods 列表）覆盖掉
+	// —— 症状是「编译器只解析出少数几个函数」。
+	var need = global_base() + GLOBALS.items.len() * 8 + 64
+	while img.data.len() < need {
+		img.data.push(0)
 	}
 
 	// ---- 2) 收集字符串常量，写常量池 ----
@@ -1413,7 +1444,7 @@ fn void gen_struct_new(Ctx c, string tn){
 	var a = c.a
 	var nfields = pgc.struct_field_count(tn)
 	if nfields < 1 { nfields = 1 }
-	asm.mov_ri(a, asm.RAX, nfields * 4)
+	asm.mov_ri(a, asm.RAX, nfields * field_step())
 	rt.rt_emit_alloc(a, c.img, c.rti)
 	var sp = pgc.struct_lookup(tn)
 	var fi = 0

@@ -56,9 +56,13 @@ fn void rt_set_mode(int mode){
 }
 
 // .data 需要预留的字节数（x64 槽宽 8 字节）
+// .data 的初始预留大小。
+//
+// 注意这只是「起步值」：真正的全局变量在登记完之后由
+// emit 侧按 global_base() + 全局数量 * 槽宽 再补足。
+// 这里给足一个较大的基数，避免追加前就写越界。
 fn int rt_data_size(){
-	// x64：槽宽翻倍，再给 8 个实参位（每个 8 字节）留出空间
-	if RT_MODE == 64 { return 1024 }
+	if RT_MODE == 64 { return 256 }
 	return RT_DATA_SIZE
 }
 
@@ -327,10 +331,19 @@ var RT_SCRATCH3: int = 84     // gen_arr_new 的头指针暂存
 
 // eax = index，返回 argv[index]（C 字符串指针）
 fn void rt_emit_arg(Asm a, PeImage p, RtImports r){
+	// in eax = index, out eax = 该参数的字符串指针。
+	//
+	// argv 是一个「指针数组」：x86 每项 4 字节，x64 每项 8 字节。
+	// 步长必须跟着目标变，否则 x64 下会按半步读到相邻项的高位，
+	// 拼出野指针（症状：os.arg(1) 就 AV）。
 	asm.push_r(a, asm.RAX)                       // 保存 index
 	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_ARGV))
 	asm.pop_r(a, asm.RAX)
-	asm.shl_ri(a, asm.RAX, 2)
+	if asm.is64(a) {
+		asm.shl_ri(a, asm.RAX, 3)
+	} else {
+		asm.shl_ri(a, asm.RAX, 2)
+	}
 	asm.add_rr(a, asm.RAX, asm.RCX)
 	asm.mov_rm(a, asm.RAX, asm.RAX, 0)
 }
@@ -485,8 +498,12 @@ fn void rt_emit_cmdline_args(Asm a, PeImage p, RtImports r){
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.get_command_line), 0)
 	asm.mov_ea_r(a, rt_slot(RT_TMP5), asm.RAX)
 
-	// argv 数组：64 个槽
-	asm.mov_ri(a, asm.RAX, 256)
+	// argv 数组：64 个槽。x64 的指针是 8 字节，容量要翻倍。
+	if asm.is64(a) {
+		asm.mov_ri(a, asm.RAX, 512)
+	} else {
+		asm.mov_ri(a, asm.RAX, 256)
+	}
 	rt_emit_alloc(a, p, r)
 	asm.mov_ea_r(a, rt_slot(RT_ARGV), asm.RAX)
 
@@ -508,7 +525,11 @@ fn void rt_emit_cmdline_args(Asm a, PeImage p, RtImports r){
 	// 记录当前 token 起点
 	asm.mov_r_ea(a, asm.RDX, rt_slot(RT_ARGV))
 	asm.mov_rr(a, asm.RDI, asm.RCX)
-	asm.shl_ri(a, asm.RDI, 2)
+	if asm.is64(a) {
+		asm.shl_ri(a, asm.RDI, 3)
+	} else {
+		asm.shl_ri(a, asm.RDI, 2)
+	}
 	asm.add_rr(a, asm.RDX, asm.RDI)
 	asm.mov_mr(a, asm.RDX, 0, asm.RSI)
 	asm.inc_r(a, asm.RCX)

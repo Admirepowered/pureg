@@ -1,0 +1,16 @@
+struct Tok {
+	public int kind
+	public string text
+}
+fn void main(){
+	var ts: Tok[:] = []
+	ts.push(Tok.new())
+	ts.push(Tok.new())
+	ts[0].kind = 7
+	ts[0].text = "hello"
+	ts[1].kind = 9
+	ts[1].text = "world"
+	os.print(ts[0].text)
+	os.print(ts[1].text)
+	os.printInt(ts[1].kind)
+}

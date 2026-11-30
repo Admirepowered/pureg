@@ -1,0 +1,3 @@
+var g: int = 0
+public fn void setg(int v){ g = v }
+public fn int getg(){ return g }

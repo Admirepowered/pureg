@@ -1,0 +1,21 @@
+struct T {
+	public int kind
+	public string text
+}
+struct L {
+	public T[:] items
+}
+var g: L = L.new()
+fn void add(int k){
+	var t = T.new()
+	t.kind = k
+	t.text = "s"
+	g.items.push(t)
+}
+fn void main(){
+	add(1)
+	add(2)
+	add(3)
+	os.printInt(g.items.len())
+	os.printInt(g.items[1].kind)
+}

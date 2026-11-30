@@ -1,0 +1,7 @@
+struct P { public int x }
+fn void main(){
+	var a = [P.new(), P.new()]
+	a[0].x = 11
+	a[1].x = 22
+	os.printInt(a[0].x)
+}

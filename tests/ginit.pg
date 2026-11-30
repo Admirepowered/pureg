@@ -1,0 +1,9 @@
+struct L {
+	public int[:] items
+}
+var g: L = L.new()
+fn void main(){
+	g.items.push(7)
+	os.printInt(g.items.len())
+	os.printInt(g.items[0])
+}

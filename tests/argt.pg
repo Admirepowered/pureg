@@ -1,0 +1,9 @@
+fn void main(){
+	var n = os.argc()
+	os.printInt(n)
+	var i = 1
+	while i < n {
+		os.print(os.arg(i))
+		i = i + 1
+	}
+}

@@ -1,0 +1,26 @@
+struct Node {
+	public int kind
+	public string sval
+	public string tname
+	public string csym
+	public int ival
+	public float fval
+	public int line
+	public Node[:] kids
+}
+fn Node mknode(int kind){
+	var n = Node.new()
+	n.kind = kind
+	n.sval = ""
+	n.tname = ""
+	n.csym = ""
+	n.ival = 0
+	n.fval = 0.0
+	n.line = 0
+	return n
+}
+fn void main(){
+	var n = mknode(5)
+	os.printInt(n.kind)
+	os.printInt(n.sval.len())
+}

@@ -1,0 +1,20 @@
+struct N {
+	public int kind
+}
+fn void main(){
+	var arr: N[:] = []
+	var i = 0
+	while i < 20 {
+		var n = N.new()
+		n.kind = i
+		arr.push(n)
+		i = i + 1
+	}
+	var sum = 0
+	i = 0
+	while i < 20 {
+		sum = sum + arr[i].kind
+		i = i + 1
+	}
+	os.printInt(sum)
+}
