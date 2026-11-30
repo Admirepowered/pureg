@@ -548,14 +548,17 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 		}
 	}
 
-	// Type.new() —— 堆上分配 nfields*4 字节；
+	// Type.new() —— 堆上分配 nfields 个 8 字节槽。
+	//
+	// 统一按 8 字节/字段：字段里可能装结构体/数组/字符串指针，
+	// x64 下这些是 8 字节，按 4 字节排会让靠后字段越界、指针被截断。
 	// 数组字段必须初始化为一个真正的空数组句柄，不能留 0（0 就是空指针）。
 	if callee.kind == pgc.N_FIELDACC && callee.sval == "new" {
 		var tn = pgc.kid(callee, 0).sval
 		if pgc.struct_exists(tn) {
 			var nfields = pgc.struct_field_count(tn)
 			if nfields < 1 { nfields = 1 }
-			asm.mov_ri(a, asm.RAX, nfields * 4)
+			asm.mov_ri(a, asm.RAX, nfields * 8 + 8)
 			rt.rt_emit_alloc(a, c.img, c.rti)
 			// 逐个字段做默认初始化：
 			//   数组字段 -> 空数组句柄（0 是空指针，不能留）
@@ -575,7 +578,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 					}
 					asm.mov_rr(a, asm.RCX, asm.RAX)
 					asm.pop_r(a, asm.RAX)
-					asm.mov_mr(a, asm.RAX, fi * 4, asm.RCX)
+					asm.mov_mr(a, asm.RAX, fi * 8, asm.RCX)
 				}
 				fi = fi + 1
 			}
@@ -736,11 +739,12 @@ fn int field_step(){
 	return 4
 }
 
+// 字段偏移：统一按 8 字节/字段，与 gen_struct_new 的分配保持一致。
+// 两种目标用同一套布局，避免「分配按 4、写入按 8」这类越界。
 fn int field_offset_asm(Asm a, string ty, string field){
 	var s = pgc.struct_lookup(ty)
 	if s.name.len() == 0 { return -1 }
-	var step = 4
-	if asm.is64(a) { step = 8 }
+	var step = 8
 	var off = 0
 	var i = 0
 	while i < s.fnames.items.len() {
@@ -754,7 +758,7 @@ fn int field_offset_asm(Asm a, string ty, string field){
 fn int field_offset(string ty, string field){
 	var s = pgc.struct_lookup(ty)
 	if s.name.len() == 0 { return -1 }
-	var step = field_step()
+	var step = 8
 	var off = 0
 	var i = 0
 	while i < s.fnames.items.len() {
@@ -1522,13 +1526,13 @@ fn void gen_struct_new(Ctx c, string tn){
 	var a = c.a
 	var nfields = pgc.struct_field_count(tn)
 	if nfields < 1 { nfields = 1 }
-	// 用 Asm 自身的 mode（一定已设置），不依赖全局 CUR_MODE
-	// 用 CUR_MODE（emit 自己的全局，build_target 一开始就写好），
-	// 不依赖 asm.is64 —— 后者要读 Asm 结构体的 mode 字段，
-	// 而 Asm 自身的分配早于模式确定，存在读到未初始化值的风险。
-	var st1 = 4
-	if asm.is64(a) { st1 = 8 }
-	asm.mov_ri(a, asm.RAX, nfields * st1)
+	// 分配统一按「字段数 × 8」算，不依赖运行时判定位数。
+	//
+	// 原因：Asm 这类结构体自身的分配发生在模式确定之前，若此时
+	// 按 4 字节/字段算，a.mode 这种靠后字段就会越界写，读回来是垃圾 ——
+	// 生成代码的布局与实际分配不一致（症状：结构体 4 字段以上必崩）。
+	// 两种目标统一用 8 字节布局，x86 多占一点堆，换正确性。
+	asm.mov_ri(a, asm.RAX, nfields * 8 + 8)
 	rt.rt_emit_alloc(a, c.img, c.rti)
 	var sp = pgc.struct_lookup(tn)
 	var fi = 0
@@ -1545,7 +1549,7 @@ fn void gen_struct_new(Ctx c, string tn){
 			}
 			asm.mov_rr(a, asm.RCX, asm.RAX)
 			asm.pop_r(a, asm.RAX)
-			asm.mov_mr(a, asm.RAX, fi * 4, asm.RCX)
+			asm.mov_mr(a, asm.RAX, fi * 8, asm.RCX)
 		}
 		fi = fi + 1
 	}

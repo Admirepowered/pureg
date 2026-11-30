@@ -1,0 +1,11 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	pgc.lex("fn void main(){}")
+	os.printInt(pgc.ntoks)
+	os.printInt(pgc.cur_kind())
+	os.printInt(pgc.is_kw("fn"))
+	pgc.tp = 1
+	os.print(pgc.cur_text())
+	os.printInt(pgc.is_type_kw("void"))
+}

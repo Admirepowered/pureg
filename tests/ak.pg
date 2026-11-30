@@ -1,0 +1,11 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	var m = pgc.mknode(pgc.N_MODULE)
+	os.printInt(1)
+	var c = pgc.mknode(pgc.N_FUNC)
+	os.printInt(2)
+	pgc.addk(m, c)
+	os.printInt(3)
+	os.printInt(pgc.nkids(m))
+}

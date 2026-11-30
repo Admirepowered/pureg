@@ -1,0 +1,9 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	var n = pgc.mknode(pgc.N_MODULE)
+	os.printInt(n.kind)
+	os.printInt(n.kids.items.len())
+	n.sval = "x"
+	os.print(n.sval)
+}
