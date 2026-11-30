@@ -455,7 +455,64 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				return
 			}
 			if m == "argc" {
+				asm.mov_r_ea(a, asm.RAX, rt.lrt_slot(rt.LRT_ARGC))
+				return
+			}
+			if m == "eprint" {
+				// 写 stderr（fd=2）
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.push_r(a, asm.RBX)
+				asm.mov_rr(a, asm.RBX, asm.RAX)
+				asm.mov_ri(a, asm.RCX, 0)
+				var el = asm.asm_label(a)
+				var ed = asm.asm_label(a)
+				asm.asm_bind(a, el)
+				asm.mov_rr(a, asm.RDX, asm.RBX)
+				asm.add_rr(a, asm.RDX, asm.RCX)
+				asm.movzx_mem(a, asm.RAX, asm.RDX)
+				asm.test_rr(a, asm.RAX, asm.RAX)
+				asm.jcc(a, asm.CC_E, ed, 0)
+				asm.inc_r(a, asm.RCX)
+				asm.jmp_rel32(a, el, 0)
+				asm.asm_bind(a, ed)
+				asm.mov_rr(a, asm.RDX, asm.RCX)
+				asm.mov_rr(a, asm.RSI, asm.RBX)
+				asm.mov_ri(a, asm.RDI, 2)
+				rt.lrt_emit_write(a)
+				asm.pop_r(a, asm.RBX)
 				asm.mov_ri(a, asm.RAX, 0)
+				return
+			}
+			if m == "exists" {
+				// 用 openat 探测：成功即存在，然后立刻 close
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				rt.lrt_emit_open_ro(a)
+				asm.push_r(a, asm.RAX)
+				asm.cmp_ri(a, asm.RAX, 0)
+				var sl = asm.asm_label(a)
+				var sd = asm.asm_label(a)
+				asm.jcc(a, asm.CC_L, sl, 0)
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				rt.lrt_emit_close(a)
+				asm.mov_ri(a, asm.RAX, 1)
+				asm.jmp_rel32(a, sd, 0)
+				asm.asm_bind(a, sl)
+				asm.mov_ri(a, asm.RAX, 0)
+				asm.asm_bind(a, sd)
+				asm.add_ri(a, asm.RSP, 8)
+				return
+			}
+			if m == "arg" {
+				// Linux 下 _start 时 rsp 指向 argc，argv 紧随其后。
+				// 入口桩已把二者存到 .data。
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.neg_r(a, asm.RAX)
+				asm.mov_r_ea(a, asm.RSI, rt.lrt_slot(rt.LRT_ARGV))
+				asm.mov_ri(a, asm.RCX, -8)
+				asm.imul_rr(a, asm.RAX, asm.RCX)
+				asm.add_rr(a, asm.RAX, asm.RSI)
+				asm.mov_rm(a, asm.RAX, asm.RAX, 0)
 				return
 			}
 			if m == "socket" {
@@ -538,6 +595,57 @@ fn void lgen_call(LCtx c, pgc.Node e){
 	if pgc.node_kind(callee) == pgc.N_FIELDACC {
 		var recv = pgc.node_kid(callee, 0)
 		var mm = callee.sval
+		if mm == "sub" && argc == 2 {
+			// sub(from, to)：返回新串（需要分配）
+			// 三个子表达式求值之间不能靠寄存器传值：
+			// lgen_expr 内部会用 rbx/rsi/rdi 等做临时，必须全部压栈。
+			lgen_expr(c, recv)
+			asm.push_r(a, asm.RAX)                // [0] src
+			lgen_expr(c, pgc.node_kid(e, 1))
+			asm.push_r(a, asm.RAX)                // [1] from
+			lgen_expr(c, pgc.node_kid(e, 2))
+			asm.mov_rr(a, asm.RDI, asm.RAX)       // rdi = to
+			asm.mov_rm(a, asm.RSI, asm.RSP, 8)    // rsi = from
+			asm.sub_rr(a, asm.RDI, asm.RSI)       // len
+			asm.mov_rm(a, asm.RBX, asm.RSP, 0)    // rbx = src
+			// alloc(len + 1)
+			// 注意：lrt_emit_alloc 会把 RDI/RCX/RDX/R8-R10 当临时用，
+			// 所以 len(src) 这几个值必须压在栈上挺过这次调用。
+			asm.push_r(a, asm.RBX)                // src
+			asm.push_r(a, asm.RSI)                // from
+			asm.push_r(a, asm.RDI)                // len
+			asm.mov_rr(a, asm.RAX, asm.RDI)
+			asm.add_ri(a, asm.RAX, 1)
+			rt.lrt_emit_alloc(a)
+			asm.pop_r(a, asm.RDI)
+			asm.pop_r(a, asm.RSI)
+			asm.pop_r(a, asm.RBX)
+			asm.push_r(a, asm.RAX)                // 新串
+			// 复制 len 字节
+			asm.mov_ri(a, asm.RCX, 0)
+			var cl = asm.asm_label(a)
+			var cd = asm.asm_label(a)
+			asm.asm_bind(a, cl)
+			asm.cmp_rr(a, asm.RCX, asm.RDI)
+			asm.jcc(a, asm.CC_GE, cd, 0)
+			asm.mov_rr(a, asm.RDX, asm.RBX)
+			asm.add_rr(a, asm.RDX, asm.RSI)
+			asm.add_rr(a, asm.RDX, asm.RCX)
+			asm.movzx_mem(a, asm.RAX, asm.RDX)
+			asm.mov_rm(a, asm.RDX, asm.RSP, 0)
+			asm.add_rr(a, asm.RDX, asm.RCX)
+			asm.mov_br(a, asm.RDX, 0, asm.RAX)
+			asm.inc_r(a, asm.RCX)
+			asm.jmp_rel32(a, cl, 0)
+			asm.asm_bind(a, cd)
+			asm.mov_rm(a, asm.RDX, asm.RSP, 0)
+			asm.add_rr(a, asm.RDX, asm.RDI)
+			asm.mov_ri(a, asm.RAX, 0)
+			asm.mov_br(a, asm.RDX, 0, asm.RAX)
+			asm.pop_r(a, asm.RAX)
+			asm.add_ri(a, asm.RSP, 16)
+			return
+		}
 		if mm == "len" && argc == 0 {
 			lgen_expr(c, recv)
 			// 数组与字符串都按「数到 NUL」处理（数组元素是 int，
@@ -912,6 +1020,14 @@ fn void lcollect_strings(pgc.Node d){
 // ------------------------------------------------------------------
 fn void lgen_entry(LCtx c){
 	var a = c.a
+
+	// _start 时 rsp -> argc，rsp+8 -> argv[0]，...
+	// 存进 .data 供 os.argc / os.arg 使用。
+	asm.mov_rm(a, asm.RAX, asm.RSP, 0)
+	asm.mov_ea_r(a, rt.lrt_slot(rt.LRT_ARGC), asm.RAX)
+	asm.mov_rr(a, asm.RAX, asm.RSP)
+	asm.add_ri(a, asm.RAX, 8)
+	asm.mov_ea_r(a, rt.lrt_slot(rt.LRT_ARGV), asm.RAX)
 
 	// 找 main
 	var main_mod = ""

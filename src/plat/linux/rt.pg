@@ -145,6 +145,8 @@ var SOCK_STREAM: int = 1
 //   [2:2]      sin_port     大端
 //   [4:4]      sin_addr     大端 IPv4
 //   [8:8]      sin_zero
+var LRT_ARGV: int = 1024
+var LRT_ARGC: int = 1032
 var LRT_SOCKADDR: int = 64
 
 // 收包缓冲（.data 内）
@@ -264,4 +266,37 @@ fn int ip_be(string s){
 
 fn int port_be(int p){
 	return ((p & 0xFF) << 8) | ((p >> 8) & 0xFF)
+}
+// ==================================================================
+// 文件与字符串辅助
+// ==================================================================
+
+var SYS_OPENAT: int = 257
+var SYS_READ: int = 0
+var SYS_FSTAT: int = 5
+
+// 打开文件（只读）: openat(AT_FDCWD, path, O_RDONLY) -> fd
+fn void lrt_emit_open_ro(Asm a){
+	asm.mov_ri(a, asm.RAX, SYS_OPENAT)
+	asm.mov_ri(a, asm.RDI, -100)      // AT_FDCWD
+	asm.mov_rr(a, asm.RSI, asm.RCX)   // path
+	asm.mov_ri(a, asm.RDX, 0)         // O_RDONLY
+	asm.mov_ri(a, asm.R10, 0)
+	asm.syscall(a)
+}
+
+// 读: read(fd, buf, len)
+fn void lrt_emit_read(Asm a){
+	asm.mov_ri(a, asm.RAX, SYS_READ)
+	asm.syscall(a)
+}
+
+// 写文件：openat(O_WRONLY|O_CREAT|O_TRUNC) -> write -> close
+fn void lrt_emit_write_file_open(Asm a){
+	asm.mov_ri(a, asm.RAX, SYS_OPENAT)
+	asm.mov_ri(a, asm.RDI, -100)
+	asm.mov_rr(a, asm.RSI, asm.RCX)   // path
+	asm.mov_ri(a, asm.RDX, 0x241)     // O_WRONLY|O_CREAT|O_TRUNC
+	asm.mov_ri(a, asm.R10, 0x1A4)     // 0644
+	asm.syscall(a)
 }

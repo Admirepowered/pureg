@@ -1,0 +1,4 @@
+import plat.linux.emit_linux
+fn void main(){
+	emit_linux.linux_build("tests/lsub3.pg", "build/lsub3.elf")
+}
