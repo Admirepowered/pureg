@@ -1,0 +1,9 @@
+fn void main(){
+	var a = os.arg(1)
+	if a == "-o" {
+		os.print("got -o")
+	} else {
+		os.print("other:")
+		os.print(a)
+	}
+}

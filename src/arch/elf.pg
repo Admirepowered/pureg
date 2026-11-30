@@ -23,7 +23,9 @@ var ELF_PAGE: int = 0x1000
 
 // 节/段 RVA（相对基址）
 var ELF_TEXT_RVA: int = 0x1000
-var ELF_DATA_RVA: int = 0x2000
+// .data 的 RVA：由 elf_build 按代码实际长度确定后写回，
+// 保证代码里的绝对地址与文件布局一致。
+var ELF_DATA_RVA: int = 0x100000
 
 // ELF 常量
 var ET_EXEC: int = 2
@@ -130,13 +132,17 @@ fn int[:] elf_build(ElfImage e){
 
 	var text_len = e.text.len()
 	var data_len = e.data.len()
-	// .data 的 RVA 固定为 ELF_DATA_RVA（0x2000），代码必须补齐到那里，
-	// 否则代码里用绝对地址引用 .data 会落到代码之后，越出映射范围。
+	// .data 放在固定的大 RVA（0x100000，1MB）处。
+	//
+	// 代码生成期就要往 .data 写绝对地址（lrt_slot），所以 RVA 必须
+	// 在生成代码之前确定；而代码本身有几十 KB，若把 .data 紧接
+	// 代码之后，它的 RVA 会依赖代码长度，形成循环依赖。
+	// 折中：给 .data 一个远大于代码段的固定 RVA，中间用零填充。
 	var data_pad = 0
-	if text_len < ELF_DATA_RVA - ELF_TEXT_RVA {
-		data_pad = (ELF_DATA_RVA - ELF_TEXT_RVA) - text_len
-	}
+	var code_end = ELF_TEXT_RVA + text_len
+	if code_end < ELF_DATA_RVA { data_pad = ELF_DATA_RVA - code_end }
 	var seg_len = text_len + data_pad + data_len
+
 
 	// ---- ELF64 头 ----
 	// e_ident[16]

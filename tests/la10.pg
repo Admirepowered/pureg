@@ -1,0 +1,4 @@
+fn void main(){
+	os.printInt(os.argc())
+	os.print(os.arg(0))
+}

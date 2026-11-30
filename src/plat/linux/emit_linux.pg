@@ -201,7 +201,7 @@ fn bool lslot_exists(string name){
 var LGLOBS: int[:] = []       // 符号 -> .data 偏移
 var LGLOB_SYMS: string[:] = []
 
-var LGLOBAL_BASE: int = 512
+var LGLOBAL_BASE: int = 8192
 
 fn int lglob_add(string sym){
 	var i = 0

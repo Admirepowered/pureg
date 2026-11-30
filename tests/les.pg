@@ -1,0 +1,5 @@
+fn void main(){
+	var s = ""
+	os.printInt(s.len())
+	os.print(s)
+}
