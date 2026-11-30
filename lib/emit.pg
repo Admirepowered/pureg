@@ -328,11 +328,12 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 		var rcvb = pgc.kid(callee, 0)
 		if rcvb.tname == "sb" {
 			if callee.sval == "pushChar" && argc == 1 {
+				// 约定：eax = sb 句柄，ecx = 字节值
 				gen_expr(c, ft, rcvb)
 				asm.push_r(a, asm.RAX)
 				gen_expr(c, ft, pgc.kid(e, 1))
-				asm.pop_r(a, asm.RCX)
-				asm.mov_rr(a, asm.RAX, asm.RAX)
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				asm.pop_r(a, asm.RAX)
 				rt.rt_emit_sb_push_byte(a, c.img, c.rti)
 				return
 			}
