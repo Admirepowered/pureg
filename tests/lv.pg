@@ -1,0 +1,9 @@
+fn void f(){
+	var a = "xyz"
+	var b = 0
+	os.print(a)
+	os.printInt(b)
+}
+fn void main(){
+	f()
+}

@@ -1,0 +1,8 @@
+fn void f(string s){
+	var a = "xyz"
+	os.print(s)
+	os.print(a)
+}
+fn void main(){
+	f("par")
+}

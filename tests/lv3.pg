@@ -1,0 +1,20 @@
+fn void main(){
+	var src = ""
+	var out = ""
+	var argc = os.argc()
+	var i = 1
+	while i < argc {
+		var a = os.arg(i)
+		if a == "-o" {
+			i = i + 1
+			out = os.arg(i)
+		} else {
+			src = a
+		}
+		i = i + 1
+	}
+	os.print("src=")
+	os.print(src)
+	os.print(" out=")
+	os.print(out)
+}

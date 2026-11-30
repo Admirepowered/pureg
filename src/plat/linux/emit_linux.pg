@@ -497,6 +497,15 @@ fn void lgen_bin(LCtx c, pgc.Node e){
 	asm.mov_rr(a, asm.RCX, asm.RAX)
 	asm.pop_r(a, asm.RAX)
 
+	// 字符串 + 做强转不进整数加法：要走拼接。
+	// 这两个值已经求好（rax = 左，rcx = 右），
+	// 直接调用 cat 的实现（它内部自己分配、复制）。
+	if op == "+" && pgc.node_kid(e, 0).tname == "string" {
+		asm.mov_rr(a, asm.RDX, asm.RAX)      // 左
+		asm.mov_rr(a, asm.R8, asm.RCX)       // 右
+		lgen_cat_regs(c, asm.RDX, asm.R8)
+		return
+	}
 	if op == "+" { asm.add_rr(a, asm.RAX, asm.RCX) return }
 	if op == "-" { asm.sub_rr(a, asm.RAX, asm.RCX) return }
 	if op == "*" { asm.imul_rr(a, asm.RAX, asm.RCX) return }
@@ -1151,6 +1160,104 @@ fn int lsysv_arg_reg(int idx){
 }
 
 // 打印字符串：先求长度，再 write
+// 拼接两个已在寄存器里的字符串：in rdx = a, r8 = b；out rax = 新串
+fn void lgen_cat_regs(LCtx c, int ra, int rb){
+	var a = c.a
+	var catMark = lslot_mark()
+	var vA = lslot_add("$catRA")
+	var vB = lslot_add("$catRB")
+	asm.mov_mr(a, asm.RBP, vA, ra)
+	asm.mov_mr(a, asm.RBP, vB, rb)
+
+	var vLa = lslot_add("$catRLa")
+	asm.mov_rm(a, asm.RBX, asm.RBP, vA)
+	asm.mov_ri(a, asm.RCX, 0)
+	var la = asm.asm_label(a)
+	var lad = asm.asm_label(a)
+	asm.asm_bind(a, la)
+	asm.mov_rr(a, asm.RDX, asm.RBX)
+	asm.add_rr(a, asm.RDX, asm.RCX)
+	asm.movzx_mem(a, asm.RAX, asm.RDX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, lad, 0)
+	asm.inc_r(a, asm.RCX)
+	asm.jmp_rel32(a, la, 0)
+	asm.asm_bind(a, lad)
+	asm.mov_mr(a, asm.RBP, vLa, asm.RCX)
+
+	var vLb = lslot_add("$catRLb")
+	asm.mov_rm(a, asm.RBX, asm.RBP, vB)
+	asm.mov_ri(a, asm.RCX, 0)
+	var lb = asm.asm_label(a)
+	var lbd = asm.asm_label(a)
+	asm.asm_bind(a, lb)
+	asm.mov_rr(a, asm.RDX, asm.RBX)
+	asm.add_rr(a, asm.RDX, asm.RCX)
+	asm.movzx_mem(a, asm.RAX, asm.RDX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, lbd, 0)
+	asm.inc_r(a, asm.RCX)
+	asm.jmp_rel32(a, lb, 0)
+	asm.asm_bind(a, lbd)
+	asm.mov_mr(a, asm.RBP, vLb, asm.RCX)
+
+	var vD = lslot_add("$catRD")
+	asm.mov_rm(a, asm.RAX, asm.RBP, vLa)
+	asm.mov_rm(a, asm.RDX, asm.RBP, vLb)
+	asm.add_rr(a, asm.RAX, asm.RDX)
+	asm.add_ri(a, asm.RAX, 1)
+	lrt.lrt_emit_alloc(a)
+	asm.mov_mr(a, asm.RBP, vD, asm.RAX)
+
+	asm.mov_ri(a, asm.RCX, 0)
+	var ca = asm.asm_label(a)
+	var cad = asm.asm_label(a)
+	asm.asm_bind(a, ca)
+	asm.mov_rm(a, asm.RDI, asm.RBP, vLa)
+	asm.cmp_rr(a, asm.RCX, asm.RDI)
+	asm.jcc(a, asm.CC_GE, cad, 0)
+	asm.mov_rm(a, asm.RBX, asm.RBP, vA)
+	asm.mov_rr(a, asm.RDX, asm.RBX)
+	asm.add_rr(a, asm.RDX, asm.RCX)
+	asm.movzx_mem(a, asm.RAX, asm.RDX)
+	asm.mov_rm(a, asm.RDX, asm.RBP, vD)
+	asm.add_rr(a, asm.RDX, asm.RCX)
+	asm.mov_br(a, asm.RDX, 0, asm.RAX)
+	asm.inc_r(a, asm.RCX)
+	asm.jmp_rel32(a, ca, 0)
+	asm.asm_bind(a, cad)
+
+	asm.mov_ri(a, asm.RCX, 0)
+	var cb = asm.asm_label(a)
+	var cbd = asm.asm_label(a)
+	asm.asm_bind(a, cb)
+	asm.mov_rm(a, asm.RDI, asm.RBP, vLb)
+	asm.cmp_rr(a, asm.RCX, asm.RDI)
+	asm.jcc(a, asm.CC_GE, cbd, 0)
+	asm.mov_rm(a, asm.RBX, asm.RBP, vB)
+	asm.mov_rr(a, asm.RDX, asm.RBX)
+	asm.add_rr(a, asm.RDX, asm.RCX)
+	asm.movzx_mem(a, asm.RAX, asm.RDX)
+	asm.mov_rm(a, asm.RDX, asm.RBP, vD)
+	asm.mov_rm(a, asm.RSI, asm.RBP, vLa)
+	asm.add_rr(a, asm.RDX, asm.RSI)
+	asm.add_rr(a, asm.RDX, asm.RCX)
+	asm.mov_br(a, asm.RDX, 0, asm.RAX)
+	asm.inc_r(a, asm.RCX)
+	asm.jmp_rel32(a, cb, 0)
+	asm.asm_bind(a, cbd)
+
+	asm.mov_rm(a, asm.RDX, asm.RBP, vD)
+	asm.mov_rm(a, asm.RSI, asm.RBP, vLa)
+	asm.add_rr(a, asm.RDX, asm.RSI)
+	asm.mov_rm(a, asm.RSI, asm.RBP, vLb)
+	asm.add_rr(a, asm.RDX, asm.RSI)
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.mov_br(a, asm.RDX, 0, asm.RAX)
+	asm.mov_rm(a, asm.RAX, asm.RBP, vD)
+	lslot_release(catMark)
+}
+
 fn void lgen_print_str(LCtx c){
 	var a = c.a
 	asm.push_r(a, asm.RBX)

@@ -1,0 +1,7 @@
+fn string mk(string a, string b){
+	return "pg: " + a + " -> " + b
+}
+fn void main(){
+	var s = mk("in.pg", "out.elf")
+	os.print(s)
+}
