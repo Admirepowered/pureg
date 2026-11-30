@@ -120,8 +120,45 @@ fn void gen_bin(Ctx c, FnTable ft, pgc.Node e){
 	gen_expr(c, ft, pgc.kid(e, 0))
 	asm.push_r(a, asm.RAX)
 	gen_expr(c, ft, pgc.kid(e, 1))
+	if (op == "==" || op == "!=") && pgc.kid(e, 0).tname == "string" {
+		// 字符串比较：逐字节比，返回 0/1
+		var l = asm.asm_label(a)
+		var eq = asm.asm_label(a)
+		var done = asm.asm_label(a)
+		// 左值在栈上（gen_bin 已压入），右值在 eax
+		asm.mov_rr(a, asm.RSI, asm.RAX)          // rsi = 右
+		asm.pop_r(a, asm.RDI)                    // rdi = 左
+		asm.asm_bind(a, l)
+		asm.movzx_mem(a, asm.RAX, asm.RDI)
+		asm.movzx_mem(a, asm.RCX, asm.RSI)
+		asm.cmp_rr(a, asm.RAX, asm.RCX)
+		asm.jcc(a, asm.CC_NE, done, 0)
+		asm.test_rr(a, asm.RAX, asm.RAX)
+		asm.jcc(a, asm.CC_E, eq, 0)
+		asm.inc_r(a, asm.RDI)
+		asm.inc_r(a, asm.RSI)
+		asm.jmp_rel32(a, l, 0)
+		asm.asm_bind(a, eq)
+		asm.mov_ri(a, asm.RAX, 1)
+		var fin = asm.asm_label(a)
+		asm.jmp_rel32(a, fin, 0)
+		asm.asm_bind(a, done)
+		asm.mov_ri(a, asm.RAX, 0)
+		asm.asm_bind(a, fin)
+		if op == "!=" {
+			asm.xor_ri_one(a)
+		}
+		return
+	}
 	if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
 		x86.gen_cmp(c.cur, op)
+		return
+	}
+	if op == "+" && e.tname == "string" {
+		// 字符串拼接：栈上是左值，eax 是右值
+		asm.mov_rr(a, asm.RSI, asm.RAX)
+		asm.pop_r(a, asm.RDI)
+		rt.rt_emit_strcat(a, c.img, c.rti)
 		return
 	}
 	x86.gen_binop(c.cur, op)
@@ -186,6 +223,59 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				rt.rt_emit_print_int(a, c.img, c.rti)
 				return
 			}
+			if m == "eprint" {
+				var arg2 = pgc.kid(e, 1)
+				gen_expr(c, ft, arg2)
+				if arg2.tname == "string" {
+					asm.mov_rr(a, asm.RBX, asm.RAX)
+					asm.mov_ri(a, asm.RCX, 0)
+					var lc = asm.asm_label(a)
+					var lg = asm.asm_label(a)
+					asm.asm_bind(a, lc)
+					asm.mov_rr(a, asm.RDX, asm.RBX)
+					asm.add_rr(a, asm.RDX, asm.RCX)
+					asm.mov_bai_deref_at(a, asm.RDX)
+					asm.test_rr(a, asm.RAX, asm.RAX)
+					asm.jcc(a, asm.CC_E, lg, 0)
+					asm.inc_r(a, asm.RCX)
+					asm.jmp_rel32(a, lc, 0)
+					asm.asm_bind(a, lg)
+					asm.mov_rr(a, asm.RAX, asm.RBX)
+					asm.mov_rr(a, asm.RBX, asm.RCX)
+					rt.rt_emit_print_err(a, c.img, c.rti)
+					return
+				}
+				rt.rt_emit_print_int_err(a, c.img, c.rti)
+				return
+			}
+			if m == "argc" {
+				// 入口桩把 argc/argv 存进 .data 的两个槽
+				asm.mov_r_ea(a, asm.RAX, pe.IMAGE_BASE + pe.DATA_RVA + 48)
+				return
+			}
+			if m == "exists" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				rt.rt_emit_exists(a, c.img, c.rti)
+				return
+			}
+			if m == "readFile" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				rt.rt_emit_read_file(a, c.img, c.rti)
+				return
+			}
+			if m == "writeFile" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.push_r(a, asm.RAX)
+				rt.rt_emit_write_file(a, c.img, c.rti)
+				return
+			}
+			if m == "arg" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				rt.rt_emit_arg(a, c.img, c.rti)
+				return
+			}
 			if m == "exit" {
 				gen_expr(c, ft, pgc.kid(e, 1))
 				rt.rt_emit_exit(a, c.img, c.rti)
@@ -198,6 +288,49 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				asm.mov_ri(a, asm.RBX, 1)
 				rt.rt_emit_print(a, c.img, c.rti)
 				asm.add_ri(a, asm.RSP, 4)
+				return
+			}
+		}
+	}
+
+	// 字符串方法：len / at / sub / str / eq
+	if callee.kind == pgc.N_FIELDACC {
+		var rcv = pgc.kid(callee, 0)
+		if rcv.tname == "string" {
+			if callee.sval == "len" && argc == 0 {
+				gen_expr(c, ft, rcv)
+				rt.rt_emit_strlen(a)
+				return
+			}
+			if callee.sval == "at" && argc == 1 {
+				gen_expr(c, ft, rcv)
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.pop_r(a, asm.RCX)
+				asm.add_rr(a, asm.RAX, asm.RCX)
+				asm.mov_bai_deref(a)
+				return
+			}
+			if callee.sval == "sub" && argc == 2 {
+				// 约定：edi=src esi=start ecx=end
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RSI, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				gen_expr(c, ft, rcv)
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				rt.rt_emit_substr(a, c.img, c.rti)
+				return
+			}
+			if callee.sval == "str" && argc == 0 {
+				gen_expr(c, ft, rcv)
+				return
+			}
+		}
+		if rcv.tname == "int" {
+			if callee.sval == "str" && argc == 0 {
+				gen_expr(c, ft, rcv)
+				rt.rt_emit_itoa(a, c.img, c.rti)
 				return
 			}
 		}
@@ -622,7 +755,19 @@ fn int build(string entry, string out_path){
 	// 顺序：初始化运行时 -> 调 main -> 干净退出
 	var entry_off = asm.asm_len(a)
 
+	// 入口桩参数 arg0=argc arg1=argv（Windows 控制台程序的入口是裸函数，
+	// 但这里的 PE 没有 CRT 启动代码，加载器直接跳到入口点，
+	// 栈上并没有标准参数布局）。改为在 PE 头声明的入口处读取
+	// PE 加载器压入的 GetCommandLineA 之外的东西是不可行，
+	// 因此改用 kernel32 的 GetCommandLineA/CommandLineToArgvW 之外
+	// 的最简方案：直接保存入口时的 esp，后续用 GetCommandLineA 求 argc/argv。
+	asm.mov_ea_r(a, pe.IMAGE_BASE + pe.DATA_RVA + 52, asm.RSP)
+
 	rt.rt_emit_init(a, img, rti)
+
+	// argc/argv：用 kernel32!GetCommandLineA 得到命令行，
+	// 再简单切分（空格分隔，跳过第一个 token 里的程序名）
+	rt.rt_emit_cmdline_args(a, img, rti)
 
 	var main_mod = ""
 	mi = 0

@@ -23,6 +23,14 @@ var RSP: int = 4
 var RBP: int = 5
 var RSI: int = 6
 var RDI: int = 7
+var R8: int = 8
+var R9: int = 9
+var R10: int = 10
+var R11: int = 11
+var R12: int = 12
+var R13: int = 13
+var R14: int = 14
+var R15: int = 15
 
 // 条件码（jcc 的第二字节低 4 位）
 var CC_O: int = 0
@@ -206,6 +214,34 @@ fn void movzx_r_mem(Asm a, int dst, int base){
 	b8(a, 0x0F)
 	b8(a, 0xB6)
 	b8(a, 0x00 + (dst << 3) + base)
+}
+
+// movzx r32, byte [r32]   (reg 不能同时是 dst 和 base 除非同值)
+fn void movzx_mem(Asm a, int dst, int base){
+	b8(a, 0x0F)
+	b8(a, 0xB6)
+	b8(a, (dst << 3) + base)
+}
+
+// mov byte [r32], imm8
+fn void mov_bai_at(Asm a, int base, int imm){
+	b8(a, 0xC6)
+	b8(a, base)
+	b8(a, imm)
+}
+
+// xor eax, 1
+fn void xor_ri_one(Asm a){
+	b8(a, 0x83)
+	b8(a, 0xF0)
+	b8(a, 1)
+}
+
+// push dword [disp]
+fn void push_ea(Asm a, int addr){
+	b8(a, 0xFF)
+	b8(a, 0x35)
+	b32(a, addr)
 }
 
 // mov byte [base+disp], r8   (0x88 /r)

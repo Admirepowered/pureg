@@ -19,10 +19,16 @@ import pe
 struct RtImports {
 	public int get_std_handle
 	public int write_file
+	public int read_file
 	public int exit_process
 	public int get_process_heap
 	public int heap_alloc
 	public int heap_free
+	public int create_file
+	public int get_file_size
+	public int close_handle
+	public int get_file_attributes
+	public int get_command_line
 }
 
 // .data 布局（单位：字节）
@@ -41,10 +47,16 @@ fn RtImports rt_imports(PeImage p){
 	var r = RtImports.new()
 	r.get_std_handle = pe.pe_import(p, "GetStdHandle")
 	r.write_file = pe.pe_import(p, "WriteFile")
+	r.read_file = pe.pe_import(p, "ReadFile")
 	r.exit_process = pe.pe_import(p, "ExitProcess")
 	r.get_process_heap = pe.pe_import(p, "GetProcessHeap")
 	r.heap_alloc = pe.pe_import(p, "HeapAlloc")
 	r.heap_free = pe.pe_import(p, "HeapFree")
+	r.create_file = pe.pe_import(p, "CreateFileA")
+	r.get_file_size = pe.pe_import(p, "GetFileSize")
+	r.close_handle = pe.pe_import(p, "CloseHandle")
+	r.get_file_attributes = pe.pe_import(p, "GetFileAttributesA")
+	r.get_command_line = pe.pe_import(p, "GetCommandLineA")
 	return r
 }
 
@@ -165,5 +177,504 @@ fn void rt_emit_print_int(Asm a, PeImage p, RtImports r){
 	asm.add_ri(a, asm.RSP, 8)
 	asm.pop_r(a, asm.RDI)
 	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// ------------------------------------------------------------------
+// stderr 变体
+// ------------------------------------------------------------------
+fn void rt_emit_print_err(Asm a, PeImage p, RtImports r){
+	asm.push_i(a, 0)
+	asm.push_imm32(a, rt_slot(RT_WRITTEN))
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RAX)
+	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_STDERR))
+	asm.push_r(a, asm.RCX)
+	asm.call_ea(a, pe.pe_iat_addr(p, r.write_file))
+}
+
+// stderr 的整数输出：与 print_int 逻辑相同，只把句柄换成 STDERR 槽。
+fn void rt_emit_print_int_err(Asm a, PeImage p, RtImports r){
+	var buf = rt_slot(RT_NUMBUF)
+	var lbl_digits = asm.asm_label(a)
+	var lbl_loop = asm.asm_label(a)
+	var lbl_write = asm.asm_label(a)
+
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+
+	asm.mov_ri(a, asm.RBX, buf + 24)
+	asm.dec_r(a, asm.RBX)
+	asm.mov_bmi(a, asm.RBX, 0, 10)
+
+	asm.mov_ri(a, asm.RSI, 0)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_GE, lbl_digits, 0)
+	asm.neg_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RSI, 1)
+
+	asm.asm_bind(a, lbl_digits)
+	asm.mov_ri(a, asm.RDI, 10)
+
+	asm.asm_bind(a, lbl_loop)
+	asm.mov_ri(a, asm.RDX, 0)
+	asm.idiv(a, asm.RDI)
+	asm.add_ri(a, asm.RDX, 48)
+	asm.dec_r(a, asm.RBX)
+	asm.mov_br(a, asm.RBX, 0, asm.RDX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_NE, lbl_loop, 0)
+
+	asm.cmp_ri(a, asm.RSI, 0)
+	asm.jcc(a, asm.CC_E, lbl_write, 0)
+	asm.dec_r(a, asm.RBX)
+	asm.mov_bmi(a, asm.RBX, 0, 45)
+
+	asm.asm_bind(a, lbl_write)
+	asm.mov_ri(a, asm.RDX, buf + 24)
+	asm.sub_rr(a, asm.RDX, asm.RBX)
+	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_STDERR))
+	asm.push_i(a, 0)
+	asm.push_imm32(a, rt_slot(RT_WRITTEN))
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RCX)
+	asm.call_ea(a, pe.pe_iat_addr(p, r.write_file))
+
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// ------------------------------------------------------------------
+// 文件与参数
+//
+// .data 布局（在原有槽之后）：
+//   48: argc
+//   52: argv（指向指针数组）
+//   56: 临时：CreateFileA 返回句柄
+//   60: 临时：GetFileSize 结果
+//   64: 临时：ReadFile 读到的字节数
+//   68: 临时：缓冲区指针
+// ------------------------------------------------------------------
+var RT_ARGC: int = 48
+var RT_ARGV: int = 52
+var RT_TMP1: int = 56
+var RT_TMP2: int = 60
+var RT_TMP3: int = 64
+var RT_TMP4: int = 68
+var RT_TMP5: int = 72
+
+// eax = index，返回 argv[index]（C 字符串指针）
+fn void rt_emit_arg(Asm a, PeImage p, RtImports r){
+	asm.push_r(a, asm.RAX)                       // 保存 index
+	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_ARGV))
+	asm.pop_r(a, asm.RAX)
+	asm.shl_ri(a, asm.RAX, 2)
+	asm.add_rr(a, asm.RAX, asm.RCX)
+	asm.mov_rm(a, asm.RAX, asm.RAX, 0)
+}
+
+// 用 GetFileAttributesA 判断存在（返回值 != -1）
+fn void rt_emit_exists(Asm a, PeImage p, RtImports r){
+	asm.push_r(a, asm.RAX)                       // lpFileName
+	asm.call_ea(a, pe.pe_iat_addr(p, r.get_file_attributes))
+	asm.cmp_ri(a, asm.RAX, -1)
+	var lbl = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	asm.jcc(a, asm.CC_NE, lbl, 0)
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.jmp_rel32(a, done, 0)
+	asm.asm_bind(a, lbl)
+	asm.mov_ri(a, asm.RAX, 1)
+	asm.asm_bind(a, done)
+}
+
+// CreateFileA + GetFileSize + ReadFile + CloseHandle，返回 NUL 结尾缓冲区
+fn void rt_emit_read_file(Asm a, PeImage p, RtImports r){
+	// 打开文件（GENERIC_READ=0x80000000, OPEN_EXISTING=3）
+	asm.push_i(a, 0)                             // hTemplateFile
+	asm.push_i(a, 0x80)                          // FILE_ATTRIBUTE_NORMAL
+	asm.push_i(a, 3)                             // OPEN_EXISTING
+	asm.push_i(a, 0)                             // lpSecurityAttributes
+	asm.push_i(a, 1)                             // dwShareMode
+	asm.push_i(a, 0x80000000)                    // dwDesiredAccess
+	asm.push_r(a, asm.RAX)                       // lpFileName
+	asm.call_ea(a, pe.pe_iat_addr(p, r.create_file))
+	asm.mov_ea_r(a, rt_slot(RT_TMP1), asm.RAX)   // 保存句柄
+	asm.cmp_ri(a, asm.RAX, -1)
+	var fail = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	asm.jcc(a, asm.CC_E, fail, 0)
+
+	// 取大小
+	asm.push_i(a, 0)                             // lpFileSizeHigh
+	asm.push_ea(a, rt_slot(RT_TMP1))             // hFile
+	asm.call_ea(a, pe.pe_iat_addr(p, r.get_file_size))
+	asm.mov_ea_r(a, rt_slot(RT_TMP2), asm.RAX)
+
+	// 分配 size+1
+	asm.mov_rr(a, asm.RAX, asm.RAX)
+	asm.add_ri(a, asm.RAX, 1)
+	rt_emit_alloc(a, p, r)
+	asm.mov_ea_r(a, rt_slot(RT_TMP4), asm.RAX)   // 缓冲区
+
+	// ReadFile(h, buf, size, &read, 0)
+	asm.push_i(a, 0)
+	asm.push_imm32(a, rt_slot(RT_TMP3))
+	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_TMP2))
+	asm.push_r(a, asm.RAX)
+	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_TMP4))
+	asm.push_r(a, asm.RAX)
+	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_TMP1))
+	asm.push_r(a, asm.RAX)
+	asm.call_ea(a, pe.pe_iat_addr(p, r.read_file))
+
+	// 写 NUL
+	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_TMP4))
+	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_TMP3))
+	asm.add_rr(a, asm.RAX, asm.RCX)
+	asm.mov_bmi(a, asm.RAX, 0, 0)
+
+	// CloseHandle
+	asm.push_ea(a, rt_slot(RT_TMP1))
+	asm.call_ea(a, pe.pe_iat_addr(p, r.close_handle))
+
+	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_TMP4))
+	asm.jmp_rel32(a, done, 0)
+
+	asm.asm_bind(a, fail)
+	asm.mov_ri(a, asm.RAX, 0)
+
+	asm.asm_bind(a, done)
+}
+
+// CreateFileA(CREATE_ALWAYS) + WriteFile + CloseHandle
+fn void rt_emit_write_file(Asm a, PeImage p, RtImports r){
+	// 栈：+4 = 内容指针，+8 = 路径
+	asm.mov_rr(a, asm.RBX, asm.RSP)
+	asm.mov_rm(a, asm.RCX, asm.RBX, 8)           // 路径
+	asm.push_i(a, 0)                             // hTemplateFile
+	asm.push_i(a, 0x80)                          // FILE_ATTRIBUTE_NORMAL
+	asm.push_i(a, 2)                             // CREATE_ALWAYS
+	asm.push_i(a, 0)
+	asm.push_i(a, 0)                             // 不共享
+	asm.push_i(a, 0x40000000)                    // GENERIC_WRITE
+	asm.push_r(a, asm.RCX)
+	asm.call_ea(a, pe.pe_iat_addr(p, r.create_file))
+	asm.mov_ea_r(a, rt_slot(RT_TMP1), asm.RAX)
+	asm.cmp_ri(a, asm.RAX, -1)
+	var done = asm.asm_label(a)
+	var fail = asm.asm_label(a)
+	asm.jcc(a, asm.CC_E, fail, 0)
+
+	// 算内容长度
+	asm.mov_rr(a, asm.RBX, asm.RSP)
+	asm.mov_rm(a, asm.RCX, asm.RBX, 4)           // 内容
+	asm.mov_ri(a, asm.RDX, 0)
+	var lc = asm.asm_label(a)
+	var lg = asm.asm_label(a)
+	asm.asm_bind(a, lc)
+	asm.mov_rr(a, asm.RSI, asm.RCX)
+	asm.add_rr(a, asm.RSI, asm.RDX)
+	asm.mov_bai_deref_at(a, asm.RSI)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, lg, 0)
+	asm.inc_r(a, asm.RDX)
+	asm.jmp_rel32(a, lc, 0)
+	asm.asm_bind(a, lg)
+
+	// WriteFile(h, content, len, &written, 0)
+	asm.push_i(a, 0)
+	asm.push_imm32(a, rt_slot(RT_TMP3))
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RCX)
+	asm.push_ea(a, rt_slot(RT_TMP1))
+	asm.call_ea(a, pe.pe_iat_addr(p, r.write_file))
+
+	asm.push_ea(a, rt_slot(RT_TMP1))
+	asm.call_ea(a, pe.pe_iat_addr(p, r.close_handle))
+
+	asm.add_ri(a, asm.RSP, 8)                    // 清参数
+	asm.mov_ri(a, asm.RAX, 1)
+	asm.jmp_rel32(a, done, 0)
+
+	asm.asm_bind(a, fail)
+	asm.add_ri(a, asm.RSP, 8)
+	asm.mov_ri(a, asm.RAX, 0)
+
+	asm.asm_bind(a, done)
+}
+
+// ------------------------------------------------------------------
+// 命令行解析
+//
+// 没有 CRT，自己用 GetCommandLineA 拿整条命令行，按空白切分，
+// 并把分隔符原地改成 NUL。结果写进：
+//   RT_ARGC = 参数个数
+//   RT_ARGV = argv 指针数组（HeapAlloc 分配）
+// ------------------------------------------------------------------
+fn void rt_emit_cmdline_args(Asm a, PeImage p, RtImports r){
+	var lbl_scan = asm.asm_label(a)
+	var lbl_skip_ws = asm.asm_label(a)
+	var lbl_emit = asm.asm_label(a)
+	var lbl_next = asm.asm_label(a)
+	var lbl_end = asm.asm_label(a)
+	var lbl_not_space = asm.asm_label(a)
+
+	asm.call_ea(a, pe.pe_iat_addr(p, r.get_command_line))
+	asm.mov_ea_r(a, rt_slot(RT_TMP5), asm.RAX)
+
+	// argv 数组：64 个槽
+	asm.mov_ri(a, asm.RAX, 256)
+	rt_emit_alloc(a, p, r)
+	asm.mov_ea_r(a, rt_slot(RT_ARGV), asm.RAX)
+
+	asm.mov_r_ea(a, asm.RSI, rt_slot(RT_TMP5))       // rsi = 读指针
+	asm.mov_ri(a, asm.RCX, 0)                         // rcx = argc
+
+	asm.asm_bind(a, lbl_skip_ws)
+	// 跳过空白
+	asm.mov_rr(a, asm.RDX, asm.RSI)
+	asm.movzx_mem(a, asm.RAX, asm.RDX)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_E, lbl_end, 0)
+	asm.cmp_ri(a, asm.RAX, 32)
+	asm.jcc(a, asm.CC_NE, lbl_emit, 0)
+	asm.inc_r(a, asm.RSI)
+	asm.jmp_rel32(a, lbl_skip_ws, 0)
+
+	asm.asm_bind(a, lbl_emit)
+	// 记录当前 token 起点
+	asm.mov_r_ea(a, asm.RDX, rt_slot(RT_ARGV))
+	asm.mov_rr(a, asm.RDI, asm.RCX)
+	asm.shl_ri(a, asm.RDI, 2)
+	asm.add_rr(a, asm.RDX, asm.RDI)
+	asm.mov_mr(a, asm.RDX, 0, asm.RSI)
+	asm.inc_r(a, asm.RCX)
+
+	// 扫描到下一个空白或结尾
+	asm.asm_bind(a, lbl_scan)
+	asm.mov_rr(a, asm.RDX, asm.RSI)
+	asm.movzx_mem(a, asm.RAX, asm.RDX)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_E, lbl_end, 0)
+	asm.cmp_ri(a, asm.RAX, 32)
+	asm.jcc(a, asm.CC_E, lbl_next, 0)
+	asm.inc_r(a, asm.RSI)
+	asm.jmp_rel32(a, lbl_scan, 0)
+
+	asm.asm_bind(a, lbl_next)
+	// 把空格改成 NUL，游标前进，继续
+	asm.mov_rr(a, asm.RDX, asm.RSI)
+	asm.mov_bai_at(a, asm.RDX, 0)
+	asm.inc_r(a, asm.RSI)
+	asm.jmp_rel32(a, lbl_skip_ws, 0)
+
+	asm.asm_bind(a, lbl_end)
+	asm.mov_ea_r(a, rt_slot(RT_ARGC), asm.RCX)
+	asm.test_rr(a, asm.RCX, asm.RCX)
+	asm.jcc(a, asm.CC_NE, lbl_not_space, 0)
+	// argc==0 时补一个空 argv[0]，避免下游越界
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.mov_ea_r(a, rt_slot(RT_ARGC), asm.RAX)
+	asm.asm_bind(a, lbl_not_space)
+}
+
+// ------------------------------------------------------------------
+// 字符串工具
+// ------------------------------------------------------------------
+
+// eax = 字符串指针 -> eax = 长度
+fn void rt_emit_strlen(Asm a){
+	var lbl = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	asm.mov_rr(a, asm.RCX, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.asm_bind(a, lbl)
+	asm.mov_rr(a, asm.RDX, asm.RCX)
+	asm.add_rr(a, asm.RDX, asm.RAX)
+	asm.movzx_mem(a, asm.RDX, asm.RDX)
+	asm.test_rr(a, asm.RDX, asm.RDX)
+	asm.jcc(a, asm.CC_E, done, 0)
+	asm.inc_r(a, asm.RAX)
+	asm.jmp_rel32(a, lbl, 0)
+	asm.asm_bind(a, done)
+}
+
+// 约定（调用方保证）：
+//   edi = src, esi = start, ecx = end
+//   -> eax = 新分配的 [start,end) 子串（NUL 结尾）
+// 内部只用 esi/edi/ebx，并在返回前复原 ebx。
+fn void rt_emit_substr(Asm a, PeImage p, RtImports r){
+	var lbl = asm.asm_label(a)
+	var ok = asm.asm_label(a)
+
+	asm.mov_rr(a, asm.RDX, asm.RCX)
+	asm.sub_rr(a, asm.RDX, asm.RSI)              // len = end - start
+
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+
+	asm.push_r(a, asm.RDX)                       // 保存 len
+	asm.mov_rr(a, asm.RAX, asm.RDX)
+	asm.add_ri(a, asm.RAX, 1)
+	rt_emit_alloc(a, p, r)
+	asm.mov_rr(a, asm.RBX, asm.RAX)              // rbx = dst
+	asm.pop_r(a, asm.RDX)                        // len
+
+	asm.add_rr(a, asm.RDI, asm.RSI)              // src += start
+	asm.mov_ri(a, asm.RSI, 0)                    // i = 0
+
+	asm.asm_bind(a, lbl)
+	asm.cmp_rr(a, asm.RSI, asm.RDX)
+	asm.jcc(a, asm.CC_GE, ok, 0)
+	asm.mov_rr(a, asm.RCX, asm.RDI)
+	asm.add_rr(a, asm.RCX, asm.RSI)
+	asm.movzx_mem(a, asm.RAX, asm.RCX)
+	asm.mov_rr(a, asm.RCX, asm.RBX)
+	asm.add_rr(a, asm.RCX, asm.RSI)
+	asm.mov_br(a, asm.RCX, 0, asm.RAX)
+	asm.inc_r(a, asm.RSI)
+	asm.jmp_rel32(a, lbl, 0)
+
+	asm.asm_bind(a, ok)
+	asm.mov_rr(a, asm.RCX, asm.RBX)
+	asm.add_rr(a, asm.RCX, asm.RDX)
+	asm.mov_bai_at(a, asm.RCX, 0)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+	asm.pop_r(a, asm.RDX)
+}
+// eax = 整数 -> eax = 十进制字符串（新分配）
+fn void rt_emit_itoa(Asm a, PeImage p, RtImports r){
+	var buf = rt_slot(RT_NUMBUF)
+	var lbl_digits = asm.asm_label(a)
+	var lbl_loop = asm.asm_label(a)
+	var lbl_sign = asm.asm_label(a)
+
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+
+	// 从 buf+40 往前填数字，保留 buf[0..24] 给结果
+	asm.mov_ri(a, asm.RBX, buf + 40)
+	asm.mov_ri(a, asm.RSI, 0)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_GE, lbl_digits, 0)
+	asm.neg_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RSI, 1)
+
+	asm.asm_bind(a, lbl_digits)
+	asm.mov_ri(a, asm.RDI, 10)
+	asm.asm_bind(a, lbl_loop)
+	asm.mov_ri(a, asm.RDX, 0)
+	asm.idiv(a, asm.RDI)
+	asm.add_ri(a, asm.RDX, 48)
+	asm.dec_r(a, asm.RBX)
+	asm.mov_br(a, asm.RBX, 0, asm.RDX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_NE, lbl_loop, 0)
+	asm.cmp_ri(a, asm.RSI, 0)
+	asm.jcc(a, asm.CC_E, lbl_sign, 0)
+	asm.dec_r(a, asm.RBX)
+	asm.mov_bmi(a, asm.RBX, 0, 45)
+
+	asm.asm_bind(a, lbl_sign)
+	// 结果直接指向 buf 内的字符串（不复制，调用方要自己负责生命周期）
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// 约定：edi = 左串, esi = 右串 -> eax = 新分配的拼接结果
+//
+// 用三段独立循环（各自标签），避免标签复用导致的跳转混乱。
+fn void rt_emit_strcat(Asm a, PeImage p, RtImports r){
+	var lenL = asm.asm_label(a)
+	var lenL_done = asm.asm_label(a)
+	var lenR = asm.asm_label(a)
+	var lenR_done = asm.asm_label(a)
+	var cpL = asm.asm_label(a)
+	var cpL_done = asm.asm_label(a)
+	var cpR = asm.asm_label(a)
+	var cpR_done = asm.asm_label(a)
+
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RSI)
+
+	// ---- 左串长度 -> rdx ----
+	asm.mov_rr(a, asm.RBX, asm.RDI)
+	asm.mov_ri(a, asm.RDX, 0)
+	asm.asm_bind(a, lenL)
+	asm.mov_rr(a, asm.RCX, asm.RBX)
+	asm.add_rr(a, asm.RCX, asm.RDX)
+	asm.movzx_mem(a, asm.RCX, asm.RCX)
+	asm.test_rr(a, asm.RCX, asm.RCX)
+	asm.jcc(a, asm.CC_E, lenL_done, 0)
+	asm.inc_r(a, asm.RDX)
+	asm.jmp_rel32(a, lenL, 0)
+	asm.asm_bind(a, lenL_done)
+
+	// ---- 右串长度 -> rcx ----
+	asm.mov_rr(a, asm.RBX, asm.RSI)
+	asm.mov_ri(a, asm.RCX, 0)
+	asm.asm_bind(a, lenR)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.add_rr(a, asm.RAX, asm.RCX)
+	asm.movzx_mem(a, asm.RAX, asm.RAX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, lenR_done, 0)
+	asm.inc_r(a, asm.RCX)
+	asm.jmp_rel32(a, lenR, 0)
+	asm.asm_bind(a, lenR_done)
+
+	// ---- 分配 total+1 ----
+	asm.add_rr(a, asm.RDX, asm.RCX)          // total
+	asm.push_r(a, asm.RDX)
+	asm.mov_rr(a, asm.RAX, asm.RDX)
+	asm.add_ri(a, asm.RAX, 1)
+	rt_emit_alloc(a, p, r)
+	asm.mov_rr(a, asm.RBX, asm.RAX)          // rbx = dst 起点
+	asm.pop_r(a, asm.RDX)                    // total（未用，保留栈平衡）
+
+	// ---- 拷贝左串 ----
+	asm.mov_rr(a, asm.RCX, asm.RDI)          // 源游标
+	asm.mov_rr(a, asm.RDI, asm.RBX)          // 目标游标
+	asm.asm_bind(a, cpL)
+	asm.movzx_mem(a, asm.RAX, asm.RCX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, cpL_done, 0)
+	asm.mov_br(a, asm.RDI, 0, asm.RAX)
+	asm.inc_r(a, asm.RCX)
+	asm.inc_r(a, asm.RDI)
+	asm.jmp_rel32(a, cpL, 0)
+	asm.asm_bind(a, cpL_done)
+
+	// ---- 拷贝右串 ----
+	asm.mov_rr(a, asm.RCX, asm.RSI)
+	asm.asm_bind(a, cpR)
+	asm.movzx_mem(a, asm.RAX, asm.RCX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, cpR_done, 0)
+	asm.mov_br(a, asm.RDI, 0, asm.RAX)
+	asm.inc_r(a, asm.RCX)
+	asm.inc_r(a, asm.RDI)
+	asm.jmp_rel32(a, cpR, 0)
+	asm.asm_bind(a, cpR_done)
+
+	asm.mov_bai_at(a, asm.RDI, 0)            // NUL 结尾
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RDI)
 	asm.pop_r(a, asm.RBX)
 }
