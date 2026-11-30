@@ -888,12 +888,9 @@ fn void win_call(Asm a, int iat_addr, int nargs){
 	}
 
 	call_ea(a, iat_addr)
-	// 恢复到调用前：frame + 可能的 8 字节 pad。
-	// 槽里存的就是「pad 是否发生」的标记（0 或 8），
-	// 用它精确还原，不依赖 rsp 在 call 之后的具体值。
-	add_ri(a, RSP, frame)
-	mov_r_ea(a, R10, SLOT_RSP_SAVE)
-	add_rr(a, RSP, R10)
+	// 恢复：必须加回实际 sub 掉的 frame2（含对齐垫片），
+	// 用 frame 会让栈每调用一次偏移 8 字节，累积后全线错位。
+	add_ri(a, RSP, frame2)
 	win_args_reset(a)
 }
 // 向上取整到 16 的倍数（对齐用）

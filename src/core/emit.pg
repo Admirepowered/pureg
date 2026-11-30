@@ -275,6 +275,66 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				asm.mov_r_ea(a, asm.RAX, rt.rt_slot(rt.RT_ARGC))
 				return
 			}
+			if m == "socket" {
+				rt.rt_emit_wsa_startup(a, c.img, c.rti)
+				rt.rt_emit_socket(a, c.img, c.rti)
+				return
+			}
+			if m == "connect" {
+				// connect(fd, "ip", port)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				asm.mov_ri(a, asm.RDX, ip_be_emit(pgc.kid(e, 2).sval))
+				asm.mov_ri(a, asm.R8, port_be_emit(pgc.kid(e, 3).ival))
+				rt.rt_emit_connect(a, c.img, c.rti)
+				return
+			}
+			if m == "send" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.mov_rr(a, asm.RDX, asm.RAX)
+				// 长度
+				asm.mov_ri(a, asm.R8, 0)
+				var l1 = asm.asm_label(a)
+				var d1 = asm.asm_label(a)
+				asm.asm_bind(a, l1)
+				asm.mov_rr(a, asm.R9, asm.RDX)
+				asm.add_rr(a, asm.R9, asm.R8)
+				asm.movzx_mem(a, asm.RAX, asm.R9)
+				asm.test_rr(a, asm.RAX, asm.RAX)
+				asm.jcc(a, asm.CC_E, d1, 0)
+				asm.inc_r(a, asm.R8)
+				asm.jmp_rel32(a, l1, 0)
+				asm.asm_bind(a, d1)
+				rt.rt_emit_send(a, c.img, c.rti)
+				return
+			}
+			if m == "recv" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				asm.mov_ri(a, asm.RDX, rt.rt_slot(rt.RT_RECVBUF))
+				asm.mov_ri(a, asm.R8, rt.RT_RECVBUF_SIZE - 1)
+				rt.rt_emit_recv(a, c.img, c.rti)
+				// 补 NUL
+				asm.push_r(a, asm.RAX)
+				asm.mov_ri(a, asm.RCX, rt.rt_slot(rt.RT_RECVBUF))
+				asm.add_rr(a, asm.RCX, asm.RAX)
+				asm.mov_ri(a, asm.RDX, 0)
+				asm.mov_br(a, asm.RCX, 0, asm.RDX)
+				asm.pop_r(a, asm.RAX)
+				return
+			}
+			if m == "recvbuf" {
+				asm.mov_ri(a, asm.RAX, rt.rt_slot(rt.RT_RECVBUF))
+				return
+			}
+			if m == "close" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				rt.rt_emit_closesocket(a, c.img, c.rti)
+				return
+			}
 			if m == "exists" {
 				gen_expr(c, ft, pgc.kid(e, 1))
 				rt.rt_emit_exists(a, c.img, c.rti)
@@ -1222,6 +1282,11 @@ fn int build_target(string entry, string out_path, int mode){
 	// 否则写全局会越界，把别处的数据（如 mods 列表）覆盖掉
 	// —— 症状是「编译器只解析出少数几个函数」。
 	var need = global_base() + GLOBALS.items.len() * 8 + 64
+	// 运行时缓冲（网络接收区、WSADATA）也要覆盖：
+	// x64 下 rt_slot 把偏移翻倍，接收缓冲的尾部可能在 0x3400 附近，
+	// 不补足会让 recv 写到节外内存（症状：直接 AV）。
+	var rt_need = rt.RT_RECVBUF * 2 + rt.RT_RECVBUF_SIZE + 512
+	if rt_need > need { need = rt_need }
 	while img.data.len() < need {
 		img.data.push(0)
 	}
@@ -1594,4 +1659,27 @@ fn int count_vars_in(pgc.Node nd){
 		i = i + 1
 	}
 	return total
+}
+// 点分十进制 -> 网络字节序 32 位（编译期计算）
+fn int ip_be_emit(string s){
+	var parts: int[:] = []
+	var cur = 0
+	var i = 0
+	while i < s.len() {
+		var ch = s.at(i)
+		if ch == 46 {
+			parts.push(cur)
+			cur = 0
+		} else {
+			cur = cur * 10 + (ch - 48)
+		}
+		i = i + 1
+	}
+	parts.push(cur)
+	if parts.len() != 4 { return 0 }
+	return (parts[3] << 24) | (parts[2] << 16) | (parts[1] << 8) | parts[0]
+}
+
+fn int port_be_emit(int p){
+	return ((p & 0xFF) << 8) | ((p >> 8) & 0xFF)
 }

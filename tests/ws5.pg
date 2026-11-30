@@ -1,0 +1,4 @@
+fn void main(){
+	// 只触发 WSAStartup，不建 socket
+	os.exit(0)
+}

@@ -1,0 +1,4 @@
+fn void main(){
+	var fd = os.socket()
+	os.exit(0)
+}

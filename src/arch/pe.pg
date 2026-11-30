@@ -21,8 +21,8 @@ var FILE_ALIGN: int = 0x200
 var SEC_ALIGN: int = 0x1000
 
 var DATA_RVA: int = 0x1000
-var IDATA_RVA: int = 0x2000
-var TEXT_RVA: int = 0x3000
+var IDATA_RVA: int = 0x4000
+var TEXT_RVA: int = 0x5000
 
 struct PgOut {
 	public int[:] b
@@ -66,6 +66,7 @@ fn int align_up(int v, int a){
 // ------------------------------------------------------------------
 struct ImportFn {
 	public string name
+	public string dll       // 所属 DLL（多 DLL 导入需要）
 }
 
 struct ImportFnList {
@@ -117,16 +118,46 @@ fn PeImage pe_new_mode(int mode){
 	return p
 }
 
+// 从默认 DLL（kernel32）导入
 fn int pe_import(PeImage p, string name){
+	return pe_import_from(p, p.dll, name)
+}
+
+// 从指定 DLL 导入。
+//
+// 去重按 (dll, name) 二元组：同名函数可能出现在不同 DLL 里，
+// 但实际不会重复导入；这里保守起见带上 dll。
+fn int pe_import_from(PeImage p, string dll, string name){
 	var i = 0
 	while i < p.imports.items.len() {
-		if p.imports.items[i].name == name { return i }
+		if p.imports.items[i].name == name && p.imports.items[i].dll == dll {
+			return i
+		}
 		i = i + 1
 	}
 	var f = ImportFn.new()
 	f.name = name
+	f.dll = dll
 	p.imports.items.push(f)
 	return p.imports.items.len() - 1
+}
+
+// 收集所有出现过的 DLL（按首次出现顺序）
+fn string[:] pe_dlls(PeImage p){
+	var out: string[:] = []
+	var i = 0
+	while i < p.imports.items.len() {
+		var d = p.imports.items[i].dll
+		var seen = false
+		var j = 0
+		while j < out.len() {
+			if out[j] == d { seen = true }
+			j = j + 1
+		}
+		if !seen { out.push(d) }
+		i = i + 1
+	}
+	return out
 }
 
 // IAT 里第 id 项的地址（链接时用来生成 call/mov）
@@ -134,6 +165,26 @@ fn int pe_import(PeImage p, string name){
 // 加载器只回填 IAT，call 到 INT 上会拿到未解析的 RVA 直接崩。
 fn int pe_iat_addr(PeImage p, int id){
 	var L = idata_layout(p)
+	var ps = pe_ptr_size(p)
+
+	// 多 DLL 下每组的 IAT 之间还隔着各自的 INT，
+	// 所以不能用 id * ps 直接算；要按 DLL 分组累加。
+	var dlls = pe_dlls(p)
+	var base = L.int_off
+	var seen = 0
+	var d = 0
+	while d < dlls.len() {
+		var cnt = pe_dll_fn_count(p, dlls[d])
+		// 该组的 INT 占 (cnt+1)*ps，IAT 紧随其后
+		var iat_start = base + (cnt + 1) * ps
+		if id >= seen && id < seen + cnt {
+			return pe_imgbase(p.mode) + IDATA_RVA + iat_start + (id - seen) * ps
+		}
+		base = base + (cnt + 1) * ps * 2
+		seen = seen + cnt
+		d = d + 1
+	}
+	// 兜底：单 DLL 情形
 	if pe_is64(p) {
 		return pe_imgbase(64) + IDATA_RVA + L.iat_off + id * 8
 	}
@@ -151,8 +202,10 @@ fn int pe_ptr_size(PeImage p){
 // ------------------------------------------------------------------
 struct IDataLayout {
 	public int size          // 总大小
-	public int int_off       // INT 起始（相对 idata）
-	public int iat_off       // IAT 起始
+	public int desc_off      // 导入描述符起始（恒为 0）
+	public int desc_count    // 描述符个数（= DLL 数，不含结尾空项）
+	public int int_off       // INT 区起始
+	public int iat_off       // IAT 区起始
 	public int names_off     // hint/name 表起始
 	public int dll_off       // dll 名起始
 }
@@ -164,22 +217,60 @@ struct IDataLayout {
 //        IAT   (n+1)*4
 //        hint/name 表
 //        dll 名
+// .idata 布局（多 DLL）：
+//   0x00  IMAGE_IMPORT_DESCRIPTOR[dll_count + 1]  每个 DLL 一个，末尾全 0
+//   之后  INT/IAT 成对出现：第 d 个 DLL 的 INT 与 IAT 各 (cnt_d + 1) * ps
+//   之后  hint/name 表
+//   之后  DLL 名字符串
 fn IDataLayout idata_layout(PeImage p){
 	var L = IDataLayout.new()
-	var n = p.imports.items.len()
+	var dlls = pe_dlls(p)
+	var nd = dlls.len()
+	if nd == 0 { nd = 1 }
 	var ps = pe_ptr_size(p)
-	L.int_off = 0x40
-	L.iat_off = L.int_off + (n + 1) * ps
-	L.names_off = L.iat_off + (n + 1) * ps
+
+	L.desc_off = 0
+	L.int_off = (nd + 1) * 20
+	L.int_off = align_up(L.int_off, 16)
+	L.desc_count = nd
+
+	// 每组 INT+ IAT 的大小
+	var pair = 0
+	var d = 0
+	while d < nd {
+		pair = pair + (pe_dll_fn_count(p, dlls[d]) + 1) * ps * 2
+		d = d + 1
+	}
+	L.iat_off = L.int_off
+	L.names_off = L.int_off + pair
+
 	var len = 0
 	var i = 0
-	while i < n {
+	while i < p.imports.items.len() {
 		len = len + 2 + p.imports.items[i].name.len() + 1
 		i = i + 1
 	}
 	L.dll_off = align_up(L.names_off + len, 4)
-	L.size = align_up(L.dll_off + p.dll.len() + 1, 4)
+
+	var dsz = 0
+	d = 0
+	while d < nd {
+		dsz = dsz + dlls[d].len() + 1
+		d = d + 1
+	}
+	L.size = align_up(L.dll_off + dsz, 4)
 	return L
+}
+
+// 某个 DLL 下的函数个数
+fn int pe_dll_fn_count(PeImage p, string dll){
+	var c = 0
+	var i = 0
+	while i < p.imports.items.len() {
+		if p.imports.items[i].dll == dll { c = c + 1 }
+		i = i + 1
+	}
+	return c
 }
 
 // 名字表可能不是 4 字节对齐的，写入前要把 hint/name 起点也按 4 对齐
@@ -230,9 +321,29 @@ fn int[:] pe_build(PeImage p){
 	var idata_vsize = align_up(L.size, SEC_ALIGN)
 	var text_vsize = align_up(p.text.len(), SEC_ALIGN)
 
+	// 节的 RVA 必须按前节实际大小顺推。
+	//
+	// .data 现在可能很大（网络接收缓冲 8KB、WSADATA 等），
+	// 如果 .idata/.text 仍写死 0x2000/0x3000，三节会重叠，
+	// 加载器报「不是有效的 Win32 应用程序」。
+	//
+	// 但与代码生成期的约定是：.data 固定在 DATA_RVA(0x1000)，
+	// 因为后端大量使用绝对地址（mov [0x401xxx], ...）。
+	// 所以保持 .data 在前，.idata/.text 依次顺推。
+	// 布局固定，避免「代码要引用 .data 地址、而 .data 大小又依赖代码」
+	// 这种循环依赖：
+	//   .data  : 0x1000，虚拟大小固定 0x3000（12KB，够放运行时缓冲）
+	//   .idata : 0x4000
+	//   .text  : 0x5000
+	// 全局变量与运行时槽都落在 0x1000..0x3FFF 内。
 	var data_rva = DATA_RVA
 	var idata_rva = IDATA_RVA
 	var text_rva = TEXT_RVA
+	if data_vsize > (IDATA_RVA - DATA_RVA) {
+		// .data 放不下就顺推（少见，但别静默重叠）
+		idata_rva = data_rva + data_vsize
+		text_rva = idata_rva + idata_vsize
+	}
 
 	// 两个尺寸概念必须分开：
 	//   VirtualSize      —— 内存里占多大，按 SectionAlignment 对齐
@@ -441,43 +552,85 @@ fn int[:] pe_build(PeImage p){
 		i = i + 1
 	}
 
+	// ---- 多 DLL 导入表 ----
 	pfill(w, raw_idata)
 	var base_abs = pe_imgbase(p.mode) + idata_rva
+	var dlls = pe_dlls(p)
+	var nd = dlls.len()
+	if nd == 0 { nd = 1 }
 
-	// IMAGE_IMPORT_DESCRIPTOR[0]
-	pd(w, idata_rva + L.int_off)     // OriginalFirstThunk
-	pd(w, 0)                         // TimeDateStamp
-	pd(w, 0)                         // ForwarderChain
-	pd(w, idata_rva + L.dll_off)     // Name
-	pd(w, idata_rva + L.iat_off)     // FirstThunk
-	// IMAGE_IMPORT_DESCRIPTOR[1] = 全 0 结束
+	// 每个 DLL 的 INT/IAT 起始偏移（依次排布）
+	var int_starts: int[:] = []
+	var iat_starts: int[:] = []
+	var cur_int = L.int_off
+	var dcur = 0
+	while dcur < nd {
+		var cnt = 0
+		if dcur < dlls.len() { cnt = pe_dll_fn_count(p, dlls[dcur]) }
+		int_starts.push(cur_int)
+		iat_starts.push(cur_int + (cnt + 1) * pe_ptr_size(p))
+		cur_int = cur_int + (cnt + 1) * pe_ptr_size(p) * 2
+		dcur = dcur + 1
+	}
+
+	// IMAGE_IMPORT_DESCRIPTOR[nd]，末尾再跟一项全 0
+	var dll_name_off = L.dll_off
+	dcur = 0
+	while dcur < nd {
+		var nm2 = ""
+		if dcur < dlls.len() { nm2 = dlls[dcur] }
+		pd(w, idata_rva + int_starts[dcur])           // OriginalFirstThunk
+		pd(w, 0)                                      // TimeDateStamp
+		pd(w, 0)                                      // ForwarderChain
+		pd(w, idata_rva + dll_name_off)               // Name
+		pd(w, idata_rva + iat_starts[dcur])           // FirstThunk
+		dll_name_off = dll_name_off + nm2.len() + 1
+		dcur = dcur + 1
+	}
 	var z = 0
 	while z < 5 {
 		pd(w, 0)
 		z = z + 1
 	}
 
-	// INT —— 元素是 hint/name 项的 RVA。x64 每项 8 字节（高 32 位为 0）
-	pfill(w, raw_idata + L.int_off)
-	i = 0
-	while i < n {
-		pd(w, idata_rva + L.names_off + name_off(p, i))
-		if is64img { pd(w, 0) }
-		i = i + 1
-	}
-	pd(w, 0)
-	if is64img { pd(w, 0) }
+	// INT 与 IAT：按 DLL 分组写
+	var dk = 0
+	while dk < nd {
+		var dll2 = ""
+		if dk < dlls.len() { dll2 = dlls[dk] }
 
-	// IAT —— 加载器把这里的 RVA 替换成真实函数地址。x64 每项 8 字节
-	pfill(w, raw_idata + L.iat_off)
-	i = 0
-	while i < n {
-		pd(w, idata_rva + L.names_off + name_off(p, i))
+		// 收集该 DLL 的函数序号
+		var ids: int[:] = []
+		var q = 0
+		while q < p.imports.items.len() {
+			if p.imports.items[q].dll == dll2 { ids.push(q) }
+			q = q + 1
+		}
+
+		// INT
+		pfill(w, raw_idata + int_starts[dk])
+		q = 0
+		while q < ids.len() {
+			pd(w, idata_rva + L.names_off + name_off(p, ids[q]))
+			if is64img { pd(w, 0) }
+			q = q + 1
+		}
+		pd(w, 0)
 		if is64img { pd(w, 0) }
-		i = i + 1
+
+		// IAT
+		pfill(w, raw_idata + iat_starts[dk])
+		q = 0
+		while q < ids.len() {
+			pd(w, idata_rva + L.names_off + name_off(p, ids[q]))
+			if is64img { pd(w, 0) }
+			q = q + 1
+		}
+		pd(w, 0)
+		if is64img { pd(w, 0) }
+
+		dk = dk + 1
 	}
-	pd(w, 0)
-	if is64img { pd(w, 0) }
 
 	// hint/name 表
 	pfill(w, raw_idata + L.names_off)
@@ -494,14 +647,20 @@ fn int[:] pe_build(PeImage p){
 		i = i + 1
 	}
 
-	// dll 名
+	// DLL 名字符串（按序排列，与描述符一一对应）
 	pfill(w, raw_idata + L.dll_off)
-	var k2 = 0
-	while k2 < p.dll.len() {
-		pb(w, p.dll.at(k2))
-		k2 = k2 + 1
+	var k3 = 0
+	while k3 < dlls.len() {
+		var dn = dlls[k3]
+		var m3 = 0
+		while m3 < dn.len() {
+			pb(w, dn.at(m3))
+			m3 = m3 + 1
+		}
+		pb(w, 0)
+		k3 = k3 + 1
 	}
-	pb(w, 0)
+
 
 	// ---------------- .text ----------------
 	// 先补齐 .idata 到它的 raw 边界，再定位到 .text 起点

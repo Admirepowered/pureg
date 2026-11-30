@@ -17,6 +17,13 @@ import arch.asm
 import arch.pe
 
 struct RtImports {
+	// Winsock（ws2_32.dll）
+	public int wsa_startup
+	public int ws2_socket
+	public int ws2_connect
+	public int ws2_send
+	public int ws2_recv
+	public int ws2_closesocket
 	public int get_std_handle
 	public int write_file
 	public int read_file
@@ -50,6 +57,9 @@ var RT_DATA_SIZE: int = 256    // 覆盖所有槽（最高 RT_SCRATCH3=84）
 // 当前正在构建的镜像位数。build_target 在开始生成代码前设置它，
 // rt_slot 据此算出正确的 .data 绝对地址。
 var RT_MODE: int = 32
+
+// ws2_32.dll 的导入名
+var WS2_DLL: string = "ws2_32.dll"
 
 fn void rt_set_mode(int mode){
 	RT_MODE = mode
@@ -97,6 +107,13 @@ fn int rt_slot(int off){
 
 fn RtImports rt_imports(PeImage p){
 	var r = RtImports.new()
+	// Winsock 走 ws2_32.dll，用 pe_import_from 指定所属 DLL
+	r.wsa_startup = pe.pe_import_from(p, WS2_DLL, "WSAStartup")
+	r.ws2_socket = pe.pe_import_from(p, WS2_DLL, "socket")
+	r.ws2_connect = pe.pe_import_from(p, WS2_DLL, "connect")
+	r.ws2_send = pe.pe_import_from(p, WS2_DLL, "send")
+	r.ws2_recv = pe.pe_import_from(p, WS2_DLL, "recv")
+	r.ws2_closesocket = pe.pe_import_from(p, WS2_DLL, "closesocket")
 	r.get_std_handle = pe.pe_import(p, "GetStdHandle")
 	r.write_file = pe.pe_import(p, "WriteFile")
 	r.read_file = pe.pe_import(p, "ReadFile")
@@ -1403,4 +1420,92 @@ fn void rt_emit_index_of(Asm a, PeImage p, RtImports r){
 	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBP)
 	asm.pop_r(a, asm.RBX)
+}
+// ==================================================================
+// 网络：Winsock（ws2_32.dll）
+//
+// 与 Linux 侧的 os.socket/connect/send/recv/close 对应。
+// Winsock 需要先 WSAStartup(0x0202)。
+// ==================================================================
+
+// .data 里的 sockaddr_in（16 字节）与接收缓冲
+// 网络相关槽放在远离既有槽的高位，避免与 NUMBUF/ARGV 等挤在一起。
+// rt_slot 在 x64 下把偏移翻倍，所以这里的数值要按「不被翻倍后仍不冲突」来选。
+var RT_WSA_INITED: int = 88    // 是否已 WSAStartup（0x10B0）
+var RT_SOCKADDR: int = 1024    // sockaddr_in 16 字节
+var RT_WSA: int = 1040         // WSADATA（约 400 字节）
+var RT_RECVBUF: int = 1536     // 接收缓冲
+var RT_RECVBUF_SIZE: int = 8192
+
+// WSAStartup(0x0202, &WSADATA) —— 幂等，只在首次调用时真正执行
+fn void rt_emit_wsa_startup(Asm a, PeImage p, RtImports r){
+	var skip = asm.asm_label(a)
+	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_WSA_INITED))
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_NE, skip, 0)
+
+	// 先把两个参数都算好再交给 win_arg，避免中途寄存器被覆盖
+	asm.mov_ri(a, asm.RCX, 0x0202)
+	asm.mov_ri(a, asm.RDX, rt_slot(RT_WSA))
+	asm.win_arg_r(a, asm.RCX)
+	asm.win_arg_r(a, asm.RDX)
+	asm.win_call(a, pe.pe_iat_addr(p, r.wsa_startup), 2)
+
+	asm.mov_ri(a, asm.RCX, 1)
+	asm.mov_ea_r(a, rt_slot(RT_WSA_INITED), asm.RCX)
+	asm.asm_bind(a, skip)
+}
+
+// socket(AF_INET=2, SOCK_STREAM=1, 0) -> fd
+fn void rt_emit_socket(Asm a, PeImage p, RtImports r){
+	asm.win_arg_i(a, 2)
+	asm.win_arg_i(a, 1)
+	asm.win_arg_i(a, 0)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_socket), 3)
+}
+
+// connect(fd, ip_be, port_be)
+//   in: rcx = fd, rdx = ip, r8 = port
+fn void rt_emit_connect(Asm a, PeImage p, RtImports r){
+	var sa = rt_slot(RT_SOCKADDR)
+
+	// sockaddr_in
+	asm.mov_ri(a, asm.RAX, sa)
+	asm.mov_ri(a, asm.RBX, 2)                 // sin_family = AF_INET
+	asm.shl_ri(a, asm.R8, 16)                 // port 移到高 16 位
+	asm.add_rr(a, asm.RBX, asm.R8)
+	asm.mov_mr(a, asm.RAX, 0, asm.RBX)        // family + port
+	asm.mov_mr(a, asm.RAX, 4, asm.RDX)        // sin_addr
+	asm.mov_ri(a, asm.RBX, 0)
+	asm.mov_mr(a, asm.RAX, 8, asm.RBX)        // sin_zero
+
+	asm.win_arg_r(a, asm.RCX)                 // fd
+	asm.mov_ri(a, asm.RBX, sa)
+	asm.win_arg_r(a, asm.RBX)                 // &sockaddr
+	asm.win_arg_i(a, 16)                      // sizeof
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_connect), 3)
+}
+
+// send(fd, buf, len)
+fn void rt_emit_send(Asm a, PeImage p, RtImports r){
+	asm.win_arg_r(a, asm.RCX)
+	asm.win_arg_r(a, asm.RDX)
+	asm.win_arg_r(a, asm.R8)
+	asm.win_arg_i(a, 0)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_send), 4)
+}
+
+// recv(fd, buf, len)
+fn void rt_emit_recv(Asm a, PeImage p, RtImports r){
+	asm.win_arg_r(a, asm.RCX)
+	asm.win_arg_r(a, asm.RDX)
+	asm.win_arg_r(a, asm.R8)
+	asm.win_arg_i(a, 0)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_recv), 4)
+}
+
+// closesocket(fd)
+fn void rt_emit_closesocket(Asm a, PeImage p, RtImports r){
+	asm.win_arg_r(a, asm.RCX)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_closesocket), 1)
 }
