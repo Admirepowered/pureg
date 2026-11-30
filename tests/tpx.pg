@@ -1,0 +1,14 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	pgc.tok_push(pgc.TOK_KW, "fn", 1)
+	pgc.tok_push(pgc.TOK_ID, "main", 1)
+	pgc.tok_push(pgc.TOK_PUNCT, "(", 1)
+	os.printInt(pgc.ntoks)
+	os.print(pgc.toks.items[0].text)
+	os.printInt(pgc.toks.items[0].kind)
+	os.print(pgc.toks.items[1].text)
+	os.printInt(pgc.toks.items[1].kind)
+	os.print(pgc.toks.items[2].text)
+	os.printInt(pgc.toks.items[2].kind)
+}

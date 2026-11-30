@@ -1,0 +1,7 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	os.printInt(1)
+	os.printInt(pgc.toks.items.len())
+	os.printInt(2)
+}

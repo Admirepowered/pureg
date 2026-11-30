@@ -74,9 +74,16 @@ fn int rt_data_size(){
 // ——表现为 stdout 句柄被 stderr 句柄的高 32 位写坏，输出静默丢失。
 // 实参暂存区：x64 下把实参先落到 .data，再统一装寄存器。
 // 占用槽位 64 起（每个 8 字节），最多 8 个实参。
+// 函数实参暂存区。
+//
+// x64 下把实参先落到 .data，再统一装寄存器。这块区域必须与
+// 「全局变量区」完全分开：全局从 emit.global_base() 起分配，
+// 若这里也从同一偏移开始，传参就会覆盖全局常量
+// （症状：tok_push(TOK_ID, ...) 之后 TOK_ID 变成代码地址）。
 fn int rt_arg_slot(int idx){
 	if RT_MODE == 64 {
-		return pe.pe_imgbase(RT_MODE) + pe.DATA_RVA + 512 + idx * 8
+		// 放在 .data 最前段（运行时槽 0..256 之后、全局区 512 之前）
+		return pe.pe_imgbase(RT_MODE) + pe.DATA_RVA + 256 + idx * 8
 	}
 	return rt_slot(RT_TMP5) + 8 + idx * 4
 }

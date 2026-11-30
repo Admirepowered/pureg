@@ -1,0 +1,9 @@
+import core.pgc
+fn void main(){
+	pgc.ensure_keys()
+	pgc.lex("fn void main(){}")
+	os.printInt(1)
+	var f = pgc.parse_func()
+	os.printInt(2)
+	os.print(f.sval)
+}

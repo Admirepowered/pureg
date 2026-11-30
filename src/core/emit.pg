@@ -602,33 +602,41 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 
 	if asm.is64(a) {
 		// x64：前 4 个参数进 RCX/RDX/R8/R9，其余走栈。
-		// 先把所有实参求值后暂存到 .data 的实参区，再统一装载，
-		// 避免求值过程互相踩寄存器。
+		//
+		// 实参一律压栈暂存，不用 .data 的固定槽：
+		// 求值表达式本身可能再次发起调用（如 addk(f, parse_block())），
+		// 固定槽会被内层调用覆盖，外层参数就丢了。
+		// 压栈天然支持重入，代价只是几条 push/pop。
 		var i64 = 1
 		while i64 <= argc {
 			gen_expr(c, ft, pgc.kid(e, i64))
-			asm.mov_ea_r(a, rt.rt_arg_slot(i64 - 1), asm.RAX)
+			asm.push_r(a, asm.RAX)
 			i64 = i64 + 1
 		}
-		// 栈参数：第 5 个起
+		// 此时栈上是 [argN ... arg1]（arg1 在栈顶）
 		var nstack = argc - 4
 		if nstack < 0 { nstack = 0 }
 		var frame = asm.align16(32 + nstack * 8)
+		// push 区 argc*8 已经改变对齐，frame 要补足到 16 的倍数
+		if (argc * 8 + frame) % 16 != 0 { frame = frame + 8 }
 		if frame > 0 { asm.sub_ri(a, asm.RSP, frame) }
+
+		// 栈参数：第 5 个起，从 [rsp+frame+(argc-i)*8] 拷到 shadow space 后
 		var si = 4
 		while si < argc {
-			asm.mov_r_ea(a, asm.RAX, rt.rt_arg_slot(si))
+			asm.mov_rm(a, asm.RAX, asm.RSP, frame + (argc - 1 - si) * 8)
 			asm.mov_mr(a, asm.RSP, 32 + (si - 4) * 8, asm.RAX)
 			si = si + 1
 		}
 		// 前 4 个进寄存器
 		var ri = 0
 		while ri < argc && ri < 4 {
-			asm.mov_r_ea(a, asm.arg_reg(ri), rt.rt_arg_slot(ri))
+			asm.mov_rm(a, asm.arg_reg(ri), asm.RSP, frame + (argc - 1 - ri) * 8)
 			ri = ri + 1
 		}
 		asm.call_rel32(a, lbl, 0)
 		if frame > 0 { asm.add_ri(a, asm.RSP, frame) }
+		if argc > 0 { asm.add_ri(a, asm.RSP, argc * 8) }
 		return
 	}
 
