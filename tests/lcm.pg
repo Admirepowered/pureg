@@ -1,0 +1,5 @@
+import gmod
+fn void main(){
+	os.printInt(gmod.g.len())
+	os.print(gmod.g)
+}

@@ -1,0 +1,8 @@
+fn void main(){
+	var b = os.sb()
+	b.push(65)
+	b.push(66)
+	os.print(b.str())
+	os.printInt(os.writeFile("/tmp/wf.txt", "hi"))
+	os.print(os.readFile("/tmp/wf.txt"))
+}

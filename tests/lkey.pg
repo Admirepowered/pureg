@@ -1,0 +1,5 @@
+import plat.linux.emit_linux
+fn void main(){
+	os.printInt(pgc.keys.len())
+	os.printInt(pgc.keys.at(0))
+}

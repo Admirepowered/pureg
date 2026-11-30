@@ -1,0 +1,6 @@
+fn void main(){
+	os.printInt(9)
+	os.printInt(123)
+	var x = 7
+	os.printInt(x)
+}

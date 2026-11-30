@@ -1,0 +1,6 @@
+fn void f(string x){
+	os.printInt(x.len())
+}
+fn void main(){
+	f("")
+}

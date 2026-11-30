@@ -1,0 +1,12 @@
+import plat.linux.emit_linux
+fn void main(){
+	os.print("step1")
+	pgc.ensure_keys()
+	os.print("step2")
+	var s = "fn void"
+	os.printInt(s.len())
+	os.print("step3")
+	pgc.tok_push(pgc.TOK_KW, "fn", 1)
+	os.print("step4")
+	os.printInt(pgc.ntoks)
+}

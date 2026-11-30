@@ -1,0 +1,5 @@
+var g: string = "abcdef"
+fn void main(){
+	os.printInt(g.len())
+	os.print(g)
+}

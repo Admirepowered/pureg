@@ -1,0 +1,5 @@
+fn void main(){
+	os.print(42.str())
+	os.print("-7=" )
+	os.print((-7).str())
+}

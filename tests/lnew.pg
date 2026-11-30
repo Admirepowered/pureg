@@ -1,0 +1,12 @@
+fn void main(){
+	os.printInt("hello".at(1))
+	os.print(42.str())
+	var t = "  hi there  ".trim()
+	os.print("[")
+	os.print(t)
+	os.print("]")
+	var b = os.sb()
+	b.push(65)
+	b.push(66)
+	os.print(b.str())
+}

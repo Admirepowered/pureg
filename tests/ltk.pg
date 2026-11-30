@@ -1,0 +1,10 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.compile_program("tests/min3.pg")
+	var i = 0
+	while i < pgc.ntoks && i < 12 {
+		os.printInt(pgc.toks.items[i].line)
+		os.printInt(pgc.toks.items[i].kind)
+		i = i + 1
+	}
+}

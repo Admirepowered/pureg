@@ -975,3 +975,18 @@ fn void syscall(Asm a){
 	b8(a, 0x0F)
 	b8(a, 0x05)
 }
+// 变量移位：x86 的移位计数只能来自 cl，先把计数搬到 rcx 再发 D3。
+// modrm 形如 11 100 rrr（shl）与 11 101 rrr（shr）。
+fn void shl_rr(Asm a, int dst, int cnt){
+	if cnt != RCX { mov_rr(a, RCX, cnt) }
+	rex_w(a, 0, dst)
+	b8(a, 0xD3)
+	b8(a, 0xE0 + (dst & 7))
+}
+
+fn void shr_rr(Asm a, int dst, int cnt){
+	if cnt != RCX { mov_rr(a, RCX, cnt) }
+	rex_w(a, 0, dst)
+	b8(a, 0xD3)
+	b8(a, 0xE8 + (dst & 7))
+}

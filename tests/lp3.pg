@@ -1,0 +1,9 @@
+fn int test(string s){
+	return s.len()
+}
+fn void main(){
+	var a = "hello"
+	os.printInt(test(a))
+	os.printInt(a.len())
+	os.print(a.sub(1,3))
+}

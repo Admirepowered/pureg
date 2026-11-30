@@ -1,0 +1,15 @@
+var names: string[:] = []
+fn int find(string n){
+	var i = 0
+	while i < names.len() {
+		if names[i] == n { return i }
+		i = i + 1
+	}
+	return -1
+}
+fn void main(){
+	names.push("aa")
+	names.push("bb")
+	os.printInt(find("bb"))
+	os.printInt(find("zz"))
+}

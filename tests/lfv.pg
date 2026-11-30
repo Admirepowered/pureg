@@ -1,0 +1,15 @@
+struct Tok {
+	public int kind
+	public string text
+	public int ival
+	public float fval
+	public int line
+}
+fn void main(){
+	var t = Tok.new()
+	t.fval = 0.0
+	t.ival = 42
+	t.line = 7
+	os.printInt(t.ival)
+	os.printInt(t.line)
+}

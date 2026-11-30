@@ -1,0 +1,8 @@
+var OUT: sb = os.sb()
+fn void main(){
+	OUT.push(72)
+	OUT.push(105)
+	var ok = os.writeFile("/tmp/o2.txt", OUT.str())
+	os.printInt(ok)
+	os.print(os.readFile("/tmp/o2.txt"))
+}

@@ -1,0 +1,9 @@
+fn void main(){
+	var s = "  hi there  "
+	var t = s.trim()
+	os.print("[")
+	os.print(t)
+	os.print("]")
+	os.printInt(t.len())
+	os.printInt(s.at(2))
+}

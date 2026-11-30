@@ -1,0 +1,6 @@
+fn void main(){
+	os.printInt(5 << 2)
+	os.printInt(100 >> 3)
+	os.printInt(255 & 15)
+	os.printInt(1 | 16)
+}

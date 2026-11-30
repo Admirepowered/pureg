@@ -1,0 +1,26 @@
+struct Tok {
+	public int kind
+	public string text
+	public int ival
+	public int line
+}
+var toks: Tok[:] = []
+fn void push(int kind, string text, int line){
+	var t = Tok.new()
+	t.kind = kind
+	t.text = text
+	t.ival = 0
+	t.line = line
+	toks.push(t)
+}
+fn void main(){
+	push(1, "a", 10)
+	push(2, "b", 20)
+	push(3, "c", 30)
+	var i = 0
+	while i < toks.len() {
+		os.printInt(toks[i].kind)
+		os.printInt(toks[i].line)
+		i = i + 1
+	}
+}

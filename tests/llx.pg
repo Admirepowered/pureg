@@ -1,0 +1,7 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.ensure_keys()
+	pgc.lex("fn void main(){}")
+	os.printInt(pgc.ntoks)
+	os.printInt(1)
+}

@@ -1,0 +1,6 @@
+import plat.linux.emit_linux
+fn void main(){
+	pgc.compile_program("src/arch/codegen.pg")
+	os.printInt(pgc.ntoks)
+	os.printInt(pgc.mods.items.len())
+}

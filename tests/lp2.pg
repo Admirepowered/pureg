@@ -1,0 +1,6 @@
+fn string f2(string a, string b){
+	return a
+}
+fn void main(){
+	os.print(f2("aa", "bb"))
+}
