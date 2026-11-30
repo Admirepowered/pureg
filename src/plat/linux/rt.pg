@@ -1,0 +1,124 @@
+// ===================================================================
+// plat/linux/rt.pg — Linux x86-64 运行时（无 libc）
+//
+// 与 plat/win/rt.pg 对应，但底层换成 syscall：
+//   write(1, buf, len)   rax=1
+//   exit(code)           rax=60
+//   mmap(...)            rax=9
+//
+// 约定：所有 emit_* 函数只往 Asm 里写指令，不执行。
+// 参数/返回沿用 x64 System V 的惯例（rdi/rsi/rdx/rcx/r8/r9）。
+// ===================================================================
+
+import arch.asm
+import arch.elf
+
+// 运行时槽（.data 内偏移）
+var LRT_DATA_SIZE: int = 256
+
+// syscall 号
+var SYS_WRITE: int = 1
+var SYS_EXIT: int = 60
+var SYS_MMAP: int = 9
+
+// mmap 参数
+var PROT_READ: int = 1
+var PROT_WRITE: int = 2
+var MAP_PRIVATE: int = 2
+var MAP_ANONYMOUS: int = 0x20
+
+// ------------------------------------------------------------------
+// 槽地址
+//
+// 和 PE 侧一样：.data 从 ELF_DATA_RVA 开始，
+// 槽按 8 字节排布（x64 下指针都是 8 字节）。
+// ------------------------------------------------------------------
+fn int lrt_slot(int off){
+	return elf.elf_imgbase(64) + elf.ELF_DATA_RVA + off
+}
+
+// ------------------------------------------------------------------
+// syscall
+//
+// Linux x86-64 的调用约定与 Windows 不同：
+//   rax = 号，rdi/rsi/rdx/r10/r8/r9 = 参数
+//   返回值在 rax，出错时 rax 为 -errno
+// 这里先放进一个通用入口，参数由调用方预先装好。
+// ------------------------------------------------------------------
+fn void lrt_syscall(Asm a){
+	asm.syscall(a)
+}
+
+// ------------------------------------------------------------------
+// exit(code)
+//   in: rdi = code
+// ------------------------------------------------------------------
+fn void lrt_emit_exit(Asm a){
+	asm.mov_ri(a, asm.RAX, SYS_EXIT)
+	asm.syscall(a)
+}
+
+// ------------------------------------------------------------------
+// write(fd, buf, len)
+//   in: rdi = fd, rsi = buf, rdx = len
+//   out: rax = 写入字节数
+// ------------------------------------------------------------------
+fn void lrt_emit_write(Asm a){
+	asm.mov_ri(a, asm.RAX, SYS_WRITE)
+	asm.syscall(a)
+}
+
+// ------------------------------------------------------------------
+// alloc：纯 bump 分配器
+//
+// Linux 侧不做完整 malloc：进程启动时 mmap 一大块，
+// 之后每次 alloc 只是把游标往前推。编译器自己的内存用量不需要
+// 精细回收（和 PE 侧 HeapAlloc 的用法一致：从不 free）。
+//
+//   in: rax = size
+//   out: rax = ptr
+// ------------------------------------------------------------------
+var LRT_HEAP: int = 0       // 堆游标槽（.data 内偏移 8）
+var LRT_HEAP_END: int = 16  // 堆结束槽（.data 内偏移 16）
+
+fn void lrt_emit_alloc(Asm a){
+	// rbx = size（保存，后面要用）
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+
+	// 首次调用：mmap 64MB
+	var lbl_have = asm.asm_label(a)
+	asm.mov_r_ea(a, asm.RSI, lrt_slot(LRT_HEAP))
+	asm.test_rr(a, asm.RSI, asm.RSI)
+	asm.jcc(a, asm.CC_NE, lbl_have, 0)
+
+	// mmap(NULL, 64MB, PROT_READ|WRITE, MAP_PRIVATE|ANON, -1, 0)
+	asm.mov_ri(a, asm.RAX, SYS_MMAP)
+	asm.mov_ri(a, asm.RDI, 0)
+	asm.mov_ri(a, asm.RSI, 0x4000000)              // 64MB
+	asm.mov_ri(a, asm.RDX, PROT_READ + PROT_WRITE)
+	asm.mov_ri(a, asm.R10, MAP_PRIVATE + MAP_ANONYMOUS)
+	asm.mov_ri(a, asm.R8, -1)
+	asm.mov_ri(a, asm.R9, 0)
+	asm.syscall(a)
+
+	// 存游标与结束位置
+	asm.mov_ea_r(a, lrt_slot(LRT_HEAP), asm.RAX)
+	asm.mov_rr(a, asm.RSI, asm.RAX)
+	asm.add_ri(a, asm.RSI, 0x4000000)
+	asm.mov_ea_r(a, lrt_slot(LRT_HEAP_END), asm.RSI)
+	asm.mov_r_ea(a, asm.RSI, lrt_slot(LRT_HEAP))
+
+	asm.asm_bind(a, lbl_have)
+	// rax = 游标；游标 += size（对齐到 16）
+	asm.mov_rr(a, asm.RAX, asm.RSI)
+	asm.mov_rr(a, asm.RSI, asm.RSI)
+	asm.add_rr(a, asm.RSI, asm.RBX)
+	asm.add_ri(a, asm.RSI, 15)
+	asm.and_ri(a, asm.RSI, -16)
+	asm.mov_ea_r(a, lrt_slot(LRT_HEAP), asm.RSI)
+
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}

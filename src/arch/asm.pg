@@ -969,3 +969,8 @@ fn void cmp_rr32(Asm a, int d, int s){
 	b8(a, 0x39)
 	b8(a, 0xC0 + ((s & 7) << 3) + (d & 7))
 }
+// syscall —— x86-64 的系统调用入口（0F 05）
+fn void syscall(Asm a){
+	b8(a, 0x0F)
+	b8(a, 0x05)
+}

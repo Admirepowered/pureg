@@ -1,0 +1,190 @@
+// ===================================================================
+// arch/elf.pg — Linux x86-64 ELF 可执行文件生成器
+//
+// 与 pe.pg 对应，但目标格式不同：
+//   ELF64 头(64) + 程序头(56) + 代码段
+//
+// 只生成 ET_EXEC 静态可执行文件，加载到固定基址，
+// 这样后端可以继续用绝对地址寻址（和 PE 那边一致的策略）。
+//
+// Linux 不需要导入表：系统调用走 syscall 指令，编号直接写在代码里。
+// ===================================================================
+
+// 目标位数（只支持 x86-64）
+var ELF_MODE64: int = 64
+
+// 加载基址。
+// 选 0x400000：非 PIE 的 ET_EXEC 惯例地址，且 PureG 的 int 是 32 位，
+// 能表示 0x400000 这类低地址。
+var ELF_BASE: int = 0x400000
+
+// 页对齐
+var ELF_PAGE: int = 0x1000
+
+// 节/段 RVA（相对基址）
+var ELF_TEXT_RVA: int = 0x1000
+var ELF_DATA_RVA: int = 0x2000
+
+// ELF 常量
+var ET_EXEC: int = 2
+var EM_X86_64: int = 62
+var EV_CURRENT: int = 1
+var PT_LOAD: int = 1
+var PF_X: int = 1
+var PF_W: int = 2
+var PF_R: int = 4
+
+// ELF64 头 64 字节 + 2 个程序头 112 字节 = 176，向上取整到 0x1000 之前
+// 但文件头必须紧接在偏移 0，代码段从 0x1000 起。
+var ELF_HDR_SIZE: int = 0x1000
+
+// 一个 LOAD 段：代码 + 数据放在同一段，可读可执行可写。
+// 简化优先：PureG 的后端大量用绝对地址读写 .data，
+// 分成两个段要处理权限与偏移，先合并。
+
+struct ElfImage {
+	public int[:] text        // 代码
+	public int[:] data        // 可写数据（全局变量 + 运行时槽）
+	public int entry_rva
+	public int mode
+}
+
+fn ElfImage elf_new(){
+	var e = ElfImage.new()
+	e.entry_rva = ELF_TEXT_RVA
+	e.mode = 64
+	// .data 预留运行时槽区
+	var i = 0
+	while i < 256 {
+		e.data.push(0)
+		i = i + 1
+	}
+	return e
+}
+
+fn int elf_imgbase(int mode){
+	return ELF_BASE
+}
+
+// ELF 里的绝对地址 = 基址 + RVA
+fn int elf_addr(int rva){
+	return ELF_BASE + rva
+}
+
+// ------------------------------------------------------------------
+// 输出缓冲：与 pe.pg 的 PgOut 同构
+// ------------------------------------------------------------------
+struct ElfOut {
+	public int[:] b
+}
+
+fn ElfOut eout_new(){
+	return ElfOut.new()
+}
+
+fn void ew(ElfOut w, int v){
+	w.b.push(v & 0xFF)
+	w.b.push((v >> 8) & 0xFF)
+}
+
+fn void ed(ElfOut w, int v){
+	w.b.push(v & 0xFF)
+	w.b.push((v >> 8) & 0xFF)
+	w.b.push((v >> 16) & 0xFF)
+	w.b.push((v >> 24) & 0xFF)
+}
+
+// ELF64 的字段大量是 8 字节；PureG 的 int 只有 32 位，
+// 这里把值写低 4 字节、高 4 字节补 0（所有地址/偏移都 < 4G）。
+fn void eq(ElfOut w, int v){
+	ed(w, v)
+	ed(w, 0)
+}
+
+fn void epad(ElfOut w, int upto){
+	while w.b.len() < upto {
+		w.b.push(0)
+	}
+}
+
+fn int ealign_up(int v, int a){
+	if a <= 0 { return v }
+	var r = v % a
+	if r == 0 { return v }
+	return v + (a - r)
+}
+
+// ------------------------------------------------------------------
+// 构建 ELF 文件
+//
+// 布局：
+//   0x0000  ELF 头 (64)
+//   0x0040  程序头 (56) * 1
+//   0x1000  段内容：代码，紧接 .data
+//
+// 单个 PT_LOAD 段覆盖 [0x1000, 0x1000+text+data)，RWX。
+// 文件偏移 = RVA（因为 hdr 占了 0x1000，代码从 0x1000 起，二者相等）。
+// ------------------------------------------------------------------
+fn int[:] elf_build(ElfImage e){
+	var w = eout_new()
+
+	var text_len = e.text.len()
+	var data_len = e.data.len()
+	var seg_len = text_len + data_len
+
+	// ---- ELF64 头 ----
+	// e_ident[16]
+	w.b.push(0x7F)
+	w.b.push(0x45)      // 'E'
+	w.b.push(0x4C)      // 'L'
+	w.b.push(0x46)      // 'F'
+	w.b.push(2)         // ELFCLASS64
+	w.b.push(1)         // ELFDATA2LSB
+	w.b.push(1)         // EV_CURRENT
+	w.b.push(0)         // ELFOSABI_SYSV
+	w.b.push(0)         // ABI version
+	var z = 0
+	while z < 7 {
+		w.b.push(0)
+		z = z + 1
+	}
+	ew(w, ET_EXEC)
+	ew(w, EM_X86_64)
+	ed(w, EV_CURRENT)
+	eq(w, ELF_BASE + e.entry_rva)   // e_entry
+	eq(w, 64)                        // e_phoff
+	eq(w, 0)                         // e_shoff（无节表）
+	ed(w, 0)                         // e_flags
+	ew(w, 64)                        // e_ehsize
+	ew(w, 56)                        // e_phentsize
+	ew(w, 1)                         // e_phnum
+	ew(w, 64)                        // e_shentsize
+	ew(w, 0)                         // e_shnum
+	ew(w, 0)                         // e_shstrndx
+
+	// ---- 程序头（1 个 PT_LOAD）----
+	ed(w, PT_LOAD)                          // p_type
+	ed(w, PF_R + PF_W + PF_X)               // p_flags
+	eq(w, 0)                                 // p_offset：含头部
+	eq(w, ELF_BASE)                          // p_vaddr
+	eq(w, ELF_BASE)                          // p_paddr
+	eq(w, ELF_HDR_SIZE + seg_len)            // p_filesz
+	eq(w, ELF_HDR_SIZE + seg_len)            // p_memsz
+	eq(w, ELF_PAGE)                          // p_align
+
+	// 头部填充到 0x1000
+	epad(w, ELF_HDR_SIZE)
+
+	// ---- 段内容 ----
+	var i = 0
+	while i < text_len {
+		w.b.push(e.text[i] & 0xFF)
+		i = i + 1
+	}
+	i = 0
+	while i < data_len {
+		w.b.push(e.data[i] & 0xFF)
+		i = i + 1
+	}
+	return w.b
+}

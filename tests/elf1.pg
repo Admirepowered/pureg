@@ -1,0 +1,16 @@
+import arch.elf
+import arch.asm
+fn void main(){
+	var e = elf.elf_new()
+	var a = asm.asm_new_mode(elf.ELF_BASE + elf.ELF_TEXT_RVA, 64)
+	// exit(42): mov rax,60 ; mov rdi,42 ; syscall
+	asm.mov_ri(a, asm.RAX, 60)
+	asm.mov_ri(a, asm.RDI, 42)
+	asm.syscall(a)
+	asm.asm_finish(a)
+	e.text = a.buf
+	e.entry_rva = elf.ELF_TEXT_RVA
+	var out = elf.elf_build(e)
+	os.writeBytes("build/hello.elf", out)
+	os.printInt(out.len())
+}
