@@ -1,0 +1,38 @@
+import asm
+import pe
+
+// 验证：完全不依赖导入表，纯代码循环 + 写自己的 .data。
+// looper.exe 若持续运行，说明 PE 加载与代码执行链路正确，
+// 之后的崩溃就只可能来自导入表。
+
+fn void main(){
+	var p = pe.pe_new()
+	var a = asm.asm_new(pe.IMAGE_BASE + pe.TEXT_RVA)
+	p.data = [0, 0, 0, 0]
+
+	var lbl = asm.asm_label(a)
+	asm.asm_bind(a, lbl)
+	asm.mov_ri(a, asm.RAX, pe.IMAGE_BASE + pe.DATA_RVA)
+	asm.mov_bmi(a, asm.RAX, 0, 0x41)
+	asm.jmp_rel32(a, lbl, 0)
+
+	asm.asm_finish(a)
+	p.text = a.buf
+	var bytes = pe.pe_build(p)
+	os.writeBytes("build\\looper.exe", bytes)
+	os.print("looper.exe written: " + bytes.len().str() + " bytes, text=" + p.text.len().str())
+
+	// 第二个：往 .data 累加，然后 int3
+	var p2 = pe.pe_new()
+	var a2 = asm.asm_new(pe.IMAGE_BASE + pe.TEXT_RVA)
+	p2.data = [0, 0, 0, 0]
+	var addr = pe.IMAGE_BASE + pe.DATA_RVA
+	asm.mov_ri(a2, asm.RBX, addr)
+	asm.mov_ri(a2, asm.RAX, 100)
+	asm.mov_ea_r(a2, addr, asm.RAX)
+	asm.int_n(a2, 3)
+	asm.asm_finish(a2)
+	p2.text = a2.buf
+	os.writeBytes("build\\writetest.exe", pe.pe_build(p2))
+	os.print("writetest.exe written")
+}

@@ -1,0 +1,51 @@
+import suanshu
+import geom
+
+fn void main(){
+	os.print("Hello World")
+	os.print(suanshu.add(1,2))
+	os.print(suanshu.sub(9,4))
+	os.print(suanshu.fact(5))
+	os.print(suanshu.describe(3, 4.5))
+	os.print(suanshu.wrap("abc"))
+
+	// 结构体 + 字段赋值
+	var p = geom.of(3, 4)
+	os.print(geom.dist(p))
+	os.print(p.x)
+
+	// 数组
+	var nums = geom.Numbers.new()
+	nums.values.push(1)
+	nums.values.push(2)
+	nums.values.push(3)
+	os.print(geom.total(nums))
+	os.print(nums.values.len())
+	os.print(nums.values[1])
+
+	// 字符串
+	var s = "PureG"
+	os.print(s.len())
+	os.print(s.upper())
+	os.print(s + " / " + suanshu.int2str(42))
+	os.print(s.startsWith("Pure"))
+	os.write("no-newline\n")
+
+	// 控制流
+	var i = 0
+	var acc = 0
+	while i < 10 {
+		i = i + 1
+		if i % 2 == 0 {
+			continue
+		}
+		acc = acc + i
+		if i > 7 { break }
+	}
+	os.print(acc)
+
+	var f = 0.5
+	f = f * 4
+	os.print(f)
+	os.print(f.int())
+}

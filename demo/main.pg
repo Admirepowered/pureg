@@ -1,0 +1,10 @@
+fn int add(int a, int b){
+	return a + b
+}
+
+fn void main(){
+	var x = add(20, 22)
+	os.printInt(x)
+	os.printInt(7 * 6)
+	os.printInt(100 - 58)
+}

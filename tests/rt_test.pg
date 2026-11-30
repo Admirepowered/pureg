@@ -1,0 +1,61 @@
+import asm
+import pe
+import rt
+
+// 运行时自测：用 rt.pg 提供的汇编片段跑一个真正的程序
+//   rt.init()
+//   打印 "PureG\n"
+//   printInt(12345)
+//   printInt(-42)
+//   exit(0)
+
+fn void main(){
+	var p = pe.pe_new()
+	var r = rt.rt_imports(p)
+	var zeros: int[:] = []
+	var i = 0
+	while i < rt.RT_DATA_SIZE {
+		zeros.push(0)
+		i = i + 1
+	}
+	p.data = zeros
+
+	var a = asm.asm_new(pe.IMAGE_BASE + pe.TEXT_RVA)
+
+	// msg 放在代码之后：先记下占位，稍后回填
+	var lbl_msg = asm.asm_label(a)
+	var lbl_len = asm.asm_label(a)
+
+	rt.rt_emit_init(a, p, r)
+
+	// print("PureG\n")
+	asm.lea_label(a, asm.RAX, lbl_msg, 0)
+	asm.mov_ri(a, asm.RBX, 6)
+	rt.rt_emit_print(a, p, r)
+
+	// printInt(12345)
+	asm.mov_ri(a, asm.RAX, 12345)
+	rt.rt_emit_print_int(a, p, r)
+
+	// printInt(-42)
+	asm.mov_ri(a, asm.RAX, 0 - 42)
+	rt.rt_emit_print_int(a, p, r)
+
+	// exit(0)
+	asm.mov_ri(a, asm.RAX, 0)
+	rt.rt_emit_exit(a, p, r)
+
+	// 代码后放字符串
+	asm.asm_bind(a, lbl_msg)
+	asm.b8(a, 80)    // P
+	asm.b8(a, 117)   // u
+	asm.b8(a, 114)   // r
+	asm.b8(a, 101)   // e
+	asm.b8(a, 71)    // G
+	asm.b8(a, 10)    // \n
+
+	asm.asm_finish(a)
+	p.text = a.buf
+	os.writeBytes("build\\rt_full.exe", pe.pe_build(p))
+	os.print("rttest.exe written, text=" + p.text.len().str())
+}

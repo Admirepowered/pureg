@@ -1,0 +1,83 @@
+import asm
+import pe
+import rt
+import x86
+
+// 测试后端的表达式原语：手工搭一个函数，验证
+//   (2 + 3) * 4 - 10 / 2   == 15
+//   1 < 2, 3 == 3, 7 % 4
+// 结果用 printInt 输出。
+
+fn void main(){
+	var p = pe.pe_new()
+	var r = rt.rt_imports(p)
+	var zeros: int[:] = []
+	var i = 0
+	while i < rt.RT_DATA_SIZE {
+		zeros.push(0)
+		i = i + 1
+	}
+	p.data = zeros
+
+	var a = asm.asm_new(pe.IMAGE_BASE + pe.TEXT_RVA)
+	var c = x86.fctx_new(a)
+
+	rt.rt_emit_init(a, p, r)
+
+	// (2+3)*4  -> 先压 2，算 3，pop ecx，add
+	asm.mov_ri(a, asm.RAX, 2)
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 3)
+	x86.gen_binop(c, "+")
+	// 结果 5 在 eax
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 4)
+	x86.gen_binop(c, "*")
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.push_r(a, asm.RAX)
+	// 20 - 10/2
+	asm.mov_ri(a, asm.RAX, 20)
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 10)
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 2)
+	x86.gen_binop(c, "/")
+	x86.gen_binop(c, "-")
+	rt.rt_emit_print_int(a, p, r)
+
+	// 7 % 4
+	asm.mov_ri(a, asm.RAX, 7)
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 4)
+	x86.gen_binop(c, "%")
+	rt.rt_emit_print_int(a, p, r)
+
+	// 1 < 2
+	asm.mov_ri(a, asm.RAX, 1)
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 2)
+	x86.gen_cmp(c, "<")
+	rt.rt_emit_print_int(a, p, r)
+
+	// 3 == 3
+	asm.mov_ri(a, asm.RAX, 3)
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 3)
+	x86.gen_cmp(c, "==")
+	rt.rt_emit_print_int(a, p, r)
+
+	// 6 << 3
+	asm.mov_ri(a, asm.RAX, 6)
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 3)
+	x86.gen_binop(c, "<<")
+	rt.rt_emit_print_int(a, p, r)
+
+	asm.mov_ri(a, asm.RAX, 0)
+	rt.rt_emit_exit(a, p, r)
+
+	asm.asm_finish(a)
+	p.text = a.buf
+	os.writeBytes("build\\backexpr.exe", pe.pe_build(p))
+	os.print("backexpr.exe written")
+}

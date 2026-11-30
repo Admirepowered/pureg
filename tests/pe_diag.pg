@@ -1,0 +1,38 @@
+import asm
+import pe
+
+// 诊断：判断崩溃发生在加载阶段还是入口代码执行阶段
+//   d1: 入口第一条就是 int3 (0xCC)
+//       若退出码 0x80000003 => 代码确实执行了，崩溃在我们自己的代码里
+//       若仍是 0xC0000005  => 加载器根本没跑到入口
+
+fn void build(int which){
+	var p = pe.pe_new()
+	var a = asm.asm_new(pe.IMAGE_BASE + pe.TEXT_RVA)
+	var iExit = pe.pe_import(p, "ExitProcess")
+
+	if which == 1 {
+		asm.int_n(a, 3)
+		asm.push_i(a, 0)
+		asm.call_ea(a, pe.pe_iat_addr(p, iExit))
+	}
+	if which == 2 {
+		// 完全不用导入表：直接 syscall 风格 int 0x2E 退出？先只做纯 ret-free 死循环
+		asm.mov_ri(a, asm.RAX, 0)
+		var top = asm.asm_label(a)
+		asm.asm_bind(a, top)
+		asm.mov_ri(a, asm.RAX, 1)
+		asm.jmp_rel32(a, top, 0)
+	}
+
+	asm.asm_finish(a)
+	p.text = a.buf
+	var bytes = pe.pe_build(p)
+	os.writeBytes("build\\d" + which.str() + ".exe", bytes)
+	os.print("d" + which.str() + ".exe")
+}
+
+fn void main(){
+	build(1)
+	build(2)
+}

@@ -1,0 +1,45 @@
+import asm
+import pe
+import rt
+
+// 最小 runtime 验证：init -> print("PureG\n") -> exit(0)
+// 只要这一段正确，剩下的都是叠加问题。
+
+fn void main(){
+	var p = pe.pe_new()
+	var r = rt.rt_imports(p)
+
+	var zeros: int[:] = []
+	var i = 0
+	while i < rt.RT_DATA_SIZE {
+		zeros.push(0)
+		i = i + 1
+	}
+	p.data = zeros
+
+	var a = asm.asm_new(pe.IMAGE_BASE + pe.TEXT_RVA)
+	var lbl_msg = asm.asm_label(a)
+
+	rt.rt_emit_init(a, p, r)
+
+	// eax = msg, ebx = 6
+	asm.lea_label(a, asm.RAX, lbl_msg, 0)
+	asm.mov_ri(a, asm.RBX, 6)
+	rt.rt_emit_print(a, p, r)
+
+	asm.mov_ri(a, asm.RAX, 0)
+	rt.rt_emit_exit(a, p, r)
+
+	asm.asm_bind(a, lbl_msg)
+	asm.b8(a, 80)
+	asm.b8(a, 117)
+	asm.b8(a, 114)
+	asm.b8(a, 101)
+	asm.b8(a, 71)
+	asm.b8(a, 10)
+
+	asm.asm_finish(a)
+	p.text = a.buf
+	os.writeBytes("build\\rt_hello.exe", pe.pe_build(p))
+	os.print("rt_hello.exe written, text=" + p.text.len().str())
+}

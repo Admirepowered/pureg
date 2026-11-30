@@ -1,0 +1,57 @@
+import asm
+import pe
+
+// 最小 PE 端到端验证：手写 x86 代码 + 手写 PE 头，产出能跑的 exe。
+// 只依赖 asm.pg / pe.pg，证明"不经过 gcc/ld 也能出二进制"。
+
+fn void main(){
+	var p = pe.pe_new()
+	var a = asm.asm_new(pe.IMAGE_BASE + pe.TEXT_RVA)
+
+	var iWrite = pe.pe_import(p, "WriteFile")
+	var iExit = pe.pe_import(p, "ExitProcess")
+	var iGetStd = pe.pe_import(p, "GetStdHandle")
+
+	// .data 里留 4 字节给 lpNumberOfBytesWritten
+	p.data = [0, 0, 0, 0]
+	var scratch = pe.IMAGE_BASE + pe.DATA_RVA
+
+	// 先算好字符串地址：代码长度 + 对齐到 16
+	var msg_off = 0x100
+	var msg_addr = pe.IMAGE_BASE + pe.TEXT_RVA + msg_off
+
+	// GetStdHandle(STD_OUTPUT_HANDLE = -11)
+	asm.push_i(a, -11)
+	asm.call_ea(a, pe.pe_iat_addr(p, iGetStd))
+	asm.mov_rr(a, asm.RDI, asm.RAX)           // edi = hStdOut
+
+	// WriteFile(h, msg, 3, &written, 0)  —— stdcall，参数从右往左压
+	asm.push_i(a, 0)                           // lpOverlapped
+	asm.mov_ri(a, asm.RAX, scratch)            // &written
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 3)                  // nBytes
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, msg_addr)           // lpBuffer
+	asm.push_r(a, asm.RAX)
+	asm.push_r(a, asm.RDI)                     // hFile
+	asm.call_ea(a, pe.pe_iat_addr(p, iWrite))
+
+	// ExitProcess(0)
+	asm.push_i(a, 0)
+	asm.call_ea(a, pe.pe_iat_addr(p, iExit))
+
+	// 代码之后补到 msg_off，再写 "hi\n"
+	while asm.asm_len(a) < msg_off {
+		asm.b8(a, 0)
+	}
+	asm.b8(a, 104)     // 'h'
+	asm.b8(a, 105)     // 'i'
+	asm.b8(a, 10)      // '\n'
+
+	asm.asm_finish(a)
+	p.text = a.buf
+
+	var bytes = pe.pe_build(p)
+	os.writeBytes("build\\hello_pe.exe", bytes)
+	os.print("wrote build\\hello_pe.exe  " + bytes.len().str() + " bytes (text=" + p.text.len().str() + ")")
+}

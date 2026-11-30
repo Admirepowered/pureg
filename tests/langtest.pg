@@ -1,0 +1,173 @@
+// ===================================================================
+// language test suite
+// 只输出 PASS/FAIL 行，退出码非 0 表示失败
+// ===================================================================
+
+var failures: int = 0
+
+fn void check(string name, bool cond){
+	if cond {
+		os.print("PASS " + name)
+	} else {
+		os.print("FAIL " + name)
+		failures = failures + 1
+	}
+}
+
+fn void checkInt(string name, int got, int want){
+	if got == want {
+		os.print("PASS " + name + " = " + want.str())
+	} else {
+		os.print("FAIL " + name + ": got " + got.str() + " want " + want.str())
+		failures = failures + 1
+	}
+}
+
+fn void checkStr(string name, string got, string want){
+	if got == want {
+		os.print("PASS " + name + " = " + want)
+	} else {
+		os.print("FAIL " + name + ": got '" + got + "' want '" + want + "'")
+		failures = failures + 1
+	}
+}
+
+fn int fib(int n){
+	if n < 2 { return n }
+	return fib(n - 1) + fib(n - 2)
+}
+
+struct Pair {
+	public int a
+	public int b
+}
+
+fn int sumPair(Pair p){
+	return p.a + p.b
+}
+
+fn int sumArr(int[:] xs){
+	var i = 0
+	var s = 0
+	while i < xs.len() {
+		s = s + xs[i]
+		i = i + 1
+	}
+	return s
+}
+
+struct Registry {
+	public string[:] names
+	public int[:] codes
+}
+
+fn void run(){
+	// --- 算术 ---
+	checkInt("add", 1 + 2 * 3, 7)
+	checkInt("sub", 10 - 4 - 3, 3)
+	checkInt("div", 17 / 5, 3)
+	checkInt("mod", 17 % 5, 2)
+	checkInt("prec", (1 + 2) * 3, 9)
+	checkInt("neg", -5 + 2, -3)
+	checkInt("unary-not", 0, 0)
+	check("bool-not", !false)
+	check("bool-and", true && true)
+	check("bool-or", false || true)
+	check("cmp", 3 < 4 && 4 <= 4 && 5 > 1 && 1 >= 1)
+	check("eq", 5 == 5 && 5 != 6)
+
+	// --- 浮点 ---
+	var f = 2.5
+	f = f * 4.0
+	check("float-mul", f == 10.0)
+	checkInt("float-to-int", f.int(), 10)
+	check("int-to-float", 3.float() == 3.0)
+
+	// --- 字符串 ---
+	var s = "PureG"
+	checkInt("str-len", s.len(), 5)
+	checkStr("str-upper", s.upper(), "PUREG")
+	checkStr("str-sub", s.sub(0, 4), "Pure")
+	checkStr("str-cat", s + "!", "PureG!")
+	checkStr("str-int-cat", "n=" + 42.str(), "n=42")
+	checkStr("str-replace", "a-b-c".replaceAll("-", "+"), "a+b+c")
+	checkStr("str-trim", "  pad  ".trim(), "pad")
+	check("str-starts", s.startsWith("Pur"))
+	check("str-contains", s.contains("reG"))
+	checkInt("str-index", s.indexOf("G"), 4)
+	checkStr("str-at", "abc".sub(1, 2), "b")
+	checkStr("str-toInt", "123".toInt().str(), "123")
+
+	// --- 控制流 ---
+	var i = 0
+	var acc = 0
+	while i < 10 {
+		i = i + 1
+		if i % 2 == 0 { continue }
+		if i > 7 { break }
+		acc = acc + i
+	}
+	checkInt("while+break+continue", acc, 16)
+
+	var x = 3
+	var label = ""
+	if x < 2 {
+		label = "small"
+	} else if x < 5 {
+		label = "medium"
+	} else {
+		label = "large"
+	}
+	checkStr("else-if", label, "medium")
+
+	// --- 递归 ---
+	checkInt("fib(10)", fib(10), 55)
+
+	// --- 结构体 ---
+	var p = Pair.new()
+	p.a = 3
+	p.b = 4
+	checkInt("struct-field", sumPair(p), 7)
+	var q = Pair(10, 20)
+	checkInt("struct-ctor", sumPair(q), 30)
+
+	// --- 数组 ---
+	var xs: int[:] = [5, 6, 7]
+	checkInt("arr-sum", sumArr(xs), 18)
+	checkInt("arr-index", xs[1], 6)
+	xs.push(8)
+	checkInt("arr-push", xs.len(), 4)
+	xs[0] = 1
+	checkInt("arr-set", xs[0] + sumArr(xs), 1 + 1 + 6 + 7 + 8)
+	xs.truncate(2)
+	checkInt("arr-truncate", xs.len(), 2)
+
+	var ss: string[:] = []
+	ss.push("a")
+	ss.push("b")
+	checkInt("arr-string", ss.len(), 2)
+	checkStr("arr-string-get", ss[1], "b")
+
+	// --- 嵌套数组（结构体里放数组） ---
+	var reg = Registry.new()
+	reg.names.push("alpha")
+	reg.names.push("beta")
+	reg.codes.push(11)
+	reg.codes.push(22)
+	checkInt("struct-array", reg.names.len() + reg.codes[1], 24)
+
+	// --- 字符串构建器 ---
+	var b = os.sb()
+	b.push("x=")
+	b.pushInt(7)
+	b.push(" f=")
+	b.pushFloat(1.5)
+	checkStr("sb", b.str(), "x=7 f=1.5")
+	checkInt("sb-len", b.len(), 9)
+
+	if failures > 0 {
+		os.print("--- " + failures.str() + " test(s) failed ---")
+		os.exit(1)
+	}
+	os.print("--- all tests passed ---")
+}

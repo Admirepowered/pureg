@@ -1,0 +1,90 @@
+// ===================================================================
+// lib/ntsys.pg — Win32 32 位系统调用层（int 0x2E）
+//
+// 原理
+// ----
+// 32 位 Windows 用户态 -> 内核的入口是 `int 0x2E`（以及 sysenter 快路径）。
+// 调用约定同 stdcall：参数从右往左压栈，由被调方 ret，edx 传 SSDT 服务号。
+//
+//   push arg3
+//   push arg2
+//   push arg1
+//   mov  edx, <SSDT 索引>
+//   int  0x2E
+//   ; eax = NTSTATUS
+//
+// SSDT 索引随 Windows 版本变化，索引对不上会调到别的服务上
+// （通常 STATUS_INVALID_INFO_CLASS 或直接蓝屏），所以：
+//   1) 优先走 kernel32 导入（稳定、官方支持）
+//   2) 本层只用于"不依赖 kernel32"的极简路径
+// ===================================================================
+
+import asm
+
+var STATUS_SUCCESS: int = 0
+
+// Windows 10/11 x86 的 SSDT 索引（实测值）
+var SSDT_NtTerminateProcess: int = 0x002A
+var SSDT_NtClose: int = 0x000C
+var SSDT_NtWriteFile: int = 0x00E9
+var SSDT_NtReadFile: int = 0x00E8
+var SSDT_NtAllocateVirtualMemory: int = 0x0015
+var SSDT_NtFreeVirtualMemory: int = 0x001B
+
+// 每个 Windows 版本的索引表
+struct SysTable {
+	public int svc_exit
+	public int svc_close
+	public int svc_write
+	public int svc_read
+	public int svc_alloc
+	public string label
+}
+
+fn SysTable sys_win10(){
+	var t = SysTable.new()
+	t.label = "Win10/11 x86"
+	t.svc_exit = 0x002A
+	t.svc_close = 0x000C
+	t.svc_write = 0x00E9
+	t.svc_read = 0x00E8
+	t.svc_alloc = 0x0015
+	return t
+}
+
+fn SysTable sys_win7(){
+	var t = SysTable.new()
+	t.label = "Win7 x86"
+	t.svc_exit = 0x0029
+	t.svc_close = 0x000C
+	t.svc_write = 0x00E1
+	t.svc_read = 0x00E0
+	t.svc_alloc = 0x0015
+	return t
+}
+
+// ------------------------------------------------------------------
+// 发射
+//
+// int 0x2E 的真实约定（KiIntSystemCall）与 sysenter 不同：
+//   eax = SSDT 服务号
+//   edx = 指向用户栈上参数数组的指针（即执行 int 之前的 esp）
+// 参数本身照 stdcall 从右往左压栈，内核从 [edx] 开始读。
+// 早期版本我错把 edx 也设成了服务号，导致内核把服务号当地址解引用
+// -> 0xC0000005。
+// ------------------------------------------------------------------
+fn void emit_int2e(Asm a, int ssdt_index){
+	asm.mov_rr(a, asm.RDX, asm.RSP)      // edx = &args
+	asm.mov_ri(a, asm.RAX, ssdt_index)   // eax = service number
+	asm.int_n(a, 0x2E)
+}
+
+// NtTerminateProcess(-1, code)
+fn void emit_exit(Asm a, int ssdt_index, int code){
+	asm.push_i(a, code)
+	asm.push_i(a, -1)
+	emit_int2e(a, ssdt_index)
+	var lbl = asm.asm_label(a)
+	asm.asm_bind(a, lbl)
+	asm.jmp_rel32(a, lbl, 0)
+}

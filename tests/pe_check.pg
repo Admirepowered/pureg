@@ -1,0 +1,72 @@
+import asm
+import pe
+
+// 我自己的 PE 结构自检：把生成的文件头解析一遍，暴露布局错误
+fn void main(){
+	var p = pe.pe_new()
+	pe.pe_import(p, "WriteFile")
+	pe.pe_import(p, "ExitProcess")
+	pe.pe_import(p, "GetStdHandle")
+
+	var a = asm.asm_new(pe.IMAGE_BASE + pe.TEXT_RVA)
+	asm.push_i(a, -11)
+	asm.call_ea(a, pe.pe_iat_addr(2))
+	asm.push_i(a, 0)
+	asm.mov_ri(a, asm.RAX, 0x403000)
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 3)
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 0x402200)
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 0xFFFFFFF5)
+	asm.push_r(a, asm.RAX)
+	asm.call_ea(a, pe.pe_iat_addr(0))
+	asm.push_i(a, 0)
+	asm.call_ea(a, pe.pe_iat_addr(1))
+	while asm.asm_len(a) < 0x200 { asm.b8(a, 0) }
+	asm.b8(a, 104)
+	asm.b8(a, 105)
+	asm.b8(a, 10)
+	while asm.asm_len(a) < 0x400 { asm.b8(a, 0) }
+	asm.asm_finish(a)
+	p.text = a.buf
+
+	var bytes = pe.pe_build(p)
+	os.print("size=" + bytes.len().str())
+
+	// 解析校验
+	os.print("MZ   = " + (bytes[0]).str() + "," + (bytes[1]).str())
+	var lfanew = bytes[0x3C] | (bytes[0x3D] << 8) | (bytes[0x3E] << 16) | (bytes[0x3F] << 24)
+	os.print("lfanew = 0x" + lfanew.str())
+	os.print("sig  = " + bytes[lfanew].str() + "," + bytes[lfanew + 1].str())
+	os.print("machine = 0x" + ((bytes[lfanew + 4] | (bytes[lfanew + 5] << 8))).str())
+	os.print("nsec = " + (bytes[lfanew + 6] | (bytes[lfanew + 7] << 8)).str())
+	os.print("optsz = " + (bytes[lfanew + 20] | (bytes[lfanew + 21] << 8)).str())
+	var opt = lfanew + 24
+	os.print("magic = 0x" + (bytes[opt] | (bytes[opt + 1] << 8)).str())
+	os.print("entry = 0x" + (bytes[opt + 16] | (bytes[opt + 17] << 8) | (bytes[opt + 18] << 16) | (bytes[opt + 19] << 24)).str())
+	os.print("imgbase = 0x" + (bytes[opt + 28] | (bytes[opt + 29] << 8) | (bytes[opt + 30] << 16) | (bytes[opt + 31] << 24)).str())
+	os.print("sizeimg = " + (bytes[opt + 56] | (bytes[opt + 57] << 8) | (bytes[opt + 58] << 16) | (bytes[opt + 59] << 24)).str())
+	os.print("sizehdr = " + (bytes[opt + 60] | (bytes[opt + 61] << 8) | (bytes[opt + 62] << 16) | (bytes[opt + 63] << 24)).str())
+	os.print("subsys = " + (bytes[opt + 68] | (bytes[opt + 69] << 8)).str())
+	var dd = opt + 96
+	os.print("imp.rva = 0x" + (bytes[dd + 8] | (bytes[dd + 9] << 8) | (bytes[dd + 10] << 16) | (bytes[dd + 11] << 24)).str())
+	os.print("imp.sz  = " + (bytes[dd + 12] | (bytes[dd + 13] << 8) | (bytes[dd + 14] << 16) | (bytes[dd + 15] << 24)).str())
+	var sec = opt + 0xE0
+	var k = 0
+	while k < 3 {
+		var s = sec + k * 40
+		var nm = ""
+		var j = 0
+		while j < 8 && bytes[s + j] != 0 {
+			nm = nm + os.str(bytes[s + j])
+			j = j + 1
+		}
+		os.print("sec " + nm + " vsize=" + (bytes[s + 8] | (bytes[s + 9] << 8) | (bytes[s + 10] << 16) | (bytes[s + 11] << 24)).str() +
+		         " rva=0x" + (bytes[s + 12] | (bytes[s + 13] << 8) | (bytes[s + 14] << 16) | (bytes[s + 15] << 24)).str() +
+		         " rawsz=" + (bytes[s + 16] | (bytes[s + 17] << 8) | (bytes[s + 18] << 16) | (bytes[s + 19] << 24)).str() +
+		         " rawptr=" + (bytes[s + 20] | (bytes[s + 21] << 8) | (bytes[s + 22] << 16) | (bytes[s + 23] << 24)).str())
+		k = k + 1
+	}
+	os.writeBytes("build\\hello_pe2.exe", bytes)
+}

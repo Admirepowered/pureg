@@ -1,0 +1,35 @@
+public fn int add(int a,int b){
+	let s=a
+	let m=b
+	return s+m
+}
+
+public fn int sub(int a,int b){
+	let s=a
+	let m=b
+	return s-m
+}
+
+public fn int fact(int n){
+	var acc = 1
+	var i = 1
+	while i <= n {
+		acc = acc * i
+		i = i + 1
+	}
+	return acc
+}
+
+public fn float describe(int a, float b){
+	var r = b
+	r = r + a.float()
+	return r
+}
+
+public fn string wrap(string s){
+	return "[" + s + "]"
+}
+
+public fn string int2str(int v){
+	return v.str()
+}

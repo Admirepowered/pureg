@@ -1,0 +1,164 @@
+// ===================================================================
+// lib/x86.pg — x86-32 后端：PureG AST -> 机器码
+//
+// 代码生成约定（cdecl 风格，栈传递参数）：
+//   - 调用方压参：最后一次在后，清理用 add esp, N
+//   - 返回值在 eax
+//   - 局部变量都在栈帧内，ebp 为帧指针
+//   - 表达式求值结果在 eax；二元运算用栈暂存左操作数
+//
+// 栈帧布局（从 ebp 向下）：
+//   [ebp+8 ..]   传入参数
+//   [ebp+4]      返回地址
+//   [ebp+0]      旧 ebp
+//   [ebp-4 ..]   局部变量槽，每个 4 字节
+//
+// 只支持 int / bool / string 的前两类在寄存器里；
+// string 是指向 .data/.text 里常量或堆上的 4 字节指针。
+// ===================================================================
+
+import asm
+import pe
+import rt
+
+// 局部变量的槽位
+struct Slot {
+	public string name
+	public int off        // 相对 ebp 的负偏移
+	public string ty      // "int" / "bool" / "string"
+}
+
+struct SlotList {
+	public Slot[:] items
+}
+
+// 每个函数一个生成上下文
+struct FnCtx {
+	public Asm a
+	public SlotList slots
+	public int next_off   // 下一个可用槽位（负值递增）
+	public string ret_ty
+	public int loop_start
+	public int loop_end
+	public bool in_main
+}
+
+struct ConstPool {
+	public int[:] bytes      // 只读数据字节
+	public int base_off      // 在 .text 里的起始偏移（由调用方填）
+}
+
+fn FnCtx fctx_new(Asm a){
+	var c = FnCtx.new()
+	c.a = a
+	c.next_off = 4          // ebp-4 是第一个局部槽
+	c.ret_ty = "void"
+	c.loop_start = -1
+	c.loop_end = -1
+	return c
+}
+
+fn int slot_add(FnCtx c, string name, string ty){
+	var s = Slot.new()
+	s.name = name
+	s.ty = ty
+	s.off = 0 - c.next_off
+	c.slots.items.push(s)
+	c.next_off = c.next_off + 4
+	return s.off
+}
+
+fn int slot_find(FnCtx c, string name){
+	var i = c.slots.items.len() - 1
+	while i >= 0 {
+		if c.slots.items[i].name == name { return c.slots.items[i].off }
+		i = i - 1
+	}
+	return 0x7FFFFFFF       // 找不到
+}
+
+fn bool slot_exists(FnCtx c, string name){
+	var i = c.slots.items.len() - 1
+	while i >= 0 {
+		if c.slots.items[i].name == name { return true }
+		i = i - 1
+	}
+	return false
+}
+
+// ------------------------------------------------------------------
+// 表达式求值 -> eax
+// ------------------------------------------------------------------
+// 二元运算：左值压栈，右值算出后弹回 ecx 再运算
+fn void gen_binop(FnCtx c, string op){
+	var a = c.a
+	asm.pop_r(a, asm.RCX)          // ecx = 左操作数
+	if op == "+" {
+		asm.add_rr(a, asm.RAX, asm.RCX)
+	}
+	if op == "-" {
+		asm.mov_rr(a, asm.RDX, asm.RAX)
+		asm.mov_rr(a, asm.RAX, asm.RCX)
+		asm.sub_rr(a, asm.RAX, asm.RDX)
+	}
+	if op == "*" {
+		asm.imul_rr(a, asm.RAX, asm.RCX)
+	}
+	if op == "/" {
+		// ecx = 左, eax = 右。idiv 用 edx:eax，所以：
+		// 除数先挪到 ebx，被除数从 ecx 挪到 eax，再 cdq
+		asm.mov_rr(a, asm.RBX, asm.RAX)   // ebx = 除数
+		asm.mov_rr(a, asm.RAX, asm.RCX)   // eax = 被除数
+		asm.cdq(a)                        // edx:eax = 符号扩展
+		asm.idiv(a, asm.RBX)
+	}
+	if op == "%" {
+		asm.mov_rr(a, asm.RBX, asm.RAX)
+		asm.mov_rr(a, asm.RAX, asm.RCX)
+		asm.cdq(a)
+		asm.idiv(a, asm.RBX)
+		asm.mov_rr(a, asm.RAX, asm.RDX)   // 余数在 edx
+	}
+	if op == "&" {
+		asm.and_rr(a, asm.RAX, asm.RCX)
+	}
+	if op == "|" {
+		asm.or_rr(a, asm.RAX, asm.RCX)
+	}
+	if op == "^" {
+		asm.xor_rr(a, asm.RAX, asm.RCX)
+	}
+	if op == "<<" {
+		asm.mov_rr(a, asm.RDX, asm.RAX)
+		asm.mov_rr(a, asm.RAX, asm.RCX)
+		asm.mov_rr(a, asm.RCX, asm.RDX)
+		asm.shl_cl(a, asm.RAX)
+	}
+	if op == ">>" {
+		asm.mov_rr(a, asm.RDX, asm.RAX)
+		asm.mov_rr(a, asm.RAX, asm.RCX)
+		asm.mov_rr(a, asm.RCX, asm.RDX)
+		asm.sar_cl(a, asm.RAX)
+	}
+}
+
+// 比较：ecx = 左, eax = 右；生成 setcc al 然后 movzx
+fn void gen_cmp(FnCtx c, string op){
+	var a = c.a
+	asm.pop_r(a, asm.RCX)
+	asm.cmp_rr(a, asm.RCX, asm.RAX)   // 比较 左 vs 右
+	var cc = asm.CC_E
+	if op == "==" { cc = asm.CC_E }
+	if op == "!=" { cc = asm.CC_NE }
+	if op == "<" { cc = asm.CC_L }
+	if op == "<=" { cc = asm.CC_LE }
+	if op == ">" { cc = asm.CC_G }
+	if op == ">=" { cc = asm.CC_GE }
+	// setcc al ; movzx eax, al
+	asm.b8(a, 0x0F)
+	asm.b8(a, 0x90 + cc)
+	asm.b8(a, 0xC0)                    // modrm for al
+	asm.b8(a, 0x0F)
+	asm.b8(a, 0xB6)
+	asm.b8(a, 0xC0)                    // movzx eax, al
+}

@@ -1,0 +1,26 @@
+fn int fib(int n){
+	if n < 2 { return n }
+	return fib(n - 1) + fib(n - 2)
+}
+
+fn int sumTo(int n){
+	var i = 1
+	var s = 0
+	while i <= n {
+		s = s + i
+		i = i + 1
+	}
+	return s
+}
+
+fn void main(){
+	os.print("fib(10) =")
+	os.printInt(fib(10))
+	os.print("sum(1..10) =")
+	os.printInt(sumTo(10))
+	var i = 0
+	while i < 3 {
+		os.printInt(i * 100)
+		i = i + 1
+	}
+}

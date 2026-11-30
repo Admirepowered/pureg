@@ -1,0 +1,4 @@
+fn void main(){
+	os.print("Hello from PureG")
+	os.printInt(42)
+}

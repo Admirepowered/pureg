@@ -1,0 +1,552 @@
+// ===================================================================
+// lib/asm.pg — x86-32 机器码编码器
+//
+// 不依赖任何汇编器：直接往字节缓冲里写 opcode。
+// 设计给编译器后端用，所以只保留能覆盖 PureG 目标代码的部分：
+//   - 32 位寄存器、内存操作数（[reg+disp] / [disp]）
+//   - 立即数、标签引用（前向引用靠回填）
+//   - 条件跳转、call、ret、push/pop、mov/lea/add/sub/cmp/test/and/xor
+//
+// 标签机制：
+//   asm.label()        定义当前偏移处的标签，返回 id
+//   asm.jmp(id)        前向/后向跳转，自动回填
+//   asm.call(id)       同理
+// 所有修复在 asm.finish() 里统一做。
+// ===================================================================
+
+// 寄存器编码
+var RAX: int = 0
+var RCX: int = 1
+var RDX: int = 2
+var RBX: int = 3
+var RSP: int = 4
+var RBP: int = 5
+var RSI: int = 6
+var RDI: int = 7
+
+// 条件码（jcc 的第二字节低 4 位）
+var CC_O: int = 0
+var CC_NO: int = 1
+var CC_B: int = 2
+var CC_AE: int = 3
+var CC_E: int = 4
+var CC_NE: int = 5
+var CC_BE: int = 6
+var CC_A: int = 7
+var CC_S: int = 8
+var CC_NS: int = 9
+var CC_P: int = 10
+var CC_NP: int = 11
+var CC_L: int = 12
+var CC_GE: int = 13
+var CC_LE: int = 14
+var CC_G: int = 15
+
+// 标签表
+struct Fixup {
+	public int at          // 待回填的 4 字节位移所在偏移
+	public int label       // 目标标签 id
+	public int addend      // 追加偏移（相对标签）
+	public bool relative   // true: 相对修正（jmp/call），false: 绝对地址
+}
+
+struct FixupList {
+	public Fixup[:] items
+}
+
+struct LabelSlot {
+	public int offset      // -1 表示还没定义
+	public bool defined
+}
+
+struct LabelList {
+	public LabelSlot[:] items
+}
+
+struct Asm {
+	public int[:] buf
+	public FixupList fixups
+	public LabelList labels
+	public int base         // 这段代码最终被加载到的虚拟地址
+	public AsmList subs     // 保留：多节拼接
+}
+
+struct AsmList {
+	public Asm[:] items
+}
+
+fn Asm asm_new(int base){
+	var a = Asm.new()
+	a.base = base
+	return a
+}
+
+fn int asm_len(Asm a){
+	return a.buf.len()
+}
+
+// ------------------------------------------------------------------
+// 原始字节
+// ------------------------------------------------------------------
+fn void b8(Asm a, int v){
+	a.buf.push(v & 0xFF)
+}
+
+fn void b16(Asm a, int v){
+	a.buf.push(v & 0xFF)
+	a.buf.push((v >> 8) & 0xFF)
+}
+
+fn void b32(Asm a, int v){
+	a.buf.push(v & 0xFF)
+	a.buf.push((v >> 8) & 0xFF)
+	a.buf.push((v >> 16) & 0xFF)
+	a.buf.push((v >> 24) & 0xFF)
+}
+
+fn void bytes(Asm a, int[:] xs){
+	var i = 0
+	while i < xs.len() {
+		a.buf.push(xs[i] & 0xFF)
+		i = i + 1
+	}
+}
+
+// 去掉 ELF/PE 高位，把有符号数当 32 位看
+fn int u32(int v){
+	return v & 0xFFFFFFFF
+}
+
+// ------------------------------------------------------------------
+// 标签
+// ------------------------------------------------------------------
+fn int asm_label(Asm a){
+	var s = LabelSlot.new()
+	s.defined = false
+	s.offset = -1
+	a.labels.items.push(s)
+	return a.labels.items.len() - 1
+}
+
+fn void asm_bind(Asm a, int id){
+	a.labels.items[id].offset = a.buf.len()
+	a.labels.items[id].defined = true
+}
+
+fn void add_fixup(Asm a, int label, int addend, bool relative){
+	var f = Fixup.new()
+	f.at = a.buf.len()
+	f.label = label
+	f.addend = addend
+	f.relative = relative
+	a.fixups.items.push(f)
+	b32(a, 0)
+}
+
+// ------------------------------------------------------------------
+// 指令
+// ------------------------------------------------------------------
+
+// mov r32, imm32
+fn void mov_ri(Asm a, int reg, int imm){
+	b8(a, 0xB8 + reg)
+	b32(a, imm)
+}
+
+// mov r32, r32
+fn void mov_rr(Asm a, int dst, int src){
+	if dst == src { return }
+	b8(a, 0x89)
+	b8(a, 0xC0 + (src << 3) + dst)
+}
+
+// mov r32, [base + disp]
+fn void mov_rm(Asm a, int dst, int base, int disp){
+	b8(a, 0x8B)
+	modrm_mem(a, dst, base, disp)
+}
+
+// mov [base + disp], r32
+fn void mov_mr(Asm a, int base, int disp, int src){
+	b8(a, 0x89)
+	modrm_mem(a, src, base, disp)
+}
+
+// mov [disp], r32  (绝对寻址，用于全局变量)
+fn void mov_ma(Asm a, int disp, int src){
+	b8(a, 0x89)
+	b8(a, 0x05 + (src << 3))
+	b32(a, disp)
+}
+
+// mov r32, [disp]
+fn void mov_ra(Asm a, int dst, int disp){
+	b8(a, 0x8B)
+	b8(a, 0x05 + (dst << 3))
+	b32(a, disp)
+}
+
+// mov byte [base+disp], r8   (0x88 /r)
+fn void mov_br(Asm a, int base, int disp, int src){
+	b8(a, 0x88)
+	modrm_mem(a, src, base, disp)
+}
+
+// mov byte [base+disp], imm8
+fn void mov_bmi(Asm a, int base, int disp, int imm){
+	b8(a, 0xC6)
+	modrm_mem(a, 0, base, disp)
+	b8(a, imm)
+}
+
+// mov dword [base+disp], imm32
+fn void mov_mi(Asm a, int base, int disp, int imm){
+	b8(a, 0xC7)
+	modrm_mem(a, 0, base, disp)
+	b32(a, imm)
+}
+
+fn void modrm_mem(Asm a, int reg, int base, int disp){
+	// [ebp] 必须用 disp8=0 形式
+	if disp == 0 && base != RBP {
+		if base == RSP {
+			b8(a, (reg << 3) + 0x04)
+			b8(a, 0x24)
+		} else {
+			b8(a, (reg << 3) + base)
+		}
+		return
+	}
+	if disp >= -128 && disp <= 127 {
+		b8(a, 0x40 + (reg << 3) + base)
+		b8(a, disp & 0xFF)
+		return
+	}
+	b8(a, 0x80 + (reg << 3) + base)
+	b32(a, disp)
+}
+
+// lea r32, [base + disp]
+fn void lea(Asm a, int dst, int base, int disp){
+	b8(a, 0x8D)
+	modrm_mem(a, dst, base, disp)
+}
+
+// lea r32, [disp]
+fn void lea_abs(Asm a, int dst, int disp){
+	b8(a, 0x8D)
+	b8(a, 0x05 + (dst << 3))
+	b32(a, disp)
+}
+
+// lea r32, [label]
+fn void lea_label(Asm a, int dst, int label, int addend){
+	b8(a, 0x8D)
+	b8(a, 0x05 + (dst << 3))
+	add_fixup(a, label, addend, false)
+}
+
+// add/sub/cmp/and/or/xor r32, r32
+fn void alu_rr(Asm a, int opbase, int dst, int src){
+	b8(a, opbase + 1)          // 0x01 add, 0x29 sub, 0x39 cmp, ...
+	b8(a, 0xC0 + (src << 3) + dst)
+}
+
+fn void add_rr(Asm a, int d, int s){
+	alu_rr(a, 0x00, d, s)
+}
+fn void or_rr(Asm a, int d, int s){
+	alu_rr(a, 0x08, d, s)
+}
+fn void and_rr(Asm a, int d, int s){
+	alu_rr(a, 0x20, d, s)
+}
+fn void sub_rr(Asm a, int d, int s){
+	alu_rr(a, 0x28, d, s)
+}
+fn void xor_rr(Asm a, int d, int s){
+	alu_rr(a, 0x30, d, s)
+}
+fn void cmp_rr(Asm a, int d, int s){
+	alu_rr(a, 0x38, d, s)
+}
+fn void test_rr(Asm a, int d, int s){
+	alu_rr(a, 0x84, d, s)
+}
+
+// add/sub/cmp r32, imm32  (用 0x81 /0 或 /5 或 /7 形式)
+fn void add_ri(Asm a, int reg, int imm){
+	if imm >= -128 && imm <= 127 {
+		b8(a, 0x83)
+		b8(a, 0xC0 + reg)
+		b8(a, imm)
+		return
+	}
+	b8(a, 0x81)
+	b8(a, 0xC0 + reg)
+	b32(a, imm)
+}
+
+fn void sub_ri(Asm a, int reg, int imm){
+	add_ri(a, reg, -imm)
+}
+
+fn void cmp_ri(Asm a, int reg, int imm){
+	if imm >= -128 && imm <= 127 {
+		b8(a, 0x83)
+		b8(a, 0xF8 + reg)
+		b8(a, imm)
+		return
+	}
+	b8(a, 0x81)
+	b8(a, 0xF8 + reg)
+	b32(a, imm)
+}
+
+// and r32, imm32
+fn void and_ri(Asm a, int reg, int imm){
+	if imm >= -128 && imm <= 127 {
+		b8(a, 0x83)
+		b8(a, 0xE0 + reg)
+		b8(a, imm)
+		return
+	}
+	b8(a, 0x81)
+	b8(a, 0xE0 + reg)
+	b32(a, imm)
+}
+
+// imul r32, r32
+fn void imul_rr(Asm a, int dst, int src){
+	b8(a, 0x0F)
+	b8(a, 0xAF)
+	b8(a, 0xC0 + (dst << 3) + src)
+}
+
+// idiv r32  (eax:edx 被除数)
+fn void idiv(Asm a, int reg){
+	b8(a, 0xF7)
+	b8(a, 0xF8 + reg)
+}
+
+fn void cdq(Asm a){
+	b8(a, 0x99)
+}
+
+// 移位：shl/shr/sar r32, imm8
+fn void shl_ri(Asm a, int reg, int n){
+	b8(a, 0xC1)
+	b8(a, 0xE0 + reg)
+	b8(a, n)
+}
+fn void shr_ri(Asm a, int reg, int n){
+	b8(a, 0xC1)
+	b8(a, 0xE8 + reg)
+	b8(a, n)
+}
+fn void sar_ri(Asm a, int reg, int n){
+	b8(a, 0xC1)
+	b8(a, 0xF8 + reg)
+	b8(a, n)
+}
+
+// 移位 r32, cl
+fn void shl_cl(Asm a, int reg){
+	b8(a, 0xD3)
+	b8(a, 0xE0 + reg)
+}
+fn void shr_cl(Asm a, int reg){
+	b8(a, 0xD3)
+	b8(a, 0xE8 + reg)
+}
+fn void sar_cl(Asm a, int reg){
+	b8(a, 0xD3)
+	b8(a, 0xF8 + reg)
+}
+
+// neg/not/inc/dec
+fn void neg_r(Asm a, int r){
+	b8(a, 0xF7)
+	b8(a, 0xD8 + r)
+}
+fn void not_r(Asm a, int r){
+	b8(a, 0xF7)
+	b8(a, 0xD0 + r)
+}
+fn void inc_r(Asm a, int r){
+	b8(a, 0x40 + r)
+}
+fn void dec_r(Asm a, int r){
+	b8(a, 0x48 + r)
+}
+
+// push/pop
+fn void push_r(Asm a, int r){
+	b8(a, 0x50 + r)
+}
+fn void pop_r(Asm a, int r){
+	b8(a, 0x58 + r)
+}
+fn void push_i(Asm a, int imm){
+	if imm >= -128 && imm <= 127 {
+		b8(a, 0x6A)
+		b8(a, imm)
+		return
+	}
+	b8(a, 0x68)
+	b32(a, imm)
+}
+
+// ret
+fn void ret(Asm a){
+	b8(a, 0xC3)
+}
+fn void ret_i(Asm a, int n){
+	b8(a, 0xC2)
+	b16(a, n)
+}
+
+// nop
+fn void nop(Asm a){
+	b8(a, 0x90)
+}
+
+// int imm8 (syscall 用)
+fn void int_n(Asm a, int n){
+	b8(a, 0xCD)
+	b8(a, n)
+}
+
+// sysenter（Win32 快速系统调用）
+fn void sysenter(Asm a){
+	b8(a, 0x0F)
+	b8(a, 0x34)
+}
+
+// ------------------------------------------------------------------
+// 跳转
+// ------------------------------------------------------------------
+fn void jmp_rel32(Asm a, int label, int addend){
+	b8(a, 0xE9)
+	add_fixup(a, label, addend, true)
+}
+
+fn void jmp_abs(Asm a, int label, int addend){
+	b8(a, 0xFF)
+	b8(a, 0x25)
+	add_fixup(a, label, addend, false)
+}
+
+fn void call_rel32(Asm a, int label, int addend){
+	b8(a, 0xE8)
+	add_fixup(a, label, addend, true)
+}
+
+fn void call_r(Asm a, int reg){
+	b8(a, 0xFF)
+	b8(a, 0xD0 + reg)
+}
+
+// jcc rel32
+fn void jcc(Asm a, int cc, int label, int addend){
+	b8(a, 0x0F)
+	b8(a, 0x80 + cc)
+	add_fixup(a, label, addend, true)
+}
+
+// call [disp] —— 调用导入表里的函数
+fn void call_abs(Asm a, int label, int addend){
+	b8(a, 0xFF)
+	b8(a, 0x15)
+	add_fixup(a, label, addend, false)
+}
+
+// 已知绝对地址的变体（模块基址固定、无重定位时直接用）
+fn void call_ea(Asm a, int addr){
+	b8(a, 0xFF)
+	b8(a, 0x15)
+	b32(a, addr)
+}
+
+fn void mov_r_ea(Asm a, int dst, int addr){
+	b8(a, 0x8B)
+	b8(a, 0x05 + (dst << 3))
+	b32(a, addr)
+}
+
+fn void mov_ea_r(Asm a, int addr, int src){
+	b8(a, 0x89)
+	b8(a, 0x05 + (src << 3))
+	b32(a, addr)
+}
+
+fn void lea_ea(Asm a, int dst, int addr){
+	b8(a, 0x8D)
+	b8(a, 0x05 + (dst << 3))
+	b32(a, addr)
+}
+
+// mov byte [disp], imm8
+fn void mov_bai(Asm a, int addr, int imm){
+	b8(a, 0xC6)
+	b8(a, 0x05)
+	b32(a, addr)
+	b8(a, imm)
+}
+
+// mov r32, [label] —— 从导入表取函数地址
+fn void mov_r_abs(Asm a, int dst, int label, int addend){
+	b8(a, 0x8B)
+	b8(a, 0x05 + (dst << 3))
+	add_fixup(a, label, addend, false)
+}
+
+// push imm (4 字节总是)
+fn void push_imm32(Asm a, int imm){
+	b8(a, 0x68)
+	b32(a, imm)
+}
+
+// ------------------------------------------------------------------
+// 收尾：所有 fixup 回填
+// ------------------------------------------------------------------
+fn int label_addr(Asm a, int id){
+	if !a.labels.items[id].defined {
+		os.eprint("asm: label " + id.str() + " used but never defined")
+		os.exit(1)
+	}
+	return a.base + a.labels.items[id].offset
+}
+
+fn void asm_finish(Asm a){
+	var i = 0
+	while i < a.fixups.items.len() {
+		var f = a.fixups.items[i]
+		var v = 0
+		if f.label >= 0 {
+			var target = label_addr(a, f.label) + f.addend
+			if f.relative {
+				// 相对位移 = 目标 - (fixup 之后的下一条指令地址)
+				v = target - (a.base + f.at + 4)
+			} else {
+				v = target
+			}
+		} else {
+			// label < 0：f.addend 就是已知绝对地址
+			v = f.addend
+		}
+		a.buf[f.at] = v & 0xFF
+		a.buf[f.at + 1] = (v >> 8) & 0xFF
+		a.buf[f.at + 2] = (v >> 16) & 0xFF
+		a.buf[f.at + 3] = (v >> 24) & 0xFF
+		i = i + 1
+	}
+}
+
+
+// 绝对地址支持：label 传 -1 时 addend 即绝对地址
+fn void im_call_ea(Asm a, int addr){
+	b8(a, 0xFF)
+	b8(a, 0x15)
+	b32(a, addr)
+}

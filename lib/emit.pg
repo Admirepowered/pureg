@@ -1,0 +1,533 @@
+// ===================================================================
+// lib/emit.pg — AST -> x86-32 机器码（第一个可工作的子集）
+//
+// 对外只暴露 emit.build(entry)：加载模块、生成整份 PE 字节。
+//
+// 支持子集：
+//   fn int/void/string/bool；参数、局部 let/var、赋值
+//   if/else、while、break、continue、return
+//   二元 + - * / % & | ^ << >> 与比较 == != < <= > >=
+//   一元 ! -
+//   调用：同模块、跨模块 mod.fn、内建 os.print / os.printInt / os.exit
+//
+// 约定：所有值 4 字节，放在 eax。函数用 cdecl（调用方清栈）。
+// ===================================================================
+
+import asm
+import pe
+import rt
+import x86
+import pgc
+
+struct Ctx {
+	public Asm a
+	public PeImage img
+	public RtImports rti
+	public FnCtx cur
+	public int[:] pool          // .text 末尾的只读数据
+	public int pool_base        // pool 在 .text 内的起始偏移
+	public bool pool_known
+	public string cur_mod_of
+	public StringPool str_texts
+	public int[:] str_offs
+}
+
+struct StringPool {
+	public string[:] items
+}
+
+fn Ctx ctx_new(Asm a, PeImage p, RtImports r){
+	var c = Ctx.new()
+	c.a = a
+	c.img = p
+	c.rti = r
+	c.pool_base = 0
+	c.pool_known = false
+	c.str_texts = StringPool.new()
+	return c
+}
+
+// 字符串常量池放在 .text 最前面：地址在生成代码时即可确定。
+// 同一字符串只存一份（查 str_offs 表），保证 collect 与 gen 两趟拿到同一地址。
+fn int ctx_str(Ctx c, string s){
+	var k = 0
+	while k < c.str_texts.items.len() {
+		if c.str_texts.items[k] == s {
+			return pe.IMAGE_BASE + pe.TEXT_RVA + c.str_offs[k]
+		}
+		k = k + 1
+	}
+	var off = c.pool.len()
+	var i = 0
+	while i < s.len() {
+		c.pool.push(s.at(i) & 0xFF)
+		i = i + 1
+	}
+	c.pool.push(0)
+	c.str_texts.items.push(s)
+	c.str_offs.push(off)
+	return pe.IMAGE_BASE + pe.TEXT_RVA + off
+}
+
+// ------------------------------------------------------------------
+// 函数名 -> 代码标签（由驱动预扫描建立）
+// ------------------------------------------------------------------
+struct FnEntry {
+	public string mod
+	public string name
+	public int label
+}
+
+struct FnTable {
+	public FnEntry[:] items
+}
+
+fn void fnt_add(FnTable t, string mod, string name){
+	var e = FnEntry.new()
+	e.mod = mod
+	e.name = name
+	e.label = -1
+	t.items.push(e)
+}
+
+fn int fnt_label(FnTable t, string mod, string name){
+	var i = 0
+	while i < t.items.len() {
+		if t.items[i].mod == mod && t.items[i].name == name { return t.items[i].label }
+		i = i + 1
+	}
+	return -1
+}
+
+fn void fnt_bind(FnTable t, string mod, string name, int lbl){
+	var i = 0
+	while i < t.items.len() {
+		if t.items[i].mod == mod && t.items[i].name == name {
+			t.items[i].label = lbl
+			return
+		}
+		i = i + 1
+	}
+}
+
+// ------------------------------------------------------------------
+// 表达式
+// ------------------------------------------------------------------
+
+fn void gen_bin(Ctx c, FnTable ft, pgc.Node e){
+	var a = c.a
+	var op = e.sval
+	gen_expr(c, ft, pgc.kid(e, 0))
+	asm.push_r(a, asm.RAX)
+	gen_expr(c, ft, pgc.kid(e, 1))
+	if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+		x86.gen_cmp(c.cur, op)
+		return
+	}
+	x86.gen_binop(c.cur, op)
+}
+
+fn void gen_un(Ctx c, FnTable ft, pgc.Node e){
+	var a = c.a
+	gen_expr(c, ft, pgc.kid(e, 0))
+	if e.sval == "!" {
+		var is_zero = asm.asm_label(a)
+		var done = asm.asm_label(a)
+		asm.test_rr(a, asm.RAX, asm.RAX)
+		asm.jcc(a, asm.CC_E, is_zero, 0)
+		asm.mov_ri(a, asm.RAX, 0)
+		asm.jmp_rel32(a, done, 0)
+		asm.asm_bind(a, is_zero)
+		asm.mov_ri(a, asm.RAX, 1)
+		asm.asm_bind(a, done)
+		return
+	}
+	asm.neg_r(a, asm.RAX)
+}
+
+fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
+	var a = c.a
+	var callee = pgc.kid(e, 0)
+	var argc = pgc.nkids(e) - 1
+
+	// 内建 os.*
+	if callee.kind == pgc.N_FIELDACC {
+		var base = pgc.kid(callee, 0)
+		if base.kind == pgc.N_IDENT && base.sval == "os" && !x86.slot_exists(c.cur, "os") {
+			var m = callee.sval
+			if m == "printInt" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				rt.rt_emit_print_int(a, c.img, c.rti)
+				return
+			}
+			if m == "print" {
+				var arg = pgc.kid(e, 1)
+				if arg.kind == pgc.N_STR {
+					asm.mov_ri(a, asm.RAX, ctx_str(c, arg.sval))
+					asm.mov_ri(a, asm.RBX, arg.sval.len())
+					rt.rt_emit_print(a, c.img, c.rti)
+					return
+				}
+				gen_expr(c, ft, arg)
+				rt.rt_emit_print_int(a, c.img, c.rti)
+				return
+			}
+			if m == "exit" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				rt.rt_emit_exit(a, c.img, c.rti)
+				return
+			}
+			if m == "printChar" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)
+				asm.mov_rr(a, asm.RAX, asm.RSP)
+				asm.mov_ri(a, asm.RBX, 1)
+				rt.rt_emit_print(a, c.img, c.rti)
+				asm.add_ri(a, asm.RSP, 4)
+				return
+			}
+		}
+	}
+
+	// 用户函数
+	var mod = c.cur_mod_of
+	var name = callee.sval
+	if callee.kind == pgc.N_FIELDACC {
+		mod = pgc.kid(callee, 0).sval
+	}
+	var lbl = fnt_label(ft, mod, name)
+	if lbl < 0 { lbl = fnt_label(ft, c.cur_mod_of, name) }
+	if lbl < 0 {
+		// 找不到：当 0
+		asm.mov_ri(a, asm.RAX, 0)
+		return
+	}
+
+	// cdecl：参数从右往左压，即先压最后一个
+	var i = argc
+	while i >= 1 {
+		gen_expr(c, ft, pgc.kid(e, i))
+		asm.push_r(a, asm.RAX)
+		i = i - 1
+	}
+	asm.call_rel32(a, lbl, 0)
+	if argc > 0 { asm.add_ri(a, asm.RSP, argc * 4) }
+}
+
+fn void gen_expr(Ctx c, FnTable ft, pgc.Node e){
+	var a = c.a
+	if e.kind == pgc.N_INT {
+		asm.mov_ri(a, asm.RAX, e.ival)
+		return
+	}
+	if e.kind == pgc.N_BOOL {
+		asm.mov_ri(a, asm.RAX, e.ival)
+		return
+	}
+	if e.kind == pgc.N_STR {
+		asm.mov_ri(a, asm.RAX, ctx_str(c, e.sval))
+		return
+	}
+	if e.kind == pgc.N_IDENT {
+		var off = x86.slot_find(c.cur, e.sval)
+		if off == 0x7FFFFFFF {
+			asm.mov_ri(a, asm.RAX, 0)
+		} else {
+			asm.mov_rm(a, asm.RAX, asm.RBP, off)
+		}
+		return
+	}
+	if e.kind == pgc.N_BIN {
+		gen_bin(c, ft, e)
+		return
+	}
+	if e.kind == pgc.N_UN {
+		gen_un(c, ft, e)
+		return
+	}
+	if e.kind == pgc.N_CALL {
+		gen_call(c, ft, e)
+		return
+	}
+	asm.mov_ri(a, asm.RAX, 0)
+}
+
+// ------------------------------------------------------------------
+// 语句
+// ------------------------------------------------------------------
+fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
+	var a = c.a
+	if s.kind == pgc.N_LET {
+		var off = x86.slot_add(c.cur, s.sval, s.tname)
+		if pgc.nkids(s) > 0 {
+			gen_expr(c, ft, pgc.kid(s, 0))
+		} else {
+			asm.mov_ri(a, asm.RAX, 0)
+		}
+		asm.mov_mr(a, asm.RBP, off, asm.RAX)
+		return
+	}
+	if s.kind == pgc.N_ASSIGN {
+		var lhs = pgc.kid(s, 0)
+		gen_expr(c, ft, pgc.kid(s, 1))
+		if lhs.kind == pgc.N_IDENT {
+			var off = x86.slot_find(c.cur, lhs.sval)
+			if off != 0x7FFFFFFF {
+				asm.mov_mr(a, asm.RBP, off, asm.RAX)
+			}
+		}
+		return
+	}
+	if s.kind == pgc.N_EXPRSTMT {
+		gen_expr(c, ft, pgc.kid(s, 0))
+		return
+	}
+	if s.kind == pgc.N_IF {
+		var els = asm.asm_label(a)
+		gen_expr(c, ft, pgc.kid(s, 0))
+		asm.test_rr(a, asm.RAX, asm.RAX)
+		asm.jcc(a, asm.CC_E, els, 0)
+		gen_block(c, ft, pgc.kid(s, 1))
+		if pgc.nkids(s) > 2 {
+			var done = asm.asm_label(a)
+			asm.jmp_rel32(a, done, 0)
+			asm.asm_bind(a, els)
+			var e2 = pgc.kid(s, 2)
+			if e2.kind == pgc.N_IF {
+				gen_stmt(c, ft, e2)
+			} else {
+				gen_block(c, ft, e2)
+			}
+			asm.asm_bind(a, done)
+			return
+		}
+		asm.asm_bind(a, els)
+		return
+	}
+	if s.kind == pgc.N_WHILE {
+		var top = asm.asm_label(a)
+		var done = asm.asm_label(a)
+		asm.asm_bind(a, top)
+		gen_expr(c, ft, pgc.kid(s, 0))
+		asm.test_rr(a, asm.RAX, asm.RAX)
+		asm.jcc(a, asm.CC_E, done, 0)
+		var sv = c.cur.loop_start
+		var se = c.cur.loop_end
+		c.cur.loop_start = top
+		c.cur.loop_end = done
+		gen_block(c, ft, pgc.kid(s, 1))
+		c.cur.loop_start = sv
+		c.cur.loop_end = se
+		asm.jmp_rel32(a, top, 0)
+		asm.asm_bind(a, done)
+		return
+	}
+	if s.kind == pgc.N_BREAK {
+		if c.cur.loop_end >= 0 { asm.jmp_rel32(a, c.cur.loop_end, 0) }
+		return
+	}
+	if s.kind == pgc.N_CONTINUE {
+		if c.cur.loop_start >= 0 { asm.jmp_rel32(a, c.cur.loop_start, 0) }
+		return
+	}
+	if s.kind == pgc.N_RET {
+		if pgc.nkids(s) > 0 {
+			gen_expr(c, ft, pgc.kid(s, 0))
+		}
+		asm.mov_rr(a, asm.RSP, asm.RBP)
+		asm.pop_r(a, asm.RBP)
+		asm.ret(a)
+		return
+	}
+	if s.kind == pgc.N_BLOCK {
+		gen_block(c, ft, s)
+		return
+	}
+}
+
+fn void gen_block(Ctx c, FnTable ft, pgc.Node b){
+	var i = 0
+	while i < pgc.nkids(b) {
+		gen_stmt(c, ft, pgc.kid(b, i))
+		i = i + 1
+	}
+}
+
+// ------------------------------------------------------------------
+// 函数生成
+// ------------------------------------------------------------------
+fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
+	var a = c.a
+	var body = pgc.kid(fnode, pgc.nkids(fnode) - 1)
+
+	c.cur = x86.fctx_new(a)
+	c.cur_mod_of = mod
+	c.cur.ret_ty = fnode.tname
+
+	// 标签已在 build 阶段预分配，这里只绑定位置
+	var lbl = fnt_label(ft, mod, fnode.sval)
+	asm.asm_bind(a, lbl)
+
+	// 序言
+	asm.push_r(a, asm.RBP)
+	asm.mov_rr(a, asm.RBP, asm.RSP)
+
+	// 参数：第 i 个在 [ebp + 8 + 4*i]
+	var np = pgc.nkids(fnode) - 1
+	var i = 0
+	while i < np {
+		var pn = pgc.kid(fnode, i)
+		var off = x86.slot_add(c.cur, pn.sval, pn.tname)
+		asm.mov_rm(a, asm.RAX, asm.RBP, 8 + i * 4)
+		asm.mov_mr(a, asm.RBP, off, asm.RAX)
+		i = i + 1
+	}
+
+	// 按实际槽位数预留：slot 从 ebp-4 开始每 4 字节一个
+	// 这里先扫一遍语句得到槽位数（gen_block 时才知道），
+	// 简化做法：留一个保守但有限的帧，并在生成后按需扩大。
+	// 采用 64 槽 = 256 字节，足够本子集使用。
+	asm.sub_ri(a, asm.RSP, 256)
+
+	gen_block(c, ft, body)
+
+	// 尾声（void 函数或无显式 return）
+	asm.mov_rr(a, asm.RSP, asm.RBP)
+	asm.pop_r(a, asm.RBP)
+	asm.ret(a)
+}
+
+// ------------------------------------------------------------------
+// ------------------------------------------------------------------
+// 顶层：加载 -> 生成 -> 打包 PE
+//
+// .text 布局（关键）：
+//   [常量池] [入口桩: init + call main + exit] [函数体...]
+//
+// 入口桩必须自成一段并紧接着只往下走一次；函数体放在其后，
+// 靠 call 进入。如果入口桩和执行流"掉"进第一个函数体，那个
+// `ret` 会弹出加载器没压过的返回地址 —— 这正是之前崩溃的原因。
+// ------------------------------------------------------------------
+fn void add_include(string dir){
+	pgc.ensure_keys()
+	pgc.include_dirs.items.push(dir)
+}
+
+fn int build(string entry, string out_path){
+	pgc.compile_program(entry)
+
+	var img = pe.pe_new()
+	var rti = rt.rt_imports(img)
+
+	var zeros: int[:] = []
+	var z = 0
+	while z < rt.RT_DATA_SIZE {
+		zeros.push(0)
+		z = z + 1
+	}
+	img.data = zeros
+
+	var a = asm.asm_new(pe.IMAGE_BASE + pe.TEXT_RVA)
+	var c = ctx_new(a, img, rti)
+
+	// ---- 1) 先给所有函数分配标签 ----
+	// 必须早于代码生成：入口桩要 call main，属于前向引用。
+	var ft = FnTable.new()
+	var mi = 0
+	while mi < pgc.mods.items.len() {
+		var m = pgc.mods.items[mi]
+		var i = 0
+		while i < pgc.nkids(m.ast) {
+			var d = pgc.kid(m.ast, i)
+			if d.kind == pgc.N_FUNC {
+				fnt_add(ft, m.name, d.sval)
+				fnt_bind(ft, m.name, d.sval, asm.asm_label(a))
+			}
+			i = i + 1
+		}
+		mi = mi + 1
+	}
+
+	// ---- 2) 收集字符串常量，写常量池 ----
+	mi = 0
+	while mi < pgc.mods.items.len() {
+		var m2 = pgc.mods.items[mi]
+		var j = 0
+		while j < pgc.nkids(m2.ast) {
+			var d2 = pgc.kid(m2.ast, j)
+			if d2.kind == pgc.N_FUNC { collect_strings(c, d2) }
+			j = j + 1
+		}
+		mi = mi + 1
+	}
+
+	var pool_base_off = asm.asm_len(a)
+	c.pool_base = pool_base_off
+	var pi = 0
+	while pi < c.pool.len() {
+		asm.b8(a, c.pool[pi])
+		pi = pi + 1
+	}
+	while asm.asm_len(a) % 4 != 0 {
+		asm.b8(a, 0)
+	}
+
+	// ---- 3) 入口桩 ----
+	// 顺序：初始化运行时 -> 调 main -> 干净退出
+	var entry_off = asm.asm_len(a)
+
+	rt.rt_emit_init(a, img, rti)
+
+	var main_mod = ""
+	mi = 0
+	while mi < pgc.mods.items.len() {
+		var m3 = pgc.mods.items[mi]
+		var k = 0
+		while k < pgc.nkids(m3.ast) {
+			var d3 = pgc.kid(m3.ast, k)
+			if d3.kind == pgc.N_FUNC && d3.sval == "main" { main_mod = m3.name }
+			k = k + 1
+		}
+		mi = mi + 1
+	}
+	var lbl_main = fnt_label(ft, main_mod, "main")
+	if lbl_main >= 0 {
+		asm.call_rel32(a, lbl_main, 0)
+	}
+	asm.mov_ri(a, asm.RAX, 0)
+	rt.rt_emit_exit(a, img, rti)
+
+	// ---- 4) 函数体（只用 call 进入，不靠顺序执行）----
+	mi = 0
+	while mi < pgc.mods.items.len() {
+		var m4 = pgc.mods.items[mi]
+		var n = 0
+		while n < pgc.nkids(m4.ast) {
+			var d4 = pgc.kid(m4.ast, n)
+			if d4.kind == pgc.N_FUNC { gen_function(c, ft, d4, m4.name) }
+			n = n + 1
+		}
+		mi = mi + 1
+	}
+
+	asm.asm_finish(a)
+	img.text = a.buf
+	img.entry_rva = pe.TEXT_RVA + entry_off
+
+	var bytes = pe.pe_build(img)
+	os.writeBytes(out_path, bytes)
+	return bytes.len()
+}
+
+// 收集函数体里出现的字符串字面量
+fn void collect_strings(Ctx c, pgc.Node n){
+	if n.kind == pgc.N_STR {
+		ctx_str(c, n.sval)
+		return
+	}
+	var i = 0
+	while i < pgc.nkids(n) {
+		collect_strings(c, pgc.kid(n, i))
+		i = i + 1
+	}
+}

@@ -1,0 +1,169 @@
+// ===================================================================
+// lib/rt.pg — 无 libc 的最小运行时（x86-32 / Windows）
+//
+// 让 PureG 编译出的 exe 不依赖 CRT。全部能力 = kernel32 少量 API + 自写汇编。
+//
+// 只在编译期使用本模块的函数；它们往 Asm 里追加机器码，
+// 由后端拼进 .text，生成的二进制里不会再调用这些函数本身。
+//
+// 寄存器约定（每个子程序内部自洽，调用方只看入参）：
+//   rt_emit_print      in: eax=buf, ebx=len
+//   rt_emit_print_int  in: eax=value
+//   rt_emit_exit       in: eax=code
+//   rt_emit_alloc      in: eax=size     out: eax=ptr
+// ===================================================================
+
+import asm
+import pe
+
+struct RtImports {
+	public int get_std_handle
+	public int write_file
+	public int exit_process
+	public int get_process_heap
+	public int heap_alloc
+	public int heap_free
+}
+
+// .data 布局（单位：字节）
+var RT_STDOUT: int = 0        // dword  hStdOut
+var RT_STDERR: int = 4        // dword  hStdErr
+var RT_HEAP: int = 8          // dword  hHeap
+var RT_WRITTEN: int = 12      // dword  WriteFile 的 lpNumberOfBytesWritten
+var RT_NUMBUF: int = 16       // 24 字节整数转字符串缓冲，占用 [16, 40)
+var RT_DATA_SIZE: int = 64    // 覆盖到 16+24=40 之外，留余量
+
+fn int rt_slot(int off){
+	return pe.IMAGE_BASE + pe.DATA_RVA + off
+}
+
+fn RtImports rt_imports(PeImage p){
+	var r = RtImports.new()
+	r.get_std_handle = pe.pe_import(p, "GetStdHandle")
+	r.write_file = pe.pe_import(p, "WriteFile")
+	r.exit_process = pe.pe_import(p, "ExitProcess")
+	r.get_process_heap = pe.pe_import(p, "GetProcessHeap")
+	r.heap_alloc = pe.pe_import(p, "HeapAlloc")
+	r.heap_free = pe.pe_import(p, "HeapFree")
+	return r
+}
+
+// ------------------------------------------------------------------
+// rt.init：取 stdout / stderr 句柄与进程堆
+// ------------------------------------------------------------------
+fn void rt_emit_init(Asm a, PeImage p, RtImports r){
+	asm.push_i(a, -11)                              // STD_OUTPUT_HANDLE
+	asm.call_ea(a, pe.pe_iat_addr(p, r.get_std_handle))
+	asm.mov_ea_r(a, rt_slot(RT_STDOUT), asm.RAX)
+
+	asm.push_i(a, -12)                              // STD_ERROR_HANDLE
+	asm.call_ea(a, pe.pe_iat_addr(p, r.get_std_handle))
+	asm.mov_ea_r(a, rt_slot(RT_STDERR), asm.RAX)
+
+	asm.call_ea(a, pe.pe_iat_addr(p, r.get_process_heap))
+	asm.mov_ea_r(a, rt_slot(RT_HEAP), asm.RAX)
+}
+
+// ------------------------------------------------------------------
+// rt.print：in eax=buf, ebx=len
+//   WriteFile(hStdOut, buf, len, &written, NULL)
+// ------------------------------------------------------------------
+fn void rt_emit_print(Asm a, PeImage p, RtImports r){
+	// 先把 hStdOut 取到 ecx，再按 stdcall 从右往左压参
+	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_STDOUT))
+	asm.push_i(a, 0)                                // lpOverlapped
+	asm.push_imm32(a, rt_slot(RT_WRITTEN))          // &written
+	asm.push_r(a, asm.RBX)                          // nBytesToWrite
+	asm.push_r(a, asm.RAX)                          // lpBuffer
+	asm.push_r(a, asm.RCX)                          // hFile
+	asm.call_ea(a, pe.pe_iat_addr(p, r.write_file))
+}
+
+// ------------------------------------------------------------------
+// rt.exit：in eax=code
+// ------------------------------------------------------------------
+fn void rt_emit_exit(Asm a, PeImage p, RtImports r){
+	asm.push_r(a, asm.RAX)
+	asm.call_ea(a, pe.pe_iat_addr(p, r.exit_process))
+}
+
+// ------------------------------------------------------------------
+// rt.alloc：in eax=size, out eax=ptr
+//   HeapAlloc(hHeap, 0, size)
+// ------------------------------------------------------------------
+fn void rt_emit_alloc(Asm a, PeImage p, RtImports r){
+	asm.mov_rr(a, asm.RBX, asm.RAX)                 // size
+	asm.push_r(a, asm.RBX)
+	asm.push_i(a, 0)                                // HEAP_ZERO_MEMORY=0
+	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_HEAP))
+	asm.push_r(a, asm.RCX)
+	asm.call_ea(a, pe.pe_iat_addr(p, r.heap_alloc))
+}
+
+// ------------------------------------------------------------------
+// rt.print_int：in eax=value，输出十进制 + 换行
+//
+// 缓冲从 buf+23 往前填。指针 ebx 始终指向"下一个要写的格子"，
+// 每写一个字符前先 dec。循环结束后 ebx 指向最后一个字符之前一格。
+// ------------------------------------------------------------------
+fn void rt_emit_print_int(Asm a, PeImage p, RtImports r){
+	var buf = rt_slot(RT_NUMBUF)
+	var lbl_digits = asm.asm_label(a)
+	var lbl_loop = asm.asm_label(a)
+	var lbl_write = asm.asm_label(a)
+
+	// 保存本子程序用到的非易失寄存器
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+	asm.sub_ri(a, asm.RSP, 8)      // 保持 16 字节对齐
+
+	// ebx = buf + 24（末尾之后），先写换行
+	asm.mov_ri(a, asm.RBX, buf + 24)
+	asm.dec_r(a, asm.RBX)                           // -> buf+23
+	asm.mov_bmi(a, asm.RBX, 0, 10)                  // '\n'
+
+	// 负数：esi = 符号位
+	asm.mov_ri(a, asm.RSI, 0)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_GE, lbl_digits, 0)
+	asm.neg_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RSI, 1)
+
+	asm.asm_bind(a, lbl_digits)
+	asm.mov_ri(a, asm.RDI, 10)
+
+	// 至少写一位（value=0 时也要输出 '0'）
+	asm.asm_bind(a, lbl_loop)
+	asm.mov_ri(a, asm.RDX, 0)                       // idiv 高位清零
+	asm.idiv(a, asm.RDI)                            // eax /= 10, edx = 余数
+	asm.add_ri(a, asm.RDX, 48)                      // -> '0'..'9'
+	asm.dec_r(a, asm.RBX)                           // 先退格再写
+	asm.mov_br(a, asm.RBX, 0, asm.RDX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_NE, lbl_loop, 0)
+
+	// 负号
+	asm.cmp_ri(a, asm.RSI, 0)
+	asm.jcc(a, asm.CC_E, lbl_write, 0)
+	asm.dec_r(a, asm.RBX)
+	asm.mov_bmi(a, asm.RBX, 0, 45)                  // '-'
+
+	asm.asm_bind(a, lbl_write)
+	// 长度 = (buf + 24) - ebx
+	asm.mov_ri(a, asm.RDX, buf + 24)
+	asm.sub_rr(a, asm.RDX, asm.RBX)
+	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_STDOUT))
+	asm.push_i(a, 0)
+	asm.push_imm32(a, rt_slot(RT_WRITTEN))
+	asm.push_r(a, asm.RDX)                          // len
+	asm.push_r(a, asm.RBX)                          // buf（首个有效字符）
+	asm.push_r(a, asm.RCX)                          // hFile
+	asm.call_ea(a, pe.pe_iat_addr(p, r.write_file))
+
+	// 恢复非易失寄存器
+	asm.add_ri(a, asm.RSP, 8)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}

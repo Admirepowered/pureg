@@ -1,0 +1,29 @@
+public struct Point {
+	public int x
+	public int y
+}
+
+public fn Point of(int x, int y){
+	Point p = Point.new()
+	p.x = x
+	p.y = y
+	return p
+}
+
+public fn int dist(Point p){
+	return p.x * p.x + p.y * p.y
+}
+
+public struct Numbers {
+	public int[:] values
+}
+
+public fn int total(Numbers n){
+	var i = 0
+	var sum = 0
+	while i < n.values.len() {
+		sum = sum + n.values[i]
+		i = i + 1
+	}
+	return sum
+}

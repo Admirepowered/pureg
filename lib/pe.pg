@@ -1,0 +1,440 @@
+// ===================================================================
+// lib/pe.pg — PE32 (Windows x86) 可执行文件生成器
+//
+// 直接拼字节，不依赖链接器：
+//   DOS 头 + DOS stub + PE 签名 + COFF 头 + 可选头 + 节表 + 节内容
+//
+// 只导入 kernel32.dll 的少量 API。我们的运行时用
+// LoadLibraryA/GetProcAddress 自行解析其余 API，因此导入表很小。
+//
+// 布局策略（全部按 FILE_ALIGN=0x200 / SECTION_ALIGN=0x1000）：
+//   RVA   0x1000  .text      代码  + 只读数据（字符串池、导入名）
+//   RVA   0x2000  .data      全局变量（可写）
+//   RVA   0x3000  .idata     导入描述符 / INT / IAT
+//
+// .text 与只读数据放同一节，基址固定 0x400000、无重定位，
+// 于是后端可以用绝对地址直接寻址，代码生成简单很多。
+// ===================================================================
+
+var IMAGE_BASE: int = 0x400000
+var FILE_ALIGN: int = 0x200
+var SEC_ALIGN: int = 0x1000
+
+var DATA_RVA: int = 0x1000
+var IDATA_RVA: int = 0x2000
+var TEXT_RVA: int = 0x3000
+
+struct PgOut {
+	public int[:] b
+}
+
+fn PgOut out_new(){
+	return PgOut.new()
+}
+
+fn void pb(PgOut w, int v){
+	w.b.push(v & 0xFF)
+}
+
+fn void pw(PgOut w, int v){
+	w.b.push(v & 0xFF)
+	w.b.push((v >> 8) & 0xFF)
+}
+
+fn void pd(PgOut w, int v){
+	w.b.push(v & 0xFF)
+	w.b.push((v >> 8) & 0xFF)
+	w.b.push((v >> 16) & 0xFF)
+	w.b.push((v >> 24) & 0xFF)
+}
+
+fn void pfill(PgOut w, int upto){
+	while w.b.len() < upto {
+		pb(w, 0)
+	}
+}
+
+fn int align_up(int v, int a){
+	if a <= 1 { return v }
+	var r = v % a
+	if r == 0 { return v }
+	return v + (a - r)
+}
+
+// ------------------------------------------------------------------
+// 导入表
+// ------------------------------------------------------------------
+struct ImportFn {
+	public string name
+}
+
+struct ImportFnList {
+	public ImportFn[:] items
+}
+
+struct PeImage {
+	public int[:] text        // 代码 + 只读数据的完整 .text 内容
+	public int[:] data        // .data 初始内容
+	public int entry_rva
+	public int text_rva
+	public int data_rva
+	public int idata_rva
+	public ImportFnList imports
+	public string dll
+}
+
+fn PeImage pe_new(){
+	var p = PeImage.new()
+	p.entry_rva = TEXT_RVA
+	p.dll = "kernel32.dll"
+	return p
+}
+
+fn int pe_import(PeImage p, string name){
+	var i = 0
+	while i < p.imports.items.len() {
+		if p.imports.items[i].name == name { return i }
+		i = i + 1
+	}
+	var f = ImportFn.new()
+	f.name = name
+	p.imports.items.push(f)
+	return p.imports.items.len() - 1
+}
+
+// IAT 里第 id 项的地址（链接时用来生成 call/mov）
+// 注意：必须用 idata_layout 算出的 iat_off —— INT 和 IAT 是两段不同的表，
+// 加载器只回填 IAT，call 到 INT 上会拿到未解析的 RVA 直接崩。
+fn int pe_iat_addr(PeImage p, int id){
+	var L = idata_layout(p)
+	return IMAGE_BASE + IDATA_RVA + L.iat_off + id * 4
+}
+
+// ------------------------------------------------------------------
+// 计算 .idata 大小与内部偏移
+// ------------------------------------------------------------------
+struct IDataLayout {
+	public int size          // 总大小
+	public int int_off       // INT 起始（相对 idata）
+	public int iat_off       // IAT 起始
+	public int names_off     // hint/name 表起始
+	public int dll_off       // dll 名起始
+}
+
+// 固定的 .idata 内部布局：
+//   0x00  IMAGE_IMPORT_DESCRIPTOR[0..1]   2 * 20 = 40 = 0x28
+//   0x28  保留对齐到 0x40
+//   0x40  INT   (n+1)*4
+//        IAT   (n+1)*4
+//        hint/name 表
+//        dll 名
+fn IDataLayout idata_layout(PeImage p){
+	var L = IDataLayout.new()
+	var n = p.imports.items.len()
+	L.int_off = 0x40
+	L.iat_off = L.int_off + (n + 1) * 4
+	L.names_off = L.iat_off + (n + 1) * 4
+	var len = 0
+	var i = 0
+	while i < n {
+		len = len + 2 + p.imports.items[i].name.len() + 1
+		i = i + 1
+	}
+	L.dll_off = align_up(L.names_off + len, 4)
+	L.size = align_up(L.dll_off + p.dll.len() + 1, 4)
+	return L
+}
+
+// 名字表可能不是 4 字节对齐的，写入前要把 hint/name 起点也按 4 对齐
+fn int names_start(PeImage p){
+	var L = idata_layout(p)
+	return align_up(L.names_off, 4)
+}
+
+// 第 id 个函数在 names 段里的偏移。
+// INT/IAT 的元素必须指向 IMAGE_IMPORT_BY_NAME 项的开头，
+// 也就是 2 字节 hint 的地址，而不是名字字符串本身。
+fn int name_off(PeImage p, int id){
+	var off = 0
+	var i = 0
+	while i < id {
+		off = off + 2 + p.imports.items[i].name.len() + 1
+		i = i + 1
+	}
+	return off
+}
+
+// ------------------------------------------------------------------
+// 生成文件字节
+// ------------------------------------------------------------------
+fn int[:] pe_build(PeImage p){
+	var L = idata_layout(p)
+	var n = p.imports.items.len()
+
+	var w = out_new()
+
+	// 节的 RVA 必须按前节实际大小顺推。
+	// 写死 0x1000/0x2000/0x3000 在 .text 超过 4KB 时会与 .data 重叠，
+	// 加载器报"不是有效的 Win32 应用程序"。
+	// 节顺序：.data -> .text -> .idata
+	//
+	// .data 放最前，地址就是固定的 0x1000，代码生成期可直接写死绝对地址
+	// （后端大量使用 mov [0x402000], eax 这类指令）。
+	// .text 紧随其后按实际长度排列，.idata 再跟上。
+	// 若把 .data 放 .text 之后，它的大小依赖代码长度，而代码又要引用
+	// .data 地址 —— 循环依赖。
+	// 固定布局（后端代码生成期即可用绝对地址）：
+	//   .data  : 0x1000  （大小按实际内容，后端已知只用前 64 字节）
+	//   .text  : 0x2000 起
+	//   .idata : 紧随 .text（其内部引用由 pe_build 回填，不进后端）
+	var data_vsize = align_up(p.data.len(), SEC_ALIGN)
+	if data_vsize == 0 { data_vsize = 1 }
+	var idata_vsize = align_up(L.size, SEC_ALIGN)
+	var text_vsize = align_up(p.text.len(), SEC_ALIGN)
+
+	var data_rva = DATA_RVA
+	var idata_rva = IDATA_RVA
+	var text_rva = TEXT_RVA
+
+	// 两个尺寸概念必须分开：
+	//   VirtualSize      —— 内存里占多大，按 SectionAlignment 对齐
+	//   SizeOfRawData    —— 文件里占多大，按 FileAlignment 对齐
+	// 混用会让 SizeOfCode 变成 4KB、各节文件偏移全部错位。
+
+
+
+	var text_raw = align_up(p.text.len(), FILE_ALIGN)
+	var data_raw = align_up(p.data.len(), FILE_ALIGN)
+	if data_raw == 0 { data_raw = FILE_ALIGN }
+	var idata_raw = align_up(L.size, FILE_ALIGN)
+
+
+
+	// 头部大小：DOS(0x40)+stub(0x40)+PE 签名(4)+COFF(20)+可选头(224)+节表(40*3)
+	// 至少 0x400：不少加载器/工具假设头部留有余量，0x200 会让部分
+	// 版本把节表尾部与第一字节代码混在一起。
+	// 头部固定 0x400：与 gcc/ld 输出一致，给节表和保留字段留足空间
+	var hdr_size = 0x400
+
+	// 文件顺序与虚拟顺序一致：.data -> .idata -> .text
+	var raw_data = hdr_size
+	var raw_idata = raw_data + data_raw
+	var raw_text = raw_idata + idata_raw
+
+	var img_size = text_rva + text_vsize
+	if idata_rva + idata_vsize > img_size { img_size = idata_rva + idata_vsize }
+
+	// ---------------- DOS 头 IMAGE_DOS_HEADER (64 字节) ----------------
+	// 逐字段按规范写，任何错位都会让加载器找不到 PE 头。
+	pw(w, 0x5A4D)                    // e_magic  "MZ"
+	pw(w, 0x0090)                    // e_cblp
+	pw(w, 0x0003)                    // e_cp
+	pw(w, 0x0000)                    // e_crlc
+	pw(w, 0x0004)                    // e_cparhdr
+	pw(w, 0x0000)                    // e_minalloc
+	pw(w, 0xFFFF)                    // e_maxalloc
+	pw(w, 0x0000)                    // e_ss
+	pw(w, 0x00B8)                    // e_sp
+	pw(w, 0x0000)                    // e_csum
+	pw(w, 0x0000)                    // e_ip
+	pw(w, 0x0000)                    // e_cs
+	pw(w, 0x0040)                    // e_lfarlc
+	pw(w, 0x0000)                    // e_ovno
+	var rsv = 0
+	while rsv < 4 {                  // e_res[4]
+		pw(w, 0)
+		rsv = rsv + 1
+	}
+	pw(w, 0x0000)                    // e_oemid
+	pw(w, 0x0000)                    // e_oeminfo
+	rsv = 0
+	while rsv < 10 {                 // e_res2[10]
+		pw(w, 0)
+		rsv = rsv + 1
+	}
+	pd(w, 0x80)                      // e_lfanew
+
+	// ---------------- DOS stub ----------------
+	pfill(w, 0x40)
+	var stub = [0x0E,0x1F,0xBA,0x0E,0x00,0xB4,0x09,0xCD,0x21,0xB8,0x01,0x4C,0xCD,0x21,
+	            0x54,0x68,0x69,0x73,0x20,0x70,0x72,0x6F,0x67,0x72,0x61,0x6D,0x20,0x63,
+	            0x61,0x6E,0x6E,0x6F,0x74,0x20,0x62,0x65,0x20,0x72,0x75,0x6E,0x20,0x69,
+	            0x6E,0x20,0x44,0x4F,0x53,0x20,0x6D,0x6F,0x64,0x65,0x2E,0x0D,0x0D,0x0A,0x24]
+	var si = 0
+	while si < stub.len() {
+		pb(w, stub[si])
+		si = si + 1
+	}
+	pfill(w, 0x80)
+
+	// ---------------- PE 签名 + COFF ----------------
+	pb(w, 0x50)
+	pb(w, 0x45)
+	pb(w, 0x00)
+	pb(w, 0x00)
+	pw(w, 0x014C)                    // Machine: i386
+	pw(w, 3)                         // NumberOfSections
+	pd(w, 0)                         // TimeDateStamp=0 => 确定性输出
+	pd(w, 0)                         // PointerToSymbolTable
+	pd(w, 0)                         // NumberOfSymbols
+	pw(w, 0xE0)                      // SizeOfOptionalHeader
+	// RELOCS_STRIPPED 必须置位：我们没有重定位表，
+	// 不置位的话加载器会认为镜像需要重定位，从而拒绝/跳过处理
+	pw(w, 0x0103)                    // EXECUTABLE_IMAGE|32BIT_MACHINE|RELOCS_STRIPPED
+
+	// ---------------- 可选头 ----------------
+	pw(w, 0x010B)                    // PE32
+	pb(w, 1)
+	pb(w, 0)
+	pd(w, text_raw)                  // SizeOfCode
+	pd(w, data_raw + idata_raw)      // SizeOfInitializedData
+	pd(w, 0)                         // SizeOfUninitializedData
+	pd(w, p.entry_rva)               // AddressOfEntryPoint
+	pd(w, text_rva)                  // BaseOfCode
+	pd(w, data_rva)                  // BaseOfData
+	pd(w, IMAGE_BASE)
+	pd(w, SEC_ALIGN)
+	pd(w, FILE_ALIGN)
+	pw(w, 6)                         // MajorOperatingSystemVersion
+	pw(w, 0)                         // MinorOperatingSystemVersion
+	pw(w, 0)                         // MajorImageVersion
+	pw(w, 0)                         // MinorImageVersion
+	pw(w, 6)                         // MajorSubsystemVersion
+	pw(w, 0)                         // MinorSubsystemVersion
+	pd(w, 0)                         // Win32Version
+	pd(w, img_size)                  // SizeOfImage
+	pd(w, hdr_size)                  // SizeOfHeaders
+	pd(w, 0)                         // CheckSum
+	pw(w, 3)                         // Subsystem = CUI
+	pw(w, 0x0140)                    // NX_COMPAT|TERMINAL_SERVER_AWARE（与常规链接器一致，不要 DYNAMIC_BASE）
+	pd(w, 0x100000)                  // StackReserve
+	pd(w, 0x10000)                   // StackCommit
+	pd(w, 0x100000)                  // HeapReserve
+	pd(w, 0x1000)                    // HeapCommit
+	pd(w, 0)                         // LoaderFlags
+	pd(w, 16)                        // NumberOfRvaAndSizes
+	// 目录 0: Export
+	pd(w, 0)
+	pd(w, 0)
+	// 目录 1: Import
+	pd(w, idata_rva)
+	pd(w, L.size)
+	// 目录 2..11
+	var di = 2
+	while di < 12 {
+		pd(w, 0)
+		pd(w, 0)
+		di = di + 1
+	}
+	// 目录 12: IAT —— 有些加载器会校验它，缺失时导入解析会被跳过
+	pd(w, idata_rva + L.iat_off)
+	pd(w, (n + 1) * 4)
+	// 目录 13..15
+	di = 13
+	while di < 16 {
+		pd(w, 0)
+		pd(w, 0)
+		di = di + 1
+	}
+
+	// ---------------- 节表 ----------------
+	section_hdr(w, ".data", data_vsize, data_rva, data_raw, raw_data, 0xC0000040)
+	section_hdr(w, ".idata", L.size, idata_rva, idata_raw, raw_idata, 0xC0000040)
+	section_hdr(w, ".text", text_vsize, text_rva, text_raw, raw_text, 0x60000020)
+
+	// ---------------- 节内容，严格按 raw 偏移递增写出 ----------------
+	// 顺序：.data -> .idata -> .text （与节表和 pe_build 的 raw 计算一致）
+	var i = 0
+	pfill(w, raw_data)
+	i = 0
+	while i < p.data.len() {
+		pb(w, p.data[i])
+		i = i + 1
+	}
+
+	pfill(w, raw_idata)
+	var base_abs = IMAGE_BASE + idata_rva
+
+	// IMAGE_IMPORT_DESCRIPTOR[0]
+	pd(w, idata_rva + L.int_off)     // OriginalFirstThunk
+	pd(w, 0)                         // TimeDateStamp
+	pd(w, 0)                         // ForwarderChain
+	pd(w, idata_rva + L.dll_off)     // Name
+	pd(w, idata_rva + L.iat_off)     // FirstThunk
+	// IMAGE_IMPORT_DESCRIPTOR[1] = 全 0 结束
+	var z = 0
+	while z < 5 {
+		pd(w, 0)
+		z = z + 1
+	}
+
+	// INT —— 元素是 hint/name 项的 RVA
+	pfill(w, raw_idata + L.int_off)
+	i = 0
+	while i < n {
+		pd(w, idata_rva + L.names_off + name_off(p, i))
+		i = i + 1
+	}
+	pd(w, 0)
+
+	// IAT —— 加载器把这里的 RVA 替换成真实函数地址
+	pfill(w, raw_idata + L.iat_off)
+	i = 0
+	while i < n {
+		pd(w, idata_rva + L.names_off + name_off(p, i))
+		i = i + 1
+	}
+	pd(w, 0)
+
+	// hint/name 表
+	pfill(w, raw_idata + L.names_off)
+	i = 0
+	while i < n {
+		pw(w, 0)
+		var nm = p.imports.items[i].name
+		var k = 0
+		while k < nm.len() {
+			pb(w, nm.at(k))
+			k = k + 1
+		}
+		pb(w, 0)
+		i = i + 1
+	}
+
+	// dll 名
+	pfill(w, raw_idata + L.dll_off)
+	var k2 = 0
+	while k2 < p.dll.len() {
+		pb(w, p.dll.at(k2))
+		k2 = k2 + 1
+	}
+	pb(w, 0)
+
+	// ---------------- .text ----------------
+	pfill(w, raw_text)
+	i = 0
+	while i < p.text.len() {
+		pb(w, p.text[i])
+		i = i + 1
+	}
+	pfill(w, raw_text + text_raw)
+	return w.b
+}
+
+fn void section_hdr(PgOut w, string name, int vsize, int vaddr, int rawsize,
+                    int rawptr, int chars){
+	var i = 0
+	while i < 8 {
+		if i < name.len() { pb(w, name.at(i)) } else { pb(w, 0) }
+		i = i + 1
+	}
+	pd(w, vsize)
+	pd(w, vaddr)
+	pd(w, rawsize)
+	pd(w, rawptr)
+	pd(w, 0)                         // PointerToRelocations
+	pd(w, 0)                         // PointerToLinenumbers
+	pw(w, 0)                         // NumberOfRelocations
+	pw(w, 0)                         // NumberOfLinenumbers
+	pd(w, chars)
+}
