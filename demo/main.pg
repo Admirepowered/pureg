@@ -1,0 +1,7 @@
+import suanshu
+
+fn void main(){
+	os.print("Hello World")
+	os.print(suanshu.add(1,2))
+	os.print(suanshu.sub(9,4))
+}
