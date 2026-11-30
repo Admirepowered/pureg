@@ -45,7 +45,7 @@ var RT_STDERR: int = 4        // dword  hStdErr
 var RT_HEAP: int = 8          // dword  hHeap
 var RT_WRITTEN: int = 12      // dword  WriteFile 的 lpNumberOfBytesWritten
 var RT_NUMBUF: int = 16       // 24 字节整数转字符串缓冲，占用 [16, 40)
-var RT_DATA_SIZE: int = 64    // 覆盖到 16+24=40 之外，留余量
+var RT_DATA_SIZE: int = 256    // 覆盖所有槽（最高 RT_SCRATCH=76）
 
 fn int rt_slot(int off){
 	return pe.IMAGE_BASE + pe.DATA_RVA + off
@@ -188,6 +188,8 @@ fn void rt_emit_print_int(Asm a, PeImage p, RtImports r){
 
 	// 恢复非易失寄存器
 	asm.add_ri(a, asm.RSP, 8)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 
@@ -253,6 +255,8 @@ fn void rt_emit_print_int_err(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RCX)
 	asm.call_ea(a, pe.pe_iat_addr(p, r.write_file))
 
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 
@@ -274,6 +278,7 @@ var RT_TMP2: int = 60
 var RT_TMP3: int = 64
 var RT_TMP4: int = 68
 var RT_TMP5: int = 72
+var RT_SCRATCH: int = 76      // 通用暂存（避免栈暂存）
 
 // eax = index，返回 argv[index]（C 字符串指针）
 fn void rt_emit_arg(Asm a, PeImage p, RtImports r){
@@ -598,6 +603,8 @@ fn void rt_emit_itoa(Asm a, PeImage p, RtImports r){
 	asm.asm_bind(a, lbl_sign)
 	// 结果直接指向 buf 内的字符串（不复制，调用方要自己负责生命周期）
 	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 
@@ -845,6 +852,8 @@ fn void rt_emit_trim(Asm a, PeImage p, RtImports r){
 	asm.mov_bai_at(a, asm.RDX, 0)
 	asm.mov_rr(a, asm.RAX, asm.RDI)
 
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 // edi = 左串, esi = 右串 -> eax = 1/0
@@ -1076,6 +1085,8 @@ fn void rt_emit_sb_push_str(Asm a, PeImage p, RtImports r){
 
 	asm.asm_bind(a, d)
 	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 
@@ -1128,6 +1139,8 @@ fn void rt_emit_str_to_int(Asm a, PeImage p, RtImports r){
 	asm.neg_r(a, asm.RAX)
 	asm.asm_bind(a, skipneg)
 
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
 }
 

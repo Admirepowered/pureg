@@ -87,6 +87,15 @@ fn PeImage pe_new(){
 	var p = PeImage.new()
 	p.entry_rva = TEXT_RVA
 	p.dll = "kernel32.dll"
+	// .data 必须预留出运行时槽区的空间。
+	// 之前这里留空，导致 .data 虚拟大小为 0，所有 rt_slot 写入
+	// （RT_STDOUT / RT_NUMBUF / RT_SCRATCH ...）都越界落到节外内存。
+	// DATA_RESERVE 由 lib/rt.pg 的 RT_DATA_SIZE 决定，这里取 256 与之对齐。
+	var i = 0
+	while i < 256 {
+		p.data.push(0)
+		i = i + 1
+	}
 	return p
 }
 

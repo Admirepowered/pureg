@@ -517,7 +517,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			while fi < sp.fnames.items.len() {
 				var ft2 = sp.ftypes[fi]
 				if pgc.is_arr(ft2) || pgc.struct_exists(ft2) {
-					asm.push_r(a, asm.RAX)
+					// 只压一次结构体指针；被调方保证栈平衡
 					asm.push_r(a, asm.RAX)
 					if pgc.is_arr(ft2) {
 						gen_arr_new(c)                   // eax = 空数组
@@ -528,7 +528,6 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 					asm.mov_rr(a, asm.RCX, asm.RAX)
 					asm.pop_r(a, asm.RAX)
 					asm.mov_mr(a, asm.RAX, fi * 4, asm.RCX)
-					asm.pop_r(a, asm.RAX)
 				}
 				fi = fi + 1
 			}
@@ -1160,10 +1159,11 @@ fn void gen_arr_push_reg(Ctx c, int valreg){
 	asm.mov_rm(a, asm.RDI, asm.RBX, ARR_CAP_OFF)
 	asm.cmp_rr(a, asm.RDX, asm.RDI)
 	asm.jcc(a, asm.CC_L, no_grow, 0)
-	asm.push_r(a, valreg)
+	// 值先存进专用数据槽，避免依赖栈平衡（栈上暂存曾导致扩容后数据错位）
+	asm.mov_ea_r(a, rt.rt_slot(RT_SCRATCH), valreg)
 	asm.mov_rr(a, asm.RAX, asm.RBX)
 	gen_arr_grow(c)
-	asm.pop_r(a, valreg)
+	asm.mov_r_ea(a, valreg, rt.rt_slot(RT_SCRATCH))
 
 	asm.asm_bind(a, no_grow)
 	asm.mov_rm(a, asm.RDX, asm.RBX, ARR_LEN_OFF)
@@ -1253,7 +1253,8 @@ fn void gen_struct_new(Ctx c, string tn){
 	while fi < sp.fnames.items.len() {
 		var ft2 = sp.ftypes[fi]
 		if pgc.is_arr(ft2) || pgc.struct_exists(ft2) {
-			asm.push_r(a, asm.RAX)
+			// 只需要压一次：结构体指针。gen_arr_new/gen_struct_new 内部
+			// 自己保证栈平衡，返回时 eax 是新建对象的指针。
 			asm.push_r(a, asm.RAX)
 			if pgc.is_arr(ft2) {
 				gen_arr_new(c)
@@ -1263,7 +1264,6 @@ fn void gen_struct_new(Ctx c, string tn){
 			asm.mov_rr(a, asm.RCX, asm.RAX)
 			asm.pop_r(a, asm.RAX)
 			asm.mov_mr(a, asm.RAX, fi * 4, asm.RCX)
-			asm.pop_r(a, asm.RAX)
 		}
 		fi = fi + 1
 	}
