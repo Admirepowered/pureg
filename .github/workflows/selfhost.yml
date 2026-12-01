@@ -1,10 +1,12 @@
 name: selfhost
 
-# 自举验证：从 Release 下载三个平台二进制，验证「用发布二进制重建源码」。
+# 自举验证：从 Release 下载三个平台的二进制，
+# 验证「用发布二进制重建源码」是否真的走得通。
 #
-# 两个 runner 分工：
-#   linux   —— 用 pureg-linux.elf 做 ELF 自举 fixpoint，并编译/运行产物、访问 HTTP
-#   windows —— 用 pureg-x86.exe / pureg-x64.exe 做 PE 自举 fixpoint，并编译/运行产物、访问 HTTP
+# 验证逻辑放在 release/ci-linux.sh 与 release/ci-windows.ps1 里，
+# 这里只负责 checkout 和调用。这样脚本可以本地调试，
+# 也避免把大段 shell / PowerShell 写进 YAML 块标量
+# （here-string 的结束符顶到第 0 列会截断块标量，直接语法错误）。
 #
 # 全程不依赖 gcc / llvm —— 只用 Release 里的二进制。
 
@@ -20,75 +22,21 @@ on:
         default: 'v0.1.2'
 
 env:
-  # workflow_dispatch 传了就用传的，否则用下面的默认 tag
   RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v0.1.2' }}
 
 jobs:
-  # ------------------------------------------------------------------
-  # Linux x64 ELF
-  # ------------------------------------------------------------------
   linux:
+    name: linux x64 ELF
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v0.1.2' }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: 下载 Release 二进制
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          gh release download "$RELEASE_TAG" \
-            --repo "${{ github.repository }}" \
-            --pattern 'pureg-linux.elf' \
-            --dir dist
-          chmod +x dist/pureg-linux.elf
-          ls -l dist
-
-      - name: 校验和
-        run: sha256sum dist/pureg-linux.elf
-
-      - name: linux 端自举 fixpoint
-        run: |
-          set -euo pipefail
-          C=dist/pureg-linux.elf
-
-          ./$C -o gen1.elf main_linux.pg
-          chmod +x gen1.elf
-          ./gen1.elf -o gen2.elf main_linux.pg
-
-          H0=$(sha256sum < $C       | cut -d' ' -f1)
-          H1=$(sha256sum < gen1.elf | cut -d' ' -f1)
-          H2=$(sha256sum < gen2.elf | cut -d' ' -f1)
-
-          echo "release : $H0"
-          echo "gen1    : $H1"
-          echo "gen2    : $H2"
-
-          [ "$H1" = "$H2" ] || { echo "::error::linux fixpoint failed (gen1 != gen2)"; exit 1; }
-          [ "$H0" = "$H1" ] || { echo "::error::release binary does not reproduce itself"; exit 1; }
-          echo "linux fixpoint OK"
-
-      - name: 生成的 ELF 可执行
-        run: |
-          set -euo pipefail
-          ./dist/pureg-linux.elf -o hello.elf tests/lpi.pg
-          chmod +x hello.elf
-          got=$(./hello.elf)
-          want=$(printf '9\n123\n7')
-          echo "got: $got"
-          [ "$got" = "$want" ] || { echo "::error::生成的 ELF 输出不符"; exit 1; }
-          echo "generated ELF runs OK"
-
-      - name: 网络 —— http://baidu.com
-        run: |
-          set -euo pipefail
-          ./dist/pureg-linux.elf -o http.elf tests/h4.pg
-          chmod +x http.elf
-          out=$(timeout 30 ./http.elf || true)
-          echo "$out"
-          echo "$out" | grep -q 'HTTP/1.0 301' || { echo "::error::HTTP 未返回预期状态行"; exit 1; }
-          echo "HTTP OK"
+      - name: 自举验证
+        run: bash release/ci-linux.sh
 
       - name: 上传产物
         if: always()
@@ -96,238 +44,22 @@ jobs:
         with:
           name: selfhost-linux
           path: |
-            gen1.elf
-            gen2.elf
-            hello.elf
-            http.elf
+            dist/pureg-linux.elf
           if-no-files-found: ignore
 
-  # ------------------------------------------------------------------
-  # Windows x86 / x64 PE
-  # ------------------------------------------------------------------
   windows:
+    name: windows x86 / x64 PE
     runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v0.1.2' }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: 下载 Release 二进制
+      - name: 自举验证
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
-          gh release download "$env:RELEASE_TAG" `
-            --repo "${{ github.repository }}" `
-            --pattern 'pureg-*.exe' `
-            --dir dist
-          Get-ChildItem dist | Format-Table Name, Length
-
-      - name: 校验和
-        shell: pwsh
-        run: |
-          Get-ChildItem dist -Filter *.exe | Sort-Object Name | ForEach-Object {
-            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
-            "{0,-18} {1,8}  {2}" -f $_.Name, $_.Length, $h
-          }
-
-      - name: 环境诊断
-        shell: pwsh
-        run: |
-          Write-Host "OS: $([System.Environment]::OSVersion.VersionString)"
-          Write-Host "Arch: $env:PROCESSOR_ARCHITECTURE"
-          Write-Host "pwsh: $($PSVersionTable.PSVersion)"
-          foreach ($f in Get-ChildItem dist -Filter *.exe) {
-            Write-Host "$($f.Name): $($f.Length) bytes"
-          }
-
-      - name: 最小冒烟（两个二进制分别跑 -h）
-        shell: pwsh
-        run: |
-          # 只在有诊断价值时失败，不作为最终结论
-          foreach ($t in @('x86', 'x64')) {
-            $e = Join-Path $PWD "dist/pureg-$t.exe"
-            $o = Join-Path $PWD "smoke-$t.out"
-            $er = Join-Path $PWD "smoke-$t.err"
-            $p = Start-Process -FilePath $e -ArgumentList '-h' -NoNewWindow -Wait -PassThru `
-                   -RedirectStandardOutput $o -RedirectStandardError $er
-            $so = Get-Content $o -Raw -ErrorAction SilentlyContinue
-            $se = Get-Content $er -Raw -ErrorAction SilentlyContinue
-            Write-Host "=== $t -h : exit=$($p.ExitCode) stdout=$($so.Length)B stderr=$($se.Length)B ==="
-            if ($so) { Write-Host "  stdout: $so" }
-            if ($se) { Write-Host "  stderr: $se" }
-          }
-
-      - name: 分级冒烟（定位 x64 崩溃边界）
-        shell: pwsh
-        run: |
-          # 从最小程序开始逐级加复杂度，找出 x64 在哪一级崩
-          Set-Content tiny.pg 'fn void main(){ os.print("hi") }'
-          Set-Content ints.pg 'fn void main(){ os.printInt(1) os.printInt(22) os.printInt(333) }'
-          Set-Content arr.pg @'
-struct B { public int[:] v }
-fn void main(){
-  var b = B.new()
-  b.v.push(7)
-  os.printInt(b.v.len())
-}
-'@
-
-          foreach ($t in @('x86', 'x64')) {
-            foreach ($c in @('tiny', 'ints', 'arr')) {
-              $o = "sm-$t-$c.exe"
-              $log = "sm-$t-$c.log"
-              $err = "sm-$t-$c.err"
-              Remove-Item $o -Force -ErrorAction SilentlyContinue
-              $p = Start-Process -FilePath (Join-Path $PWD "dist/pureg-$t.exe") `
-                     -ArgumentList @("--target=$t", '-I', 'src', '-o', $o, "$c.pg") `
-                     -NoNewWindow -Wait -PassThru `
-                     -RedirectStandardOutput $log -RedirectStandardError $err
-              $ok = Test-Path $o
-              Write-Host "  [$t/$c] exit=$($p.ExitCode) 产物=$(if($ok){'有'}else{'无'})"
-              if (-not $ok) {
-                Get-Content $err -ErrorAction SilentlyContinue | Select-Object -First 5 | ForEach-Object { "    err: $_" }
-              }
-            }
-          }
-
-      - name: PE 端自举 fixpoint（x86 + x64）
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $failed = @()
-
-          foreach ($t in @('x86', 'x64')) {
-            Write-Host "=== $t ==="
-            $exe  = Join-Path $PWD "dist/pureg-$t.exe"
-            $gen1 = Join-Path $PWD "gen1-$t.exe"
-            $gen2 = Join-Path $PWD "gen2-$t.exe"
-            Remove-Item $gen1, $gen2 -Force -ErrorAction SilentlyContinue
-
-            # --- 第一次编译，显式抓 exit code 与输出 ---
-            $log1 = Join-Path $PWD "build-$t-gen1.log"
-            $p1 = Start-Process -FilePath $exe `
-                    -ArgumentList @("--target=$t", '-I', 'src', '-o', $gen1, 'main.pg') `
-                    -NoNewWindow -Wait -PassThru `
-                    -RedirectStandardOutput $log1 `
-                    -RedirectStandardError "build-$t-gen1.err"
-            Write-Host "  [gen1] exit=$($p1.ExitCode)"
-            Write-Host "  [gen1] stdout:"
-            Get-Content $log1 -ErrorAction SilentlyContinue | ForEach-Object { "    $_" }
-            $err1 = Get-Content "build-$t-gen1.err" -Raw -ErrorAction SilentlyContinue
-            if ($err1) { Write-Host "  [gen1] stderr:"; $err1 -split "`n" | ForEach-Object { "    $_" } }
-
-            if (-not (Test-Path $gen1)) {
-              Write-Host "::error::gen1-$t 未生成 (exit=$($p1.ExitCode))"
-              $failed += "$t/gen1"
-              continue
-            }
-
-            # --- 第二次编译 ---
-            $log2 = Join-Path $PWD "build-$t-gen2.log"
-            $p2 = Start-Process -FilePath $gen1 `
-                    -ArgumentList @("--target=$t", '-I', 'src', '-o', $gen2, 'main.pg') `
-                    -NoNewWindow -Wait -PassThru `
-                    -RedirectStandardOutput $log2 `
-                    -RedirectStandardError "build-$t-gen2.err"
-            Write-Host "  [gen2] exit=$($p2.ExitCode)"
-            Get-Content $log2 -ErrorAction SilentlyContinue | ForEach-Object { "    $_" }
-
-            if (-not (Test-Path $gen2)) {
-              Write-Host "::error::gen2-$t 未生成 (exit=$($p2.ExitCode))"
-              $failed += "$t/gen2"
-              continue
-            }
-
-            $h0 = (Get-FileHash $exe  -Algorithm SHA256).Hash
-            $h1 = (Get-FileHash $gen1 -Algorithm SHA256).Hash
-            $h2 = (Get-FileHash $gen2 -Algorithm SHA256).Hash
-
-            Write-Host "  release : $h0  $((Get-Item $exe).Length)"
-            Write-Host "  gen1    : $h1  $((Get-Item $gen1).Length)"
-            Write-Host "  gen2    : $h2  $((Get-Item $gen2).Length)"
-
-            if ($h1 -ne $h2) { Write-Host "::error::$t fixpoint failed (gen1 != gen2)"; $failed += "$t/fixpoint" }
-            elseif ($h0 -ne $h1) { Write-Host "::error::$t release binary does not reproduce itself"; $failed += "$t/reproduce" }
-            else { Write-Host "  $t fixpoint OK" }
-          }
-
-          if ($failed.Count -gt 0) {
-            Write-Host "::error::失败项: $($failed -join ', ')"
-            exit 1
-          }
-
-      - name: 生成的 PE 可执行
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $failed = @()
-
-          foreach ($t in @('x86', 'x64')) {
-            Write-Host "=== $t ==="
-            $exe = Join-Path $PWD "hello-$t.exe"
-            Remove-Item $exe -Force -ErrorAction SilentlyContinue
-
-            $comp = Join-Path $PWD "dist/pureg-$t.exe"
-            $p = Start-Process -FilePath $comp `
-                   -ArgumentList @("--target=$t", '-I', 'src', '-o', $exe, 'tests/lpi.pg') `
-                   -NoNewWindow -Wait -PassThru `
-                   -RedirectStandardOutput "hello-$t-build.log" `
-                   -RedirectStandardError "hello-$t-build.err"
-            Write-Host "  [build] exit=$($p.ExitCode)"
-            Get-Content "hello-$t-build.log" -ErrorAction SilentlyContinue | ForEach-Object { "    $_" }
-
-            if (-not (Test-Path $exe)) {
-              Write-Host "::error::$t 生成 PE 失败 (exit=$($p.ExitCode))"
-              $failed += "$t/build"
-              continue
-            }
-
-            $r = Start-Process -FilePath $exe -NoNewWindow -Wait -PassThru `
-                   -RedirectStandardOutput "hello-$t-out.txt" `
-                   -RedirectStandardError "hello-$t-err.txt"
-            $got = (Get-Content "hello-$t-out.txt" -ErrorAction SilentlyContinue |
-                      Where-Object { $_ -ne '' }) -join ','
-            $errText = Get-Content "hello-$t-err.txt" -Raw -ErrorAction SilentlyContinue
-            Write-Host "  [run] exit=$($r.ExitCode)  got='$got'"
-            if ($errText) { Write-Host "  [run] stderr: $errText" }
-
-            if ($got -ne '9,123,7') {
-              Write-Host "::error::$t 生成的 PE 输出不符（期望 9,123,7，实际 '$got'）"
-              $failed += "$t/output"
-            } else {
-              Write-Host "  $t generated PE runs OK"
-            }
-          }
-
-          if ($failed.Count -gt 0) { Write-Host "::error::失败项: $($failed -join ', ')"; exit 1 }
-
-      - name: 网络 —— http://baidu.com
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = Join-Path $PWD "http-win.exe"
-          Remove-Item $exe -Force -ErrorAction SilentlyContinue
-
-          $comp = Join-Path $PWD "dist/pureg-x64.exe"
-          $p = Start-Process -FilePath $comp `
-                 -ArgumentList @('--target=x64', '-I', 'src', '-o', $exe, 'tests/whttp.pg') `
-                 -NoNewWindow -Wait -PassThru `
-                 -RedirectStandardOutput "http-build.log" `
-                 -RedirectStandardError "http-build.err"
-          Write-Host "[build] exit=$($p.ExitCode)"
-          Get-Content "http-build.log" -ErrorAction SilentlyContinue | ForEach-Object { "  $_" }
-
-          if (-not (Test-Path $exe)) { Write-Host "::error::HTTP 客户端编译失败"; exit 1 }
-
-          $r = Start-Process -FilePath $exe -NoNewWindow -Wait -PassThru `
-                 -RedirectStandardOutput http-win.txt -RedirectStandardError http-win.err
-          Write-Host "[run] exit=$($r.ExitCode)"
-          $out = Get-Content http-win.txt -Raw -ErrorAction SilentlyContinue
-          Write-Host $out
-          Get-Content http-win.err -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  err: $_" }
-
-          if ($out -match 'HTTP/1.0 301') { Write-Host "HTTP OK" }
-          else { Write-Host "::error::HTTP 未返回预期状态行"; exit 1 }
+        run: pwsh -NoProfile -File release/ci-windows.ps1
 
       - name: 上传产物
         if: always()
@@ -335,12 +67,6 @@ fn void main(){
         with:
           name: selfhost-windows
           path: |
-            gen1-x86.exe
-            gen2-x86.exe
-            gen1-x64.exe
-            gen2-x64.exe
-            hello-x86.exe
-            hello-x64.exe
-            http-win.exe
-            http-win.txt
+            dist/pureg-x86.exe
+            dist/pureg-x64.exe
           if-no-files-found: ignore
