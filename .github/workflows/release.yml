@@ -65,14 +65,20 @@ jobs:
       - name: 引导编译器可运行性检查
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
+          # 注意：不能直接用 $ErrorActionPreference='Stop' 加 & $p -h，
+          # 因为 usage 故意 exit(1)，PowerShell 会把它当成整个步骤失败。
           foreach ($t in @('x86', 'x64')) {
             $p = "boot/pureg-$t.exe"
             if (-not (Test-Path $p)) { throw "缺少 $p" }
-            # -h 走 usage + exit，不碰编译流程，用来确认二进制本身能启动
-            & $p -h 2>$null | Out-Null
-            Write-Host "$t 可运行 (exit=$LASTEXITCODE)"
+
+            # 捕获输出，确认 usage 里出现 --target，说明这是新版本编译器
+            $out = & $p -h 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            Write-Host "$t : exit=$code 输出 $($out.Length) 字节"
+            if ($out.Length -eq 0) { throw "$t 没有任何输出" }
+            if ($out -notmatch 'target') { throw "$t 的 usage 里没有 --target，可能不是预期版本" }
           }
+          Write-Host "两个引导编译器都可运行"
 
       - name: 自举产出 gen1（三端）
         shell: pwsh
