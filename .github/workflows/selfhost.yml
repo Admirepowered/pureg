@@ -1,9 +1,12 @@
 name: selfhost
 
-# 自举验证：从 Release 下载三个平台二进制，在 Linux runner 上验证
-# 「用发布二进制重建源码」这条路是否真的走得通。
+# 自举验证：从 Release 下载三个平台二进制，验证「用发布二进制重建源码」。
 #
-# 全程不依赖 gcc —— 只用 Release 里的二进制。
+# 两个 runner 分工：
+#   linux   —— 用 pureg-linux.elf 做 ELF 自举 fixpoint，并编译/运行产物、访问 HTTP
+#   windows —— 用 pureg-x86.exe / pureg-x64.exe 做 PE 自举 fixpoint，并编译/运行产物、访问 HTTP
+#
+# 全程不依赖 gcc / llvm —— 只用 Release 里的二进制。
 
 on:
   push:
@@ -17,12 +20,15 @@ on:
         default: 'v0.1'
 
 env:
+  # workflow_dispatch 传了就用传的，否则默认 v0.1
   RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v0.1' }}
 
 jobs:
-  selfhost:
+  # ------------------------------------------------------------------
+  # Linux x64 ELF
+  # ------------------------------------------------------------------
+  linux:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
 
@@ -34,15 +40,13 @@ jobs:
           mkdir -p dist
           gh release download "$RELEASE_TAG" \
             --repo "${{ github.repository }}" \
-            --pattern 'pureg-*' \
+            --pattern 'pureg-linux.elf' \
             --dir dist
           chmod +x dist/pureg-linux.elf
           ls -l dist
 
       - name: 校验和
-        run: |
-          cd dist
-          sha256sum pureg-x86.exe pureg-x64.exe pureg-linux.elf
+        run: sha256sum dist/pureg-linux.elf
 
       - name: linux 端自举 fixpoint
         run: |
@@ -53,9 +57,9 @@ jobs:
           chmod +x gen1.elf
           ./gen1.elf -o gen2.elf main_linux.pg
 
-          H0=$(sha256sum < $C          | cut -d' ' -f1)
-          H1=$(sha256sum < gen1.elf    | cut -d' ' -f1)
-          H2=$(sha256sum < gen2.elf    | cut -d' ' -f1)
+          H0=$(sha256sum < $C       | cut -d' ' -f1)
+          H1=$(sha256sum < gen1.elf | cut -d' ' -f1)
+          H2=$(sha256sum < gen2.elf | cut -d' ' -f1)
 
           echo "release : $H0"
           echo "gen1    : $H1"
@@ -90,10 +94,129 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: selfhost-artifacts
+          name: selfhost-linux
           path: |
             gen1.elf
             gen2.elf
             hello.elf
             http.elf
+          if-no-files-found: ignore
+
+  # ------------------------------------------------------------------
+  # Windows x86 / x64 PE
+  # ------------------------------------------------------------------
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载 Release 二进制
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          gh release download "$env:RELEASE_TAG" `
+            --repo "${{ github.repository }}" `
+            --pattern 'pureg-*.exe' `
+            --dir dist
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: 校验和
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -Filter *.exe | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+            "{0,-18} {1,8}  {2}" -f $_.Name, $_.Length, $h
+          }
+
+      - name: PE 端自举 fixpoint（x86 + x64）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $failed = $false
+
+          foreach ($t in @('x86', 'x64')) {
+            Write-Host "=== $t ==="
+            $c    = "dist/pureg-$t.exe"
+            $gen1 = "gen1-$t.exe"
+            $gen2 = "gen2-$t.exe"
+            Remove-Item $gen1, $gen2 -Force -ErrorAction SilentlyContinue
+
+            & ".\$c" "--target=$t" -I src -o $gen1 main.pg
+            if (-not (Test-Path $gen1)) { Write-Host "::error::gen1-$t build failed"; $failed = $true; continue }
+
+            & ".\$gen1" "--target=$t" -I src -o $gen2 main.pg
+            if (-not (Test-Path $gen2)) { Write-Host "::error::gen2-$t build failed"; $failed = $true; continue }
+
+            $h0 = (Get-FileHash $c    -Algorithm SHA256).Hash
+            $h1 = (Get-FileHash $gen1 -Algorithm SHA256).Hash
+            $h2 = (Get-FileHash $gen2 -Algorithm SHA256).Hash
+
+            Write-Host "  release : $h0  $((Get-Item $c).Length)"
+            Write-Host "  gen1    : $h1  $((Get-Item $gen1).Length)"
+            Write-Host "  gen2    : $h2  $((Get-Item $gen2).Length)"
+
+            if ($h1 -ne $h2) { Write-Host "::error::$t fixpoint failed (gen1 != gen2)"; $failed = $true }
+            if ($h0 -ne $h1) { Write-Host "::error::$t release binary does not reproduce itself"; $failed = $true }
+            if (-not $failed) { Write-Host "  $t fixpoint OK" }
+          }
+
+          if ($failed) { exit 1 }
+
+      - name: 生成的 PE 可执行
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $failed = $false
+
+          foreach ($t in @('x86', 'x64')) {
+            Write-Host "=== $t ==="
+            $exe = "hello-$t.exe"
+            Remove-Item $exe -Force -ErrorAction SilentlyContinue
+
+            & ".\dist\pureg-$t.exe" "--target=$t" -I src -o $exe tests/lpi.pg
+            if (-not (Test-Path $exe)) { Write-Host "::error::$exe build failed"; $failed = $true; continue }
+
+            $out = & ".\$exe" 2>&1 | Out-String
+            $got = ($out -split "`r?`n" | Where-Object { $_ -ne '' }) -join ','
+            Write-Host "  got: $got"
+            if ($got -ne '9,123,7') { Write-Host "::error::$t 生成的 PE 输出不符（期望 9,123,7）"; $failed = $true }
+            else { Write-Host "  $t generated PE runs OK" }
+          }
+
+          if ($failed) { exit 1 }
+
+      - name: 网络 —— http://baidu.com
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = "http-win.exe"
+          Remove-Item $exe, http-win.txt -Force -ErrorAction SilentlyContinue
+
+          & ".\dist\pureg-x64.exe" "--target=x64" -I src -o $exe tests/whttp.pg
+          if (-not (Test-Path $exe)) { Write-Host "::error::http client build failed"; exit 1 }
+
+          $p = Start-Process -FilePath ".\$exe" -Wait -PassThru `
+                 -RedirectStandardOutput http-win.txt -ErrorAction SilentlyContinue
+          $out = Get-Content http-win.txt -Raw -ErrorAction SilentlyContinue
+          Write-Host $out
+
+          if ($out -match 'HTTP/1.0 301') { Write-Host "HTTP OK" }
+          else { Write-Host "::error::HTTP 未返回预期状态行"; exit 1 }
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selfhost-windows
+          path: |
+            gen1-x86.exe
+            gen2-x86.exe
+            gen1-x64.exe
+            gen2-x64.exe
+            hello-x86.exe
+            hello-x64.exe
+            http-win.exe
+            http-win.txt
           if-no-files-found: ignore
