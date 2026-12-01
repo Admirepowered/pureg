@@ -1,13 +1,26 @@
-# 发布附件（走 GitHub Release，不入库）
+# ---- 发布附件：一律不进仓库，走 GitHub Release ----
 dist/
+dist[0-9]*/
 dl/
-
-# 构建产物
-build/
+release-assets/
 *.exe
+*.elf
+*.dll
+*.pdb
 *.obj
 *.o
+*.a
+*.lib
+*.so
+*.dylib
+
+# 构建中间产物
+build/
 *.c.bak
+chk.c
+gen[0-9]*.c
+gen[0-9]*.exe
+gen[0-9]*.elf
 
 # 编辑器
 .vs/

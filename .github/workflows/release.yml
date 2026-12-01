@@ -1,0 +1,156 @@
+name: release
+
+# 打 tag 时自动构建三端二进制并上传到对应 Release。
+#
+# 触发：push 形如 v0.1.4 的 tag。
+# 流程：
+#   linux job    —— 用 C bootstrap 产三端二进制，验证 linux 端 fixpoint，
+#                   上传为 artifact
+#   windows job  —— 下载 artifact 里的 Windows 二进制，
+#                   在 Server 2025 上验证 x86/x64 fixpoint 与运行
+#   publish job  —— 两个 job 都通过后，把二进制挂到 Release 上
+#
+# 这样三端都经过真实验证才发布，不需要手动上传。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布到哪个 tag（需已存在）'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1. 构建
+  # ------------------------------------------------------------------
+  build:
+    name: 构建三端二进制
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 确定 tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # C bootstrap 需要一个能跑 PE 的编译器来生成 pg2.exe。
+      # 仓库里没有 pg2.exe（二进制不入库），所以这里从 pg0.c 重建整条链：
+      #   pg0.c --gcc--> pg0 --pgc.pg--> pg1.c --gcc--> pg1 --main.pg--> pg2.c
+      #   --gcc--> pg2（这才是完整的自举编译器）
+      - name: 安装依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+
+      - name: C bootstrap（pg0.c → pg2）
+        run: |
+          set -euo pipefail
+          mkdir -p build
+
+          # 第一代：pg0.c 只做前端 + 生成 C，用本机 gcc 编译
+          gcc -O2 -std=c99 -I runtime src/boot/pg0.c -o build/pg0
+
+          # pg0 把 pgc.pg 编成 C，再 gcc 成 pg1
+          ./build/pg0 -o build/pg1.c src/core/pgc.pg
+          gcc -O2 -std=c99 -I runtime build/pg1.c -o build/pg1
+
+          # pg1 把 main.pg 编成 C，再 gcc 成 pg2（完整自举编译器）
+          ./build/pg1 -o build/pg2.c main.pg
+          gcc -O2 -std=c99 -I runtime build/pg2.c -o build/pg2
+
+          ls -l build/
+
+      - name: 构建三端
+        run: |
+          set -euo pipefail
+          bash release/build-release.sh
+
+      - name: 上传二进制（供 windows job 与发布使用）
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries
+          path: |
+            dist/pureg-x86.exe
+            dist/pureg-x64.exe
+            dist/pureg-linux.elf
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # 2. 在真实 Windows 上验证 PE
+  # ------------------------------------------------------------------
+  verify-windows:
+    name: 验证 Windows 二进制
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取二进制
+        uses: actions/download-artifact@v4
+        with:
+          name: release-binaries
+          path: dist
+
+      - name: 自举验证
+        shell: pwsh
+        run: pwsh -NoProfile -File release/ci-windows.ps1 -BinDir dist
+
+  # ------------------------------------------------------------------
+  # 3. 发布
+  # ------------------------------------------------------------------
+  publish:
+    name: 上传到 Release
+    needs: [build, verify-windows]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.build.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取二进制
+        uses: actions/download-artifact@v4
+        with:
+          name: release-binaries
+          path: dist
+
+      - name: 上传附件
+        run: |
+          set -euo pipefail
+          echo "目标 tag: $TAG"
+          ls -l dist
+
+          # Release 不存在就先创建（tag 已 push 的情况下通常已存在）
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG 不存在，创建空 Release"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "PureG $TAG" --notes "见 release/README.md"
+          fi
+
+          # --clobber 允许覆盖同名附件，便于重跑
+          gh release upload "$TAG" \
+            dist/pureg-x86.exe \
+            dist/pureg-x64.exe \
+            dist/pureg-linux.elf \
+            dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+          echo
+          echo "附件清单："
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[] | "  \(.name)  \(.size) bytes"'
