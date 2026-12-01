@@ -46,13 +46,23 @@ function Add-Failure([string]$what) {
 # --------------------------------------------------------------------
 if (-not $BinDir) {
     Write-Host "== 下载 Release $tag ==" -ForegroundColor Cyan
-    $BinDir = Join-Path $repoRoot 'dist'
-    New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-    gh release download $tag --repo $repo --pattern 'pureg-*.exe' --dir $BinDir
+    $BinDir = 'dist'
+    $distAbs = Join-Path $repoRoot $BinDir
+    New-Item -ItemType Directory -Path $distAbs -Force | Out-Null
+    gh release download $tag --repo $repo --pattern 'pureg-*.exe' --dir $distAbs
 }
 
-$x86 = Join-Path $repoRoot (Join-Path $BinDir 'pureg-x86.exe')
-$x64 = Join-Path $repoRoot (Join-Path $BinDir 'pureg-x64.exe')
+# BinDir 可能是绝对路径（CI 里由脚本自己算出来），
+# 也可能是相对仓库根的路径（本地手动传）。
+# Join-Path 遇到绝对路径会把它拼到前面，所以要显式判断。
+if ([System.IO.Path]::IsPathRooted($BinDir)) {
+    $distAbs = $BinDir
+} else {
+    $distAbs = Join-Path $repoRoot $BinDir
+}
+
+$x86 = Join-Path $distAbs 'pureg-x86.exe'
+$x64 = Join-Path $distAbs 'pureg-x64.exe'
 foreach ($p in @($x86, $x64)) {
     if (-not (Test-Path $p)) { throw "找不到二进制: $p" }
 }
