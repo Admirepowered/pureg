@@ -5,7 +5,7 @@
 #   pwsh release/ci-windows.ps1 -BinDir dist     # 用已有二进制，跳过下载
 #
 # 环境变量：
-#   RELEASE_TAG          默认 v0.1.2
+#   RELEASE_TAG          默认 v0.1.3
 #   GITHUB_REPOSITORY    默认 Admirepowered/pureg
 #
 # 验证内容：
@@ -28,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
-$tag  = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v0.1.2' }
+$tag  = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v0.1.3' }
 $repo = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'Admirepowered/pureg' }
 
 $work = Join-Path $env:TEMP ("pureg-ci-" + [guid]::NewGuid().ToString('N').Substring(0, 8))

@@ -7,7 +7,7 @@
 #   ./release/ci-linux.sh dist/pureg-linux.elf   # 用指定二进制，跳过下载
 #
 # 环境变量：
-#   RELEASE_TAG          默认 v0.1.2
+#   RELEASE_TAG          默认 v0.1.3
 #   GITHUB_REPOSITORY    默认 Admirepowered/pureg
 #
 # 验证内容：
@@ -19,7 +19,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-TAG="${RELEASE_TAG:-v0.1.2}"
+TAG="${RELEASE_TAG:-v0.1.3}"
 REPO="${GITHUB_REPOSITORY:-Admirepowered/pureg}"
 BIN="${1:-}"
 
