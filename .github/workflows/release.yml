@@ -80,6 +80,10 @@ jobs:
           }
           Write-Host "两个引导编译器都可运行"
 
+          # 调用过 exit(1) 的 usage 之后，$LASTEXITCODE 仍是 1，
+          # 步骤结束时会以这个值作为退出码。显式清零。
+          exit 0
+
       - name: 自举产出 gen1（三端）
         shell: pwsh
         run: |
