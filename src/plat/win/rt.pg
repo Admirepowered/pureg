@@ -179,13 +179,23 @@ fn void rt_emit_alloc(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RBX)
 	asm.mov_rr(a, asm.RBX, asm.RAX)                 // rbx = size
 	if asm.is64(a) {
-		// x64：直接装寄存器，shadow space + 8 字节垫片保证 16 对齐
+		// x64 调用约定要求 call 时 rsp 是 16 的倍数。
+		//
+		// 调用点未必对齐：例如数组扩容路径在 push 过一个寄存器之后
+		// 才进来，此时 rsp % 16 == 8。固定 sub 40（32 shadow + 8 垫片）
+		// 只在「进入时 rsp % 16 == 8」成立，其余情况会让 HeapAlloc
+		// 内部的 SSE 指令踩到栈 -> 0xC0000005。
+		//
+		// 做法：先把原 rsp 存进一个专用槽，sub 之后强制 and rsp,-16，
+		// 调用结束再从槽里精确恢复。
+		asm.mov_ea_r(a, WIN_ALLOC_RSP, asm.RSP)
 		asm.mov_r_ea(a, asm.RCX, rt_slot(RT_HEAP))
 		asm.mov_ri(a, asm.RDX, 8)
 		asm.mov_rr(a, asm.R8, asm.RBX)
-		asm.sub_ri(a, asm.RSP, 40)
+		asm.sub_ri(a, asm.RSP, 32)
+		asm.and_ri(a, asm.RSP, -16)
 		asm.call_ea(a, pe.pe_iat_addr(p, r.heap_alloc))
-		asm.add_ri(a, asm.RSP, 40)
+		asm.mov_r_ea(a, asm.RSP, WIN_ALLOC_RSP)
 	} else {
 		// x86 stdcall：参数从右往左压（size, flags, hHeap）
 		asm.push_r(a, asm.RBX)
@@ -1436,6 +1446,10 @@ var RT_SOCKADDR: int = 1024    // sockaddr_in 16 字节
 var RT_WSA: int = 1040         // WSADATA（约 400 字节）
 var RT_RECVBUF: int = 1536     // 接收缓冲
 var RT_RECVBUF_SIZE: int = 8192
+
+// rt_emit_alloc 保存/恢复 rsp 用的专用槽（.data 内 0xF8 偏移，
+// 避开 SLOT_RSP_SAVE 的 0xF0 与其它运行时槽）
+var WIN_ALLOC_RSP: int = 0x4010F8
 
 // WSAStartup(0x0202, &WSADATA) —— 幂等，只在首次调用时真正执行
 fn void rt_emit_wsa_startup(Asm a, PeImage p, RtImports r){
