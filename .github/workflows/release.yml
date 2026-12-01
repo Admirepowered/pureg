@@ -75,23 +75,22 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path dist -Force | Out-Null
 
-          # C bootstrap 产出的 pg2 是第一代：它的代码生成与 PureG 后端
-          # 有细微差异，跑 --target=linux 会破坏全局状态。
-          # 先让它自举一轮得到第二代（PureG 后端产出），第二代才支持三端。
+          # pg2 是 C bootstrap 产物（gcc 编 pgc.pg 转出的 C）。
+          # 先让它自举一轮得到 s2 —— s2 才是 PureG 后端产的编译器，
+          # 三端目标都靠它生成。
           ./build/pg2.exe --target=x64 -I src -o build/s2.exe main.pg
 
-          # 第二代产第一轮，再自举一轮，发布用「收敛后」的产物。
-          # 实测：x86 与 linux 的 C→PureG 第一代与 fixpoint 有差异
-          # （334336 vs 304128、以及 ELF 的哈希不同），x64 恰好相同。
+          # s2 产第一轮
           ./build/s2.exe --target=x86   -I src -o build/t1-x86.exe   main.pg
           ./build/s2.exe --target=x64   -I src -o build/t1-x64.exe   main.pg
           ./build/s2.exe --target=linux -I src -o build/t1-linux.elf main.pg
 
+          # Windows 两端再自举一轮取收敛版
+          # （C bootstrap 直产的 x86 与 fixpoint 有差异，x64 恰好一致）
           ./build/t1-x86.exe --target=x86 -I src -o dist/pureg-x86.exe main.pg
           ./build/t1-x64.exe --target=x64 -I src -o dist/pureg-x64.exe main.pg
 
-          # linux：Windows 上跑不了 ELF，交给 ubuntu job 收敛
-          # 这里先把第一轮 ELF 放进 dist，verify-linux 会替换成收敛版
+          # linux：Windows 上跑不了 ELF，交给 verify-linux job 收敛
           Copy-Item build/t1-linux.elf dist/pureg-linux.elf
 
           Get-ChildItem dist | Format-Table Name, Length
