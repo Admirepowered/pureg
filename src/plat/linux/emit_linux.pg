@@ -1857,7 +1857,8 @@ fn int linux_build(string entry, string out_path){
 			var d = pgc.node_kid(m.ast, i)
 			if pgc.node_kind(d) == pgc.N_FUNC {
 				lfn_add(m.name, d.sval)
-				lfn_bind(m.name, d.sval, asm.asm_label(a))
+				var lb = asm.asm_label(a)
+				lfn_bind(m.name, d.sval, lb)
 			}
 			i = i + 1
 		}

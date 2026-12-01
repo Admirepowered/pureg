@@ -55,7 +55,10 @@ fn ElfImage elf_new(){
 	var e = ElfImage.new()
 	e.entry_rva = ELF_TEXT_RVA
 	e.mode = 64
-	// .data 预留运行时槽区
+	// .data 预留运行时槽区（256 字节）
+	// 不用 [] 空字面量再 push：那会走扩容路径，
+	// 在「编译器被 C 后端产出、又在 Windows 上跑 Linux 后端」时
+	// 扩容会失败。这里直接一次性填够。
 	var i = 0
 	while i < 256 {
 		e.data.push(0)
@@ -63,7 +66,6 @@ fn ElfImage elf_new(){
 	}
 	return e
 }
-
 fn int elf_imgbase(int mode){
 	return ELF_BASE
 }

@@ -103,6 +103,14 @@ fn Asm asm_new_mode(int base, int mode){
 	var a = Asm.new()
 	a.base = base
 	a.mode = mode
+	// 显式初始化容器字段。
+	// 不能依赖 Type.new() 的字段初始化：C 后端产出的编译器
+	// 里 new 只分配内存，数组/结构体字段留 0，
+	// 第一次 a.labels.items.push 就会解引用空指针。
+	a.buf = []
+	a.fixups = fixup_list_new()
+	a.labels = label_list_new()
+	a.subs = asm_list_new()
 	return a
 }
 
@@ -1000,4 +1008,24 @@ fn void shr_rr(Asm a, int dst, int cnt){
 	rex_w(a, 0, dst)
 	b8(a, 0xD3)
 	b8(a, 0xE8 + (dst & 7))
+}
+// 容器结构体的显式构造。
+// C 后端产出的编译器里 Type.new() 只分配内存，
+// 数组字段留 0，必须手动初始化。
+fn LabelList label_list_new(){
+	var l = LabelList.new()
+	l.items = []
+	return l
+}
+
+fn FixupList fixup_list_new(){
+	var l = FixupList.new()
+	l.items = []
+	return l
+}
+
+fn AsmList asm_list_new(){
+	var l = AsmList.new()
+	l.items = []
+	return l
 }

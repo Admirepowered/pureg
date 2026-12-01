@@ -20,6 +20,7 @@
 // ===================================================================
 
 import core.emit
+import plat.linux.emit_linux
 
 fn void usage(){
 	os.eprint("pg <-> PureG compiler (x86-32, no external toolchain)")
@@ -27,7 +28,8 @@ fn void usage(){
 	os.eprint("  source   省略时在当前目录查找 main.pg；也可传目录")
 	os.eprint("  -o NAME  输出文件名（默认同名 .exe）")
 	os.eprint("  -I DIR   追加 import 搜索目录")
-	os.eprint("  --target=x86|x64  目标位数（默认与本编译器一致）")
+	os.eprint("  --target=x86|x64   PE32 / PE32+")
+	os.eprint("  --target=linux     ELF64 (Linux x86-64)")
 	os.eprint("  -h       显示帮助")
 	os.exit(1)
 }
@@ -59,11 +61,13 @@ fn string resolve_entry(string arg){
 }
 
 // 默认输出名：入口去掉 .pg 加 .exe
-fn string default_output(string entry){
+fn string default_output(string entry, bool linux){
+	var ext = ".exe"
+	if linux { ext = ".elf" }
 	if ends_with(entry, ".pg") {
-		return entry.sub(0, entry.len() - 3) + ".exe"
+		return entry.sub(0, entry.len() - 3) + ext
 	}
-	return entry + ".exe"
+	return entry + ext
 }
 
 // 本编译器自身的目标位数。
@@ -80,6 +84,7 @@ fn void main(){
 	var out_path = ""
 	var src = ""
 	var mode = self_mode()
+	var want_linux = false
 	var i = 1
 	while i < argc {
 		var a = os.arg(i)
@@ -93,9 +98,12 @@ fn void main(){
 			emit.add_include(os.arg(i))
 		} else if a == "--target=x86" || a == "--target=32" {
 			mode = 32
+			want_linux = false
 		} else if a == "--target=x64" || a == "--target=64" {
 			mode = 64
-
+			want_linux = false
+		} else if a == "--target=linux" || a == "--target=elf" {
+			want_linux = true
 		} else if a == "-h" || a == "--help" {
 			usage()
 		} else if src.len() == 0 {
@@ -107,7 +115,13 @@ fn void main(){
 	}
 
 	var entry = resolve_entry(src)
-	if out_path.len() == 0 { out_path = default_output(entry) }
+	if out_path.len() == 0 { out_path = default_output(entry, want_linux) }
+
+	if want_linux {
+		var ln = emit_linux.linux_build(entry, out_path)
+		os.print("pg: " + entry + " -> " + out_path + "  (x64 ELF64, " + ln.str() + " bytes)")
+		return
+	}
 
 	var n = emit.build_target(entry, out_path, mode)
 	os.print("pg: " + entry + " -> " + out_path + "  (" + target_label(mode) + ", " + n.str() + " bytes)")

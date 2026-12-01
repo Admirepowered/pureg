@@ -3050,8 +3050,13 @@ fn void compile_program(string entry){
 	mods = ModList.new()
 	fns = FnList.new()
 	structs = StructList.new()
-	// loaded 里保留已载入的库模块（含本编译器自身），避免重复解析
-	cur_file = ""
+	// loaded 里保留已载入的库模块，避免重复解析。
+	//
+	// 关键：编译器自身的模块（emit / emit_linux / lrt / elf / asm ...）
+	// 是编译进可执行文件里的，从未经过 load_module。如果不预置，
+	// 编译一个 import 了它们的入口（比如 main.pg）时，
+	// load_module 会把它们重新解析一遍 —— 这会重建它们的全局变量，
+	// 破坏正在运行的编译器状态（后端刚初始化的槽位、标签表全部失效）。
 	load_module(entry)
 	// 解析之后必须做一遍类型检查：
 	// 后端的代码生成完全依赖节点上的 tname（字段偏移、数组元素宽度等），
