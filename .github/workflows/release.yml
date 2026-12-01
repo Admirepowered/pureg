@@ -75,15 +75,24 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path dist -Force | Out-Null
 
-          # Windows 两端：pg2 自举一轮，取第二代
-          ./build/pg2.exe --target=x86 -I src -o build/s1-x86.exe main.pg
-          ./build/pg2.exe --target=x64 -I src -o build/s1-x64.exe main.pg
-          ./build/s1-x86.exe --target=x86 -I src -o dist/pureg-x86.exe main.pg
-          ./build/s1-x64.exe --target=x64 -I src -o dist/pureg-x64.exe main.pg
+          # C bootstrap 产出的 pg2 是第一代：它的代码生成与 PureG 后端
+          # 有细微差异，跑 --target=linux 会破坏全局状态。
+          # 先让它自举一轮得到第二代（PureG 后端产出），第二代才支持三端。
+          ./build/pg2.exe --target=x64 -I src -o build/s2.exe main.pg
 
-          # Linux 端：先得到「内含 Linux 后端的 PE」，再用它产 ELF
-          ./build/pg2.exe -I src -o build/pglinux.exe main_linux.pg
-          ./build/pglinux.exe -o dist/pureg-linux.elf main_linux.pg
+          # 第二代产第一轮，再自举一轮，发布用「收敛后」的产物。
+          # 实测：x86 与 linux 的 C→PureG 第一代与 fixpoint 有差异
+          # （334336 vs 304128、以及 ELF 的哈希不同），x64 恰好相同。
+          ./build/s2.exe --target=x86   -I src -o build/t1-x86.exe   main.pg
+          ./build/s2.exe --target=x64   -I src -o build/t1-x64.exe   main.pg
+          ./build/s2.exe --target=linux -I src -o build/t1-linux.elf main.pg
+
+          ./build/t1-x86.exe --target=x86 -I src -o dist/pureg-x86.exe main.pg
+          ./build/t1-x64.exe --target=x64 -I src -o dist/pureg-x64.exe main.pg
+
+          # linux：Windows 上跑不了 ELF，交给 ubuntu job 收敛
+          # 这里先把第一轮 ELF 放进 dist，verify-linux 会替换成收敛版
+          Copy-Item build/t1-linux.elf dist/pureg-linux.elf
 
           Get-ChildItem dist | Format-Table Name, Length
 
@@ -186,7 +195,7 @@ jobs:
           name: release-binaries
           path: dist
 
-      - name: 验证 ELF 自举（并产出最终发布用的第二代）
+      - name: 验证 ELF 自举（并产出收敛后的发布产物）
         run: |
           set -euo pipefail
           BIN=dist/pureg-linux.elf
@@ -195,10 +204,10 @@ jobs:
           file "$BIN"
           sha256sum "$BIN"
 
-          # 第一代（Windows 上产）→ 第二代（纯自举，与 fixpoint 一致）
-          "$BIN" -o gen2.elf main_linux.pg
+          # 第一代（Windows 上由 C bootstrap 链产）→ 第二代 → 第三代
+          "$BIN" --target=linux -I src -o gen2.elf main.pg
           chmod +x gen2.elf
-          ./gen2.elf -o gen3.elf main_linux.pg
+          ./gen2.elf --target=linux -I src -o gen3.elf main.pg
 
           H1=$(sha256sum < "$BIN"     | cut -d' ' -f1)
           H2=$(sha256sum < gen2.elf   | cut -d' ' -f1)
@@ -211,15 +220,14 @@ jobs:
           [ "$H2" = "$H3" ] || { echo "::error::linux fixpoint 失败 (gen2 != gen3)"; exit 1; }
           echo "linux fixpoint OK"
 
-          # 用第二代替换发布产物
           cp gen2.elf "$BIN"
           chmod +x "$BIN"
-          echo "发布产物已换成第二代: $(sha256sum < "$BIN" | cut -d' ' -f1)"
+          echo "发布产物已换成收敛版: $(sha256sum < "$BIN" | cut -d' ' -f1)"
 
       - name: 功能自检（编 hello 并运行）
         run: |
           set -euo pipefail
-          ./dist/pureg-linux.elf -o hello.elf tests/lpi.pg
+          ./dist/pureg-linux.elf --target=linux -I src -o hello.elf tests/lpi.pg
           chmod +x hello.elf
           GOT=$(./hello.elf | tr '\n' ',' | sed 's/,$//')
           echo "hello: $GOT"
