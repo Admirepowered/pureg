@@ -186,7 +186,7 @@ jobs:
           name: release-binaries
           path: dist
 
-      - name: 验证 ELF 自举
+      - name: 验证 ELF 自举（并产出最终发布用的第二代）
         run: |
           set -euo pipefail
           BIN=dist/pureg-linux.elf
@@ -195,20 +195,26 @@ jobs:
           file "$BIN"
           sha256sum "$BIN"
 
-          "$BIN" -o build-l1.elf main_linux.pg
-          chmod +x build-l1.elf
-          ./build-l1.elf -o build-l2.elf main_linux.pg
+          # 第一代（Windows 上产）→ 第二代（纯自举，与 fixpoint 一致）
+          "$BIN" -o gen2.elf main_linux.pg
+          chmod +x gen2.elf
+          ./gen2.elf -o gen3.elf main_linux.pg
 
-          H0=$(sha256sum < "$BIN"          | cut -d' ' -f1)
-          H1=$(sha256sum < build-l1.elf    | cut -d' ' -f1)
-          H2=$(sha256sum < build-l2.elf    | cut -d' ' -f1)
-          echo "release : $H0"
-          echo "gen1    : $H1"
-          echo "gen2    : $H2"
+          H1=$(sha256sum < "$BIN"     | cut -d' ' -f1)
+          H2=$(sha256sum < gen2.elf   | cut -d' ' -f1)
+          H3=$(sha256sum < gen3.elf   | cut -d' ' -f1)
+          echo "gen1(win) : $H1"
+          echo "gen2      : $H2"
+          echo "gen3      : $H3"
 
-          [ "$H1" = "$H2" ] || { echo "::error::linux fixpoint 失败"; exit 1; }
-          [ "$H0" = "$H1" ] || { echo "::error::linux 未复现自身"; exit 1; }
+          # gen2 == gen3 即 fixpoint；发布用 gen2
+          [ "$H2" = "$H3" ] || { echo "::error::linux fixpoint 失败 (gen2 != gen3)"; exit 1; }
           echo "linux fixpoint OK"
+
+          # 用第二代替换发布产物
+          cp gen2.elf "$BIN"
+          chmod +x "$BIN"
+          echo "发布产物已换成第二代: $(sha256sum < "$BIN" | cut -d' ' -f1)"
 
       - name: 功能自检（编 hello 并运行）
         run: |
@@ -219,6 +225,13 @@ jobs:
           echo "hello: $GOT"
           [ "$GOT" = '9,123,7' ] || { echo "::error::输出不符"; exit 1; }
           echo OK
+
+      - name: 回传最终 ELF
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-linux
+          path: dist/pureg-linux.elf
+          if-no-files-found: error
 
   # ------------------------------------------------------------------
   # 发布
@@ -232,10 +245,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 取产物
+      - name: 取 PE 产物
         uses: actions/download-artifact@v4
         with:
           name: release-binaries
+          path: dist
+
+      - name: 取最终 ELF（覆盖第一代）
+        uses: actions/download-artifact@v4
+        with:
+          name: final-linux
           path: dist
 
       - name: 生成校验和
