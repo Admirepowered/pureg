@@ -714,7 +714,9 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 fn void gen_expr(Ctx c, FnTable ft, pgc.Node e){
 	var a = c.a
 	if e.kind == pgc.N_INT {
-		asm.mov_ri(a, asm.RAX, e.ival)
+		// 用 64 位装载：e.ival 可能超过 32 位
+		// （密码学常量、时间戳、大整数等）
+		asm.mov_ri64(a, asm.RAX, e.ival)
 		return
 	}
 	if e.kind == pgc.N_FLOAT {
@@ -944,11 +946,13 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 			var foff = field_offset_asm(a, pgc.kid(lhs, 0).tname, lhs.sval)
 			if foff < 0 { foff = 0 }
 			asm.pop_r(a, asm.RCX)
-			if field_is_ptr(pgc.kid(lhs, 0).tname, lhs.sval) {
-				asm.mov_mr(a, asm.RAX, foff, asm.RCX)
-			} else {
-				asm.mov_mr32(a, asm.RAX, foff, asm.RCX)
-			}
+			// 字段一律按 8 字节写。
+			// 原先 int 字段用 mov_mr32，高 32 位被丢弃 —— 于是
+			// Tok.ival / Node.ival 存不下 64 位字面量，
+			// 0x100000000 变成 0，密码学常量全废。
+			// 结构体字段本来就按 8 字节分配（见 gen_struct_new），
+			// 这里对齐成 64 位存储不会越界。
+			asm.mov_mr(a, asm.RAX, foff, asm.RCX)
 			return
 		}
 		if lhs.kind == pgc.N_INDEX {

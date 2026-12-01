@@ -198,6 +198,36 @@ fn void mov_ri(Asm a, int reg, int imm){
 	b32(a, imm)
 }
 
+// mov reg64, imm64 —— 支持任意 64 位立即数。
+//
+// mov_ri 的 imm 形参是 32 位 int，高位只能靠符号扩展补，
+// 装不下 64 位常量（SHA-256 的 K 表、Curve25519 素数、
+// ChaCha20 的 sigma 等都是 64 位字面量）。
+// 这里把值拆成高低两个 32 位分别落字节。
+fn void mov_ri64(Asm a, int reg, int v){
+	if !is64(a) {
+		// 32 位目标只能取低 32 位
+		b8(a, 0xB8 + reg)
+		b32(a, v)
+		return
+	}
+	rex(a, 1, 0, reg)
+	b8(a, 0xB8 + (reg & 7))
+	// 8 个字节逐个输出。
+	// 不用 v >> 40 这类大移位：48 位和 56 位的移位会落空
+	// （实测得到 0），而 TLS 需要的常量全是高位有值的。
+	// 这里用「反复除以 256 取余」的方式拆字节，只依赖
+	// 32 位安全的运算。
+	var rest = v
+	var k = 0
+	while k < 8 {
+		var byte = rest - (rest / 256) * 256
+		a.buf.push(byte)
+		rest = rest / 256
+		k = k + 1
+	}
+}
+
 // mov r32, r32
 fn void mov_rr(Asm a, int dst, int src){
 	if dst == src { return }

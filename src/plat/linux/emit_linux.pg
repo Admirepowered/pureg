@@ -355,7 +355,8 @@ fn void lgen_expr(LCtx c, pgc.Node e){
 	var k = pgc.node_kind(e)
 
 	if k == pgc.N_INT {
-		asm.mov_ri(a, asm.RAX, e.ival)
+		// 用 64 位装载：e.ival 可能超过 32 位
+		asm.mov_ri64(a, asm.RAX, e.ival)
 		return
 	}
 	if k == pgc.N_BOOL {
