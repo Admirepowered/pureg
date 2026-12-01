@@ -136,9 +136,25 @@ jobs:
           Write-Host "OS: $([System.Environment]::OSVersion.VersionString)"
           Write-Host "Arch: $env:PROCESSOR_ARCHITECTURE"
           Write-Host "pwsh: $($PSVersionTable.PSVersion)"
-          # 确认两个 PE 都能被系统识别为可执行
           foreach ($f in Get-ChildItem dist -Filter *.exe) {
             Write-Host "$($f.Name): $($f.Length) bytes"
+          }
+
+      - name: 最小冒烟（两个二进制分别跑 -h）
+        shell: pwsh
+        run: |
+          # 只在有诊断价值时失败，不作为最终结论
+          foreach ($t in @('x86', 'x64')) {
+            $e = Join-Path $PWD "dist/pureg-$t.exe"
+            $o = Join-Path $PWD "smoke-$t.out"
+            $er = Join-Path $PWD "smoke-$t.err"
+            $p = Start-Process -FilePath $e -ArgumentList '-h' -NoNewWindow -Wait -PassThru `
+                   -RedirectStandardOutput $o -RedirectStandardError $er
+            $so = Get-Content $o -Raw -ErrorAction SilentlyContinue
+            $se = Get-Content $er -Raw -ErrorAction SilentlyContinue
+            Write-Host "=== $t -h : exit=$($p.ExitCode) stdout=$($so.Length)B stderr=$($se.Length)B ==="
+            if ($so) { Write-Host "  stdout: $so" }
+            if ($se) { Write-Host "  stderr: $se" }
           }
 
       - name: PE 端自举 fixpoint（x86 + x64）
