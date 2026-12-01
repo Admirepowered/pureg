@@ -157,6 +157,39 @@ jobs:
             if ($se) { Write-Host "  stderr: $se" }
           }
 
+      - name: 分级冒烟（定位 x64 崩溃边界）
+        shell: pwsh
+        run: |
+          # 从最小程序开始逐级加复杂度，找出 x64 在哪一级崩
+          Set-Content tiny.pg 'fn void main(){ os.print("hi") }'
+          Set-Content ints.pg 'fn void main(){ os.printInt(1) os.printInt(22) os.printInt(333) }'
+          Set-Content arr.pg @'
+struct B { public int[:] v }
+fn void main(){
+  var b = B.new()
+  b.v.push(7)
+  os.printInt(b.v.len())
+}
+'@
+
+          foreach ($t in @('x86', 'x64')) {
+            foreach ($c in @('tiny', 'ints', 'arr')) {
+              $o = "sm-$t-$c.exe"
+              $log = "sm-$t-$c.log"
+              $err = "sm-$t-$c.err"
+              Remove-Item $o -Force -ErrorAction SilentlyContinue
+              $p = Start-Process -FilePath (Join-Path $PWD "dist/pureg-$t.exe") `
+                     -ArgumentList @("--target=$t", '-I', 'src', '-o', $o, "$c.pg") `
+                     -NoNewWindow -Wait -PassThru `
+                     -RedirectStandardOutput $log -RedirectStandardError $err
+              $ok = Test-Path $o
+              Write-Host "  [$t/$c] exit=$($p.ExitCode) 产物=$(if($ok){'有'}else{'无'})"
+              if (-not $ok) {
+                Get-Content $err -ErrorAction SilentlyContinue | Select-Object -First 5 | ForEach-Object { "    err: $_" }
+              }
+            }
+          }
+
       - name: PE 端自举 fixpoint（x86 + x64）
         shell: pwsh
         run: |
