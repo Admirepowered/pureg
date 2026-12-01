@@ -2,19 +2,19 @@ name: release
 
 # 打 tag 时自动构建三端二进制并上传到 Release。
 #
-# 为什么用 windows-latest 构建：
-#   Windows 上 x86 / x64 / linux 三种产物都能在本机执行验证
-#   （linux 端用 WSL 跑）。ubuntu runner 上 PE 跑不了，
-#   Windows 产物只能停在一代。
+# 两个构建 job（各管各的，互不依赖本机能力之外的东西）：
+#   build-linux   (ubuntu-latest)  —— 从 pg0.c 走完 C bootstrap，
+#                                    产 pureg-linux.elf，做 ELF fixpoint
+#   build-windows (windows-latest) —— 从 pg0.c 走完 C bootstrap，
+#                                    产 pureg-x86.exe / pureg-x64.exe，
+#                                    做 PE fixpoint 与运行自检
+#   publish       (ubuntu-latest)  —— 合并两边的产物，挂到 Release
 #
-# 流程：
-#   build-and-verify (windows-latest)
-#     - 从 pg0.c 走完 C bootstrap，得到完整自举编译器
-#     - 产三端二进制
-#     - x86/x64 直接自举验证；linux 端在 WSL 里验证
-#     - 上传 artifact
-#   publish (ubuntu-latest)
-#     - 取 artifact，挂到对应 Release
+# 为什么分两个 job：
+#   windows-latest 没有 WSL 发行版，跑不了 ELF；
+#   ubuntu-latest 跑不了 PE。各建各的最省事，也不依赖交叉执行。
+#
+# 仓库里不放二进制，所以两边都从 src/boot/pg0.c 现场重建。
 
 on:
   push:
@@ -29,34 +29,64 @@ on:
 permissions:
   contents: write
 
+env:
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
 jobs:
-  build-and-verify:
-    name: 构建并验证三端
-    runs-on: windows-latest
-    outputs:
-      tag: ${{ steps.meta.outputs.tag }}
+  # ------------------------------------------------------------------
+  # Linux ELF
+  # ------------------------------------------------------------------
+  build-linux:
+    name: 构建 linux ELF
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: 确定 tag
-        id: meta
-        shell: pwsh
+      - name: C bootstrap
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "tag=${{ github.event.inputs.tag }}" >> $env:GITHUB_OUTPUT
-          } else {
-            "tag=$env:GITHUB_REF_NAME" >> $env:GITHUB_OUTPUT
-          }
+          set -euo pipefail
+          mkdir -p build
 
-      - name: 检查工具链
-        shell: pwsh
+          gcc -O2 -std=c99 -I runtime src/boot/pg0.c -o build/pg0
+          ./build/pg0 -o build/pg1.c -I src src/core/pgc.pg
+          gcc -O2 -std=c99 -I runtime build/pg1.c -o build/pg1
+          ./build/pg1 -o build/pg2.c -I src main.pg
+          gcc -O2 -std=c99 -I runtime build/pg2.c -o build/pg2
+
+          ls -l build/
+
+      - name: 构建 linux ELF
         run: |
-          gcc --version | Select-Object -First 1
-          Write-Host "wsl: $((wsl -e echo ok) 2>&1)"
+          set -euo pipefail
+          mkdir -p dist
 
-      # 仓库里不放二进制，所以从 pg0.c 起重建整条链：
-      #   pg0.c --gcc--> pg0 --pgc.pg--> pg1.c --gcc--> pg1
-      #   --main.pg--> pg2.c --gcc--> pg2（完整自举编译器）
+          # 先自举一轮拿第二代（C bootstrap 产物是第一代）
+          ./build/pg2 -I src -o build/s1-linux.elf main_linux.pg
+          chmod +x build/s1-linux.elf
+          ./build/s1-linux.elf -o dist/pureg-linux.elf main_linux.pg
+          chmod +x dist/pureg-linux.elf
+
+          ls -l dist/
+
+      - name: 验证 ELF 自举
+        run: bash release/verify-linux-in-wsl.sh
+
+      - name: 上传 ELF
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-linux
+          path: dist/pureg-linux.elf
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # Windows PE
+  # ------------------------------------------------------------------
+  build-windows:
+    name: 构建 windows PE
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
       - name: C bootstrap
         shell: pwsh
         run: |
@@ -80,140 +110,82 @@ jobs:
 
           Get-ChildItem build | Format-Table Name, Length
 
-      - name: 产三端二进制
+      - name: 构建 PE
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path dist -Force | Out-Null
 
-          # 先自举一轮：C bootstrap 产物是第一代，
-          # 用它编自己得到第二代，才是纯自举的发布产物
+          # 自举一轮拿第二代
           ./build/pg2.exe --target=x86 -I src -o build/s1-x86.exe main.pg
           ./build/pg2.exe --target=x64 -I src -o build/s1-x64.exe main.pg
-          ./build/pg2.exe -I src -o build/s1-linux.elf main_linux.pg
 
           ./build/s1-x86.exe --target=x86 -I src -o dist/pureg-x86.exe main.pg
           ./build/s1-x64.exe --target=x64 -I src -o dist/pureg-x64.exe main.pg
 
-          # linux 端：Windows 上跑不了 ELF，交给 WSL
-          $drive = ($PWD.Path -replace '^([A-Z]):.*', '$1').ToLower()
-          $rest  = ($PWD.Path -replace '^[A-Z]:', '') -replace '\\', '/'
-          wsl -e bash -c "cd /mnt/$drive$rest && chmod +x build/s1-linux.elf && ./build/s1-linux.elf -o dist/pureg-linux.elf main_linux.pg"
-
           Get-ChildItem dist | Format-Table Name, Length
 
-      - name: 验证 x86 / x64 自举
+      - name: 验证 PE
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $fail = @()
+        run: pwsh -NoProfile -File release/ci-windows.ps1 -BinDir dist
 
-          foreach ($t in @('x86', 'x64')) {
-            $exe  = Join-Path $PWD "dist/pureg-$t.exe"
-            $gen1 = Join-Path $PWD "build/v1-$t.exe"
-            $gen2 = Join-Path $PWD "build/v2-$t.exe"
-            Remove-Item $gen1, $gen2 -Force -ErrorAction SilentlyContinue
-
-            & $exe "--target=$t" -I src -o $gen1 main.pg
-            if (-not (Test-Path $gen1)) { $fail += "$t/gen1"; continue }
-            & $gen1 "--target=$t" -I src -o $gen2 main.pg
-            if (-not (Test-Path $gen2)) { $fail += "$t/gen2"; continue }
-
-            $h0 = (Get-FileHash $exe  -Algorithm SHA256).Hash
-            $h1 = (Get-FileHash $gen1 -Algorithm SHA256).Hash
-            $h2 = (Get-FileHash $gen2 -Algorithm SHA256).Hash
-            Write-Host "$t  release=$h0"
-            Write-Host "$t  gen1   =$h1"
-            Write-Host "$t  gen2   =$h2"
-
-            if ($h1 -ne $h2) { $fail += "$t/fixpoint" }
-            elseif ($h0 -ne $h1) { $fail += "$t/reproduce" }
-            else { Write-Host "$t fixpoint OK" }
-          }
-
-          if ($fail.Count -gt 0) { throw "验证失败: $($fail -join ', ')" }
-
-      - name: 验证 linux 端自举
-        shell: pwsh
-        run: |
-          $drive = ($PWD.Path -replace '^([A-Z]):.*', '$1').ToLower()
-          $rest  = ($PWD.Path -replace '^[A-Z]:', '') -replace '\\', '/'
-          wsl -e bash -c "cd /mnt/$drive$rest && bash release/verify-linux-in-wsl.sh"
-
-      - name: 功能自检（x86 / x64）
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $fail = @()
-
-          foreach ($t in @('x86', 'x64')) {
-            $h = Join-Path $PWD "build/hello-$t.exe"
-            Remove-Item $h -Force -ErrorAction SilentlyContinue
-            & "dist/pureg-$t.exe" "--target=$t" -I src -o $h tests/lpi.pg
-            if (-not (Test-Path $h)) { $fail += "$t/build"; continue }
-            $out = (& $h) -join ','
-            Write-Host "$t hello: $out"
-            if ($out -ne '9,123,7') { $fail += "$t/output" }
-          }
-
-          if ($fail.Count -gt 0) { throw "功能自检失败: $($fail -join ', ')" }
-          Write-Host "功能自检 OK"
-
-      - name: 生成校验和
-        shell: pwsh
-        run: |
-          cd dist
-          Get-ChildItem -Filter 'pureg-*' | Sort-Object Name | ForEach-Object {
-            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$h  $($_.Name)"
-          } | Set-Content SHA256SUMS -Encoding ascii
-          Get-Content SHA256SUMS
-
-      - name: 上传 artifact
+      - name: 上传 PE
         uses: actions/upload-artifact@v4
         with:
-          name: release-binaries
+          name: binary-windows
           path: |
             dist/pureg-x86.exe
             dist/pureg-x64.exe
-            dist/pureg-linux.elf
-            dist/SHA256SUMS
           if-no-files-found: error
 
+  # ------------------------------------------------------------------
+  # 发布
+  # ------------------------------------------------------------------
   publish:
     name: 上传到 Release
-    needs: build-and-verify
+    needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ needs.build-and-verify.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: 取二进制
+      - name: 取 linux 产物
         uses: actions/download-artifact@v4
         with:
-          name: release-binaries
+          name: binary-linux
           path: dist
+
+      - name: 取 windows 产物
+        uses: actions/download-artifact@v4
+        with:
+          name: binary-windows
+          path: dist
+
+      - name: 生成校验和
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          sha256sum pureg-x86.exe pureg-x64.exe pureg-linux.elf | tee SHA256SUMS
 
       - name: 上传附件
         run: |
           set -euo pipefail
-          echo "目标 tag: $TAG"
-          ls -l dist
+          echo "目标 tag: $RELEASE_TAG"
 
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG 不存在，创建"
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "PureG $TAG" --notes "见 release/README.md"
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG 不存在，创建"
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "PureG $RELEASE_TAG" --notes "见 release/README.md"
           fi
 
-          gh release upload "$TAG" \
+          gh release upload "$RELEASE_TAG" \
             dist/pureg-x86.exe dist/pureg-x64.exe \
             dist/pureg-linux.elf dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --clobber
 
           echo
           echo "附件清单："
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
             --jq '.assets[] | "  \(.name)  \(.size) bytes"'
