@@ -17,11 +17,11 @@ on:
       release_tag:
         description: '从哪个 Release 下载二进制'
         required: false
-        default: 'v0.1.1'
+        default: 'v0.1.2'
 
 env:
   # workflow_dispatch 传了就用传的，否则用下面的默认 tag
-  RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v0.1.1' }}
+  RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v0.1.2' }}
 
 jobs:
   # ------------------------------------------------------------------
