@@ -80,6 +80,7 @@ var SCRATCH64: int = 11
 
 // win_call 在 x64 下保存 rsp 的槽（.data 内，紧接 88 号槽）
 var SLOT_RSP_SAVE: int = 0x4010F0    // .data 内 0xF0 偏移，避开所有运行时槽
+var SLOT_RSP_SAVE2: int = 0x4010E8   // win_call_pushed 专用，避免与 win_call 嵌套时互相覆盖
 
 struct Asm {
 	public int[:] buf
@@ -929,31 +930,41 @@ fn void win_call_pushed(Asm a, int iat_addr, int nargs){
 	// 规则：call 时 rsp 必须是 16 的倍数。
 	// 参数区 nargs*8 字节；nargs 为奇数时 rsp 偏 8，先压一个哑元补平，
 	// 调用结束后连同哑元一起弹掉。
-	var pad = 0
-	if nargs % 2 == 1 { pad = 8 }
-	if pad != 0 { push_i(a, 0) }
-
+	// 进入时栈上已有 nargs 个 8 字节参数。
+	//
+	// 关键：不能只按 nargs 的奇偶推算对齐 —— 调用点本身的 rsp
+	// 未必是 16 的倍数（例如 rt_emit_print 先 push 过 RBX）。
+	// 之前只用 pad + align16(frame) 推算，在未对齐的调用点会让
+	// 系统 API 内部的 SSE 指令踩栈，表现为 0xC0000005。
+	//
+	// 现在：先把原 rsp 存进专用槽，sub 一个足够大的帧后强制
+	// and rsp,-16，调用结束从槽里精确恢复。
 	var nstack = nargs - 4
 	if nstack < 0 { nstack = 0 }
 	var frame = align16(32 + nstack * 8)
-	sub_ri(a, RSP, frame)
 
-	// 参数从原 push 区读：arg_i 在 [rsp + frame + i*8 + pad]
+	mov_ea_r(a, SLOT_RSP_SAVE2, RSP)
+	sub_ri(a, RSP, frame)
+	and_ri(a, RSP, -16)
+
+	// 参数从原 push 区读：arg_i 在 [原 rsp + i*8]
+	// 原 rsp 已在 SLOT_RSP_SAVE2，用 r11 做基址读取。
+	mov_r_ea(a, SCRATCH64, SLOT_RSP_SAVE2)
 	var si = 4
 	while si < nargs {
-		mov_rm(a, RAX, RSP, frame + pad + si * 8)
+		mov_rm(a, RAX, SCRATCH64, si * 8)
 		mov_mr(a, RSP, 32 + (si - 4) * 8, RAX)
 		si = si + 1
 	}
 	var ri = 0
 	while ri < nargs && ri < 4 {
-		mov_rm(a, arg_reg(ri), RSP, frame + pad + ri * 8)
+		mov_rm(a, arg_reg(ri), SCRATCH64, ri * 8)
 		ri = ri + 1
 	}
 
 	call_ea(a, iat_addr)
-	// 恢复：新帧 + 哑元 + 原 push 区
-	add_ri(a, RSP, frame + pad + nargs * 8)
+	// 从槽里精确恢复原 rsp（同时丢掉帧与参数区）
+	mov_r_ea(a, RSP, SLOT_RSP_SAVE2)
 }
 // test r, imm8 —— 用 F6 /0 形式（x64 下带 REX.W）
 fn void test_ri8(Asm a, int reg, int imm){
