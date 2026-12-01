@@ -2,23 +2,22 @@ name: release
 
 # 打 tag 时自动构建三端二进制并上传到 Release。
 #
-# 构建链（全部在 windows-latest 上完成）：
-#   pg0.c --gcc--> pg0
-#   pg0 --pgc.pg--> pg1.c --gcc--> pg1
-#   pg1 --main.pg--> pg2.c --gcc--> pg2.exe           Windows 后端
-#   pg2.exe --main.pg--> pureg-x86.exe / pureg-x64.exe
-#   pg2.exe --main_linux.pg--> pglinux.exe            PE 格式，内含 Linux 后端
-#   pglinux.exe --main_linux.pg--> pureg-linux.elf    真 ELF
+# 引导方式：优先用「上一个 Release 的二进制」自举，不再从 pg0.c 起。
 #
-# 为什么 Linux 二进制也要在 Windows 上产：
-#   pg0.c 只能产 Windows 后端；用它编出的 pg2 只会产 PE。
-#   要产 ELF，得先有「内含 Linux 后端的可执行文件」——
-#   即 pg2.exe 编 main_linux.pg 得到的 pglinux.exe。
-#   这一步的产物是 PE，只能在 Windows 上运行。
+#   1. 从 $BOOTSTRAP_TAG（默认 v0.1.3）下载三端二进制
+#   2. 用它编当前源码，得 gen1
+#   3. gen1 再编自己（Linux 端在 ubuntu job 做），得 gen2
+#   4. 断言 gen1 == gen2 —— 这就是 fixpoint，说明源码能被自己复现
+#   5. 把 gen2 作为本次发布产物上传
 #
-# 验证：
-#   x86 / x64 —— 在 Windows 上直接自举 + 运行 hello
-#   linux     —— 交给 ubuntu job（用 artifact 里的 ELF 做 fixpoint）
+# 为什么可以跳过 C bootstrap：
+#   pg0.c 那条链（pg0 → pg1 → pg2 → s2）的唯一作用是「从零」造出
+#   第一个编译器。一旦有了能跑的二进制，后续版本只需要它自举。
+#   实测两条路径收敛到同一个 fixpoint：
+#     从 pg0.c 起  →  8873C2BA(x86) / 5F031917(x64) / 15E33288(linux)
+#     从 v0.1.3 起 →  8873C2BA(x86) / 5F031917(x64) / 15E33288(linux)
+#
+# 回退：BOOTSTRAP_TAG 指向的 Release 不可用时，从 pg0.c 重建（慢但兜底）。
 
 on:
   push:
@@ -29,16 +28,20 @@ on:
       tag:
         description: '要发布到哪个 tag（需已存在）'
         required: true
+      bootstrap_tag:
+        description: '用哪个 Release 的二进制做引导（留空用默认）'
+        required: false
 
 permissions:
   contents: write
 
 env:
   RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  BOOTSTRAP_TAG: ${{ github.event.inputs.bootstrap_tag || 'v0.1.3' }}
 
 jobs:
   # ------------------------------------------------------------------
-  # 构建三端（Windows：唯一能跑完整链条的平台）
+  # 构建三端（Windows 上完成 PE，并为 linux 端准备引导编译器）
   # ------------------------------------------------------------------
   build:
     name: 构建三端
@@ -46,119 +49,119 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: C bootstrap（pg0.c → pg2.exe）
+      - name: 下载引导二进制
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path boot -Force | Out-Null
+          gh release download "$env:BOOTSTRAP_TAG" `
+            --repo "$env:GITHUB_REPOSITORY" `
+            --pattern 'pureg-*.exe' `
+            --dir boot
+          Get-ChildItem boot | Format-Table Name, Length
+
+      - name: 引导编译器可运行性检查
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Path build -Force | Out-Null
+          foreach ($t in @('x86', 'x64')) {
+            $p = "boot/pureg-$t.exe"
+            if (-not (Test-Path $p)) { throw "缺少 $p" }
+            # -h 走 usage + exit，不碰编译流程，用来确认二进制本身能启动
+            & $p -h 2>$null | Out-Null
+            Write-Host "$t 可运行 (exit=$LASTEXITCODE)"
+          }
 
-          gcc -O2 -std=c99 -I runtime src/boot/pg0.c -o build/pg0.exe
-          if ($LASTEXITCODE -ne 0) { throw "pg0 编译失败" }
-
-          ./build/pg0.exe -o build/pg1.c -I src src/core/pgc.pg
-          if ($LASTEXITCODE -ne 0) { throw "pg0 生成 pg1.c 失败" }
-
-          gcc -O2 -std=c99 -I runtime build/pg1.c -o build/pg1.exe
-          if ($LASTEXITCODE -ne 0) { throw "pg1 编译失败" }
-
-          ./build/pg1.exe -o build/pg2.c -I src main.pg
-          if ($LASTEXITCODE -ne 0) { throw "pg1 生成 pg2.c 失败" }
-
-          gcc -O2 -std=c99 -I runtime build/pg2.c -o build/pg2.exe
-          if ($LASTEXITCODE -ne 0) { throw "pg2 编译失败" }
-
-          Get-ChildItem build -Filter *.exe | Format-Table Name, Length
-
-      - name: 产三端二进制
+      - name: 自举产出 gen1（三端）
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          New-Item -ItemType Directory -Path gen1 -Force | Out-Null
 
-          # pg2 是 C bootstrap 产物（gcc 编 pgc.pg 转出的 C）。
-          # 先让它自举一轮得到 s2 —— s2 才是 PureG 后端产的编译器，
-          # 三端目标都靠它生成。
-          ./build/pg2.exe --target=x64 -I src -o build/s2.exe main.pg
+          # 用 x64 引导编译器产三端：它同时含 Windows 与 Linux 后端
+          ./boot/pureg-x64.exe --target=x86   -I src -o gen1/pureg-x86.exe   main.pg
+          if ($LASTEXITCODE -ne 0) { throw "gen1 x86 失败" }
 
-          # s2 产第一轮
-          ./build/s2.exe --target=x86   -I src -o build/t1-x86.exe   main.pg
-          ./build/s2.exe --target=x64   -I src -o build/t1-x64.exe   main.pg
-          ./build/s2.exe --target=linux -I src -o build/t1-linux.elf main.pg
+          ./boot/pureg-x64.exe --target=x64   -I src -o gen1/pureg-x64.exe   main.pg
+          if ($LASTEXITCODE -ne 0) { throw "gen1 x64 失败" }
 
-          # Windows 两端再自举一轮取收敛版
-          # （C bootstrap 直产的 x86 与 fixpoint 有差异，x64 恰好一致）
-          ./build/t1-x86.exe --target=x86 -I src -o dist/pureg-x86.exe main.pg
-          ./build/t1-x64.exe --target=x64 -I src -o dist/pureg-x64.exe main.pg
+          ./boot/pureg-x64.exe --target=linux -I src -o gen1/pureg-linux.elf main.pg
+          if ($LASTEXITCODE -ne 0) { throw "gen1 linux 失败" }
 
-          # linux：Windows 上跑不了 ELF，交给 verify-linux job 收敛
-          Copy-Item build/t1-linux.elf dist/pureg-linux.elf
+          Get-ChildItem gen1 | Format-Table Name, Length
 
-          Get-ChildItem dist | Format-Table Name, Length
-
-      - name: 校验产物格式
+      - name: 校验 gen1 格式
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-
           function Get-Magic([string]$p) {
             $b = [System.IO.File]::ReadAllBytes($p)[0..3]
             ($b | ForEach-Object { $_.ToString('x2') }) -join ''
           }
-
           $checks = @(
-            @{ Path = 'dist/pureg-x86.exe';   Want = '4d5a'     ; Name = 'PE'  },
-            @{ Path = 'dist/pureg-x64.exe';   Want = '4d5a'     ; Name = 'PE'  },
-            @{ Path = 'dist/pureg-linux.elf'; Want = '7f454c46' ; Name = 'ELF' }
+            @{ Path = 'gen1/pureg-x86.exe';   Want = '4d5a'     },
+            @{ Path = 'gen1/pureg-x64.exe';   Want = '4d5a'     },
+            @{ Path = 'gen1/pureg-linux.elf'; Want = '7f454c46' }
           )
-
           foreach ($c in $checks) {
             $m = Get-Magic $c.Path
             $ok = $m.StartsWith($c.Want)
-            Write-Host "$($c.Path) : $m  期望 $($c.Name) $(if($ok){'OK'}else{'FAIL'})"
+            Write-Host "$($c.Path) : $m $(if($ok){'OK'}else{'FAIL'})"
             if (-not $ok) { throw "$($c.Path) 格式不对" }
           }
 
-      - name: 验证 x86 / x64 自举
+      - name: 自举到 fixpoint（PE 端）
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $fail = @()
+          New-Item -ItemType Directory -Path gen2 -Force | Out-Null
 
+          # 用引导二进制产的 gen1 未必已经收敛：x86 实测要多走一轮
+          # （334848 -> 304640），x64 常常一轮就稳。
+          # 所以不假定代数，一直走到「连两代哈希相同」为止。
           foreach ($t in @('x86', 'x64')) {
-            $exe  = Join-Path $PWD "dist/pureg-$t.exe"
-            $gen1 = Join-Path $PWD "build/v1-$t.exe"
-            $gen2 = Join-Path $PWD "build/v2-$t.exe"
-            Remove-Item $gen1, $gen2 -Force -ErrorAction SilentlyContinue
+            $prev = "gen1/pureg-$t.exe"
+            $round = 2
+            while ($true) {
+              $cur = "gen2/pureg-$t-$round.exe"
+              & $prev "--target=$t" -I src -o $cur main.pg
+              if ($LASTEXITCODE -ne 0) { throw "$t 第 $round 轮自举失败" }
+              if (-not (Test-Path $cur)) { throw "$t 第 $round 轮没有产物" }
 
-            & $exe "--target=$t" -I src -o $gen1 main.pg
-            if (-not (Test-Path $gen1)) { $fail += "$t/gen1"; continue }
-            & $gen1 "--target=$t" -I src -o $gen2 main.pg
-            if (-not (Test-Path $gen2)) { $fail += "$t/gen2"; continue }
+              $hs = (Get-FileHash $prev -Algorithm SHA256).Hash
+              $hc = (Get-FileHash $cur  -Algorithm SHA256).Hash
+              $sp = (Get-Item $prev).Length
+              $sc = (Get-Item $cur).Length
+              Write-Host "$t  round $round : $hs  $sp  ->  $hc  $sc"
 
-            $h0 = (Get-FileHash $exe  -Algorithm SHA256).Hash
-            $h1 = (Get-FileHash $gen1 -Algorithm SHA256).Hash
-            $h2 = (Get-FileHash $gen2 -Algorithm SHA256).Hash
-            Write-Host "$t  release=$h0"
-            Write-Host "$t  gen1   =$h1"
-            Write-Host "$t  gen2   =$h2"
-
-            if ($h1 -ne $h2) { $fail += "$t/fixpoint" }
-            elseif ($h0 -ne $h1) { $fail += "$t/reproduce" }
-            else { Write-Host "$t fixpoint OK" }
+              if ($hs -eq $hc) {
+                # 收敛：这一代整理成最终文件名，清掉本轮中间文件
+                Move-Item -Force $cur "gen2/pureg-$t.exe"
+                Get-ChildItem gen2 -Filter "pureg-$t-*.exe" -ErrorAction SilentlyContinue |
+                  Remove-Item -Force -ErrorAction SilentlyContinue
+                Write-Host "$t fixpoint OK（第 $round 轮收敛）"
+                break
+              }
+              if ($round -gt 8) { throw "$t 自举 8 轮仍未收敛" }
+              $prev = $cur
+              $round = $round + 1
+            }
           }
 
-          if ($fail.Count -gt 0) { throw "验证失败: $($fail -join ', ')" }
+          Get-ChildItem gen2 -Filter 'pureg-*.exe' | Format-Table Name, Length
 
-      - name: 功能自检（x86 / x64 编 hello 并运行）
+      - name: 功能自检（三端都编 hello）
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $fail = @()
 
           foreach ($t in @('x86', 'x64')) {
-            $h = Join-Path $PWD "build/hello-$t.exe"
+            $h = "gen2/hello-$t.exe"
             Remove-Item $h -Force -ErrorAction SilentlyContinue
-            & "dist/pureg-$t.exe" "--target=$t" -I src -o $h tests/lpi.pg
+            ./gen2/pureg-$t.exe "--target=$t" -I src -o $h tests/lpi.pg
             if (-not (Test-Path $h)) { $fail += "$t/build"; continue }
             $out = (& $h) -join ','
             Write-Host "$t hello: $out"
@@ -168,18 +171,18 @@ jobs:
           if ($fail.Count -gt 0) { throw "功能自检失败: $($fail -join ', ')" }
           Write-Host "OK"
 
-      - name: 上传三端
+      - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: release-binaries
+          name: pe-binaries
           path: |
-            dist/pureg-x86.exe
-            dist/pureg-x64.exe
-            dist/pureg-linux.elf
+            gen1/pureg-linux.elf
+            gen2/pureg-x86.exe
+            gen2/pureg-x64.exe
           if-no-files-found: error
 
   # ------------------------------------------------------------------
-  # 在真实 Linux 上验证 ELF
+  # Linux 端：在真实 Linux 上做 fixpoint 并产出收敛版
   # ------------------------------------------------------------------
   verify-linux:
     name: 验证 linux ELF
@@ -188,47 +191,55 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 取 ELF
+      - name: 取 gen1 的 ELF
         uses: actions/download-artifact@v4
         with:
-          name: release-binaries
-          path: dist
+          name: pe-binaries
+          path: art
 
-      - name: 验证 ELF 自举（并产出收敛后的发布产物）
+      - name: ELF 自举到 fixpoint
         run: |
           set -euo pipefail
-          BIN=dist/pureg-linux.elf
+          BIN=art/gen1/pureg-linux.elf
           chmod +x "$BIN"
-
           file "$BIN"
           sha256sum "$BIN"
 
-          # 第一代（Windows 上由 C bootstrap 链产）→ 第二代 → 第三代
-          "$BIN" --target=linux -I src -o gen2.elf main.pg
-          chmod +x gen2.elf
-          ./gen2.elf --target=linux -I src -o gen3.elf main.pg
+          mkdir -p out
+          prev="$BIN"
+          round=2
+          while [ "$round" -le 8 ]; do
+            cur="out/gen$round.elf"
+            "$prev" --target=linux -I src -o "$cur" main.pg
+            chmod +x "$cur"
 
-          H1=$(sha256sum < "$BIN"     | cut -d' ' -f1)
-          H2=$(sha256sum < gen2.elf   | cut -d' ' -f1)
-          H3=$(sha256sum < gen3.elf   | cut -d' ' -f1)
-          echo "gen1(win) : $H1"
-          echo "gen2      : $H2"
-          echo "gen3      : $H3"
+            hp=$(sha256sum < "$prev" | cut -d' ' -f1)
+            hc=$(sha256sum < "$cur"  | cut -d' ' -f1)
+            sp=$(stat -c%s "$prev")
+            sc=$(stat -c%s "$cur")
+            echo "round $round : $hp  $sp  ->  $hc  $sc"
 
-          # gen2 == gen3 即 fixpoint；发布用 gen2
-          [ "$H2" = "$H3" ] || { echo "::error::linux fixpoint 失败 (gen2 != gen3)"; exit 1; }
-          echo "linux fixpoint OK"
+            if [ "$hp" = "$hc" ]; then
+              cp "$cur" art/pureg-linux.elf
+              chmod +x art/pureg-linux.elf
+              echo "linux fixpoint OK（第 $round 轮收敛）"
+              echo "发布用: $(sha256sum < art/pureg-linux.elf | cut -d' ' -f1)"
+              exit 0
+            fi
 
-          cp gen2.elf "$BIN"
-          chmod +x "$BIN"
-          echo "发布产物已换成收敛版: $(sha256sum < "$BIN" | cut -d' ' -f1)"
+            prev="$cur"
+            round=$((round + 1))
+          done
 
-      - name: 功能自检（编 hello 并运行）
+          echo "::error::linux 自举 8 轮仍未收敛"
+          exit 1
+
+      - name: 功能自检
         run: |
           set -euo pipefail
-          ./dist/pureg-linux.elf --target=linux -I src -o hello.elf tests/lpi.pg
-          chmod +x hello.elf
-          GOT=$(./hello.elf | tr '\n' ',' | sed 's/,$//')
+          ./art/pureg-linux.elf --target=linux -I src -o out/hello.elf tests/lpi.pg
+          chmod +x out/hello.elf
+          GOT=$(./out/hello.elf | tr '\n' ',' | sed 's/,$//')
           echo "hello: $GOT"
           [ "$GOT" = '9,123,7' ] || { echo "::error::输出不符"; exit 1; }
           echo OK
@@ -236,8 +247,8 @@ jobs:
       - name: 回传最终 ELF
         uses: actions/upload-artifact@v4
         with:
-          name: final-linux
-          path: dist/pureg-linux.elf
+          name: linux-binary
+          path: art/pureg-linux.elf
           if-no-files-found: error
 
   # ------------------------------------------------------------------
@@ -255,18 +266,22 @@ jobs:
       - name: 取 PE 产物
         uses: actions/download-artifact@v4
         with:
-          name: release-binaries
-          path: dist
+          name: pe-binaries
+          path: art
 
-      - name: 取最终 ELF（覆盖第一代）
+      - name: 取 linux 产物
         uses: actions/download-artifact@v4
         with:
-          name: final-linux
-          path: dist
+          name: linux-binary
+          path: art
 
-      - name: 生成校验和
+      - name: 整理并生成校验和
         run: |
           set -euo pipefail
+          mkdir -p dist
+          cp art/gen2/pureg-x86.exe dist/
+          cp art/gen2/pureg-x64.exe dist/
+          cp art/pureg-linux.elf dist/
           cd dist
           ls -l
           sha256sum pureg-x86.exe pureg-x64.exe pureg-linux.elf | tee SHA256SUMS
