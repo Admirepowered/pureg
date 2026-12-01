@@ -1,5 +1,6 @@
 # 发布附件（走 GitHub Release，不入库）
 dist/
+dl/
 
 # 构建产物
 build/
