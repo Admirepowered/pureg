@@ -1,16 +1,20 @@
 name: release
 
-# 打 tag 时自动构建三端二进制并上传到对应 Release。
+# 打 tag 时自动构建三端二进制并上传到 Release。
 #
-# 触发：push 形如 v0.1.4 的 tag。
+# 为什么用 windows-latest 构建：
+#   Windows 上 x86 / x64 / linux 三种产物都能在本机执行验证
+#   （linux 端用 WSL 跑）。ubuntu runner 上 PE 跑不了，
+#   Windows 产物只能停在一代。
+#
 # 流程：
-#   linux job    —— 用 C bootstrap 产三端二进制，验证 linux 端 fixpoint，
-#                   上传为 artifact
-#   windows job  —— 下载 artifact 里的 Windows 二进制，
-#                   在 Server 2025 上验证 x86/x64 fixpoint 与运行
-#   publish job  —— 两个 job 都通过后，把二进制挂到 Release 上
-#
-# 这样三端都经过真实验证才发布，不需要手动上传。
+#   build-and-verify (windows-latest)
+#     - 从 pg0.c 走完 C bootstrap，得到完整自举编译器
+#     - 产三端二进制
+#     - x86/x64 直接自举验证；linux 端在 WSL 里验证
+#     - 上传 artifact
+#   publish (ubuntu-latest)
+#     - 取 artifact，挂到对应 Release
 
 on:
   push:
@@ -26,12 +30,9 @@ permissions:
   contents: write
 
 jobs:
-  # ------------------------------------------------------------------
-  # 1. 构建
-  # ------------------------------------------------------------------
-  build:
-    name: 构建三端二进制
-    runs-on: ubuntu-latest
+  build-and-verify:
+    name: 构建并验证三端
+    runs-on: windows-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
     steps:
@@ -39,46 +40,136 @@ jobs:
 
       - name: 确定 tag
         id: meta
+        shell: pwsh
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "tag=${{ github.event.inputs.tag }}" >> $env:GITHUB_OUTPUT
+          } else {
+            "tag=$env:GITHUB_REF_NAME" >> $env:GITHUB_OUTPUT
+          }
 
-      # C bootstrap 需要一个能跑 PE 的编译器来生成 pg2.exe。
-      # 仓库里没有 pg2.exe（二进制不入库），所以这里从 pg0.c 重建整条链：
-      #   pg0.c --gcc--> pg0 --pgc.pg--> pg1.c --gcc--> pg1 --main.pg--> pg2.c
-      #   --gcc--> pg2（这才是完整的自举编译器）
-      - name: 安装依赖
+      - name: 检查工具链
+        shell: pwsh
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+          gcc --version | Select-Object -First 1
+          Write-Host "wsl: $((wsl -e echo ok) 2>&1)"
 
-      - name: C bootstrap（pg0.c → pg2）
+      # 仓库里不放二进制，所以从 pg0.c 起重建整条链：
+      #   pg0.c --gcc--> pg0 --pgc.pg--> pg1.c --gcc--> pg1
+      #   --main.pg--> pg2.c --gcc--> pg2（完整自举编译器）
+      - name: C bootstrap
+        shell: pwsh
         run: |
-          set -euo pipefail
-          mkdir -p build
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path build -Force | Out-Null
 
-          # 第一代：pg0.c 只做前端 + 生成 C，用本机 gcc 编译
-          gcc -O2 -std=c99 -I runtime src/boot/pg0.c -o build/pg0
+          gcc -O2 -std=c99 -I runtime src/boot/pg0.c -o build/pg0.exe
+          if ($LASTEXITCODE -ne 0) { throw "pg0 编译失败" }
 
-          # pg0 把 pgc.pg 编成 C，再 gcc 成 pg1
-          ./build/pg0 -o build/pg1.c src/core/pgc.pg
-          gcc -O2 -std=c99 -I runtime build/pg1.c -o build/pg1
+          ./build/pg0.exe -o build/pg1.c -I src src/core/pgc.pg
+          if ($LASTEXITCODE -ne 0) { throw "pg0 生成 pg1.c 失败" }
 
-          # pg1 把 main.pg 编成 C，再 gcc 成 pg2（完整自举编译器）
-          ./build/pg1 -o build/pg2.c main.pg
-          gcc -O2 -std=c99 -I runtime build/pg2.c -o build/pg2
+          gcc -O2 -std=c99 -I runtime build/pg1.c -o build/pg1.exe
+          if ($LASTEXITCODE -ne 0) { throw "pg1 编译失败" }
 
-          ls -l build/
+          ./build/pg1.exe -o build/pg2.c -I src main.pg
+          if ($LASTEXITCODE -ne 0) { throw "pg1 生成 pg2.c 失败" }
 
-      - name: 构建三端
+          gcc -O2 -std=c99 -I runtime build/pg2.c -o build/pg2.exe
+          if ($LASTEXITCODE -ne 0) { throw "pg2 编译失败" }
+
+          Get-ChildItem build | Format-Table Name, Length
+
+      - name: 产三端二进制
+        shell: pwsh
         run: |
-          set -euo pipefail
-          bash release/build-release.sh
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
 
-      - name: 上传二进制（供 windows job 与发布使用）
+          # 先自举一轮：C bootstrap 产物是第一代，
+          # 用它编自己得到第二代，才是纯自举的发布产物
+          ./build/pg2.exe --target=x86 -I src -o build/s1-x86.exe main.pg
+          ./build/pg2.exe --target=x64 -I src -o build/s1-x64.exe main.pg
+          ./build/pg2.exe -I src -o build/s1-linux.elf main_linux.pg
+
+          ./build/s1-x86.exe --target=x86 -I src -o dist/pureg-x86.exe main.pg
+          ./build/s1-x64.exe --target=x64 -I src -o dist/pureg-x64.exe main.pg
+
+          # linux 端：Windows 上跑不了 ELF，交给 WSL
+          $drive = ($PWD.Path -replace '^([A-Z]):.*', '$1').ToLower()
+          $rest  = ($PWD.Path -replace '^[A-Z]:', '') -replace '\\', '/'
+          wsl -e bash -c "cd /mnt/$drive$rest && chmod +x build/s1-linux.elf && ./build/s1-linux.elf -o dist/pureg-linux.elf main_linux.pg"
+
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: 验证 x86 / x64 自举
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fail = @()
+
+          foreach ($t in @('x86', 'x64')) {
+            $exe  = Join-Path $PWD "dist/pureg-$t.exe"
+            $gen1 = Join-Path $PWD "build/v1-$t.exe"
+            $gen2 = Join-Path $PWD "build/v2-$t.exe"
+            Remove-Item $gen1, $gen2 -Force -ErrorAction SilentlyContinue
+
+            & $exe "--target=$t" -I src -o $gen1 main.pg
+            if (-not (Test-Path $gen1)) { $fail += "$t/gen1"; continue }
+            & $gen1 "--target=$t" -I src -o $gen2 main.pg
+            if (-not (Test-Path $gen2)) { $fail += "$t/gen2"; continue }
+
+            $h0 = (Get-FileHash $exe  -Algorithm SHA256).Hash
+            $h1 = (Get-FileHash $gen1 -Algorithm SHA256).Hash
+            $h2 = (Get-FileHash $gen2 -Algorithm SHA256).Hash
+            Write-Host "$t  release=$h0"
+            Write-Host "$t  gen1   =$h1"
+            Write-Host "$t  gen2   =$h2"
+
+            if ($h1 -ne $h2) { $fail += "$t/fixpoint" }
+            elseif ($h0 -ne $h1) { $fail += "$t/reproduce" }
+            else { Write-Host "$t fixpoint OK" }
+          }
+
+          if ($fail.Count -gt 0) { throw "验证失败: $($fail -join ', ')" }
+
+      - name: 验证 linux 端自举
+        shell: pwsh
+        run: |
+          $drive = ($PWD.Path -replace '^([A-Z]):.*', '$1').ToLower()
+          $rest  = ($PWD.Path -replace '^[A-Z]:', '') -replace '\\', '/'
+          wsl -e bash -c "cd /mnt/$drive$rest && bash release/verify-linux-in-wsl.sh"
+
+      - name: 功能自检（x86 / x64）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fail = @()
+
+          foreach ($t in @('x86', 'x64')) {
+            $h = Join-Path $PWD "build/hello-$t.exe"
+            Remove-Item $h -Force -ErrorAction SilentlyContinue
+            & "dist/pureg-$t.exe" "--target=$t" -I src -o $h tests/lpi.pg
+            if (-not (Test-Path $h)) { $fail += "$t/build"; continue }
+            $out = (& $h) -join ','
+            Write-Host "$t hello: $out"
+            if ($out -ne '9,123,7') { $fail += "$t/output" }
+          }
+
+          if ($fail.Count -gt 0) { throw "功能自检失败: $($fail -join ', ')" }
+          Write-Host "功能自检 OK"
+
+      - name: 生成校验和
+        shell: pwsh
+        run: |
+          cd dist
+          Get-ChildItem -Filter 'pureg-*' | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          } | Set-Content SHA256SUMS -Encoding ascii
+          Get-Content SHA256SUMS
+
+      - name: 上传 artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-binaries
@@ -89,36 +180,13 @@ jobs:
             dist/SHA256SUMS
           if-no-files-found: error
 
-  # ------------------------------------------------------------------
-  # 2. 在真实 Windows 上验证 PE
-  # ------------------------------------------------------------------
-  verify-windows:
-    name: 验证 Windows 二进制
-    needs: build
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 取二进制
-        uses: actions/download-artifact@v4
-        with:
-          name: release-binaries
-          path: dist
-
-      - name: 自举验证
-        shell: pwsh
-        run: pwsh -NoProfile -File release/ci-windows.ps1 -BinDir dist
-
-  # ------------------------------------------------------------------
-  # 3. 发布
-  # ------------------------------------------------------------------
   publish:
     name: 上传到 Release
-    needs: [build, verify-windows]
+    needs: build-and-verify
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ needs.build.outputs.tag }}
+      TAG: ${{ needs.build-and-verify.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -134,21 +202,16 @@ jobs:
           echo "目标 tag: $TAG"
           ls -l dist
 
-          # Release 不存在就先创建（tag 已 push 的情况下通常已存在）
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG 不存在，创建空 Release"
+            echo "Release $TAG 不存在，创建"
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
               --title "PureG $TAG" --notes "见 release/README.md"
           fi
 
-          # --clobber 允许覆盖同名附件，便于重跑
           gh release upload "$TAG" \
-            dist/pureg-x86.exe \
-            dist/pureg-x64.exe \
-            dist/pureg-linux.elf \
-            dist/SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
+            dist/pureg-x86.exe dist/pureg-x64.exe \
+            dist/pureg-linux.elf dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --clobber
 
           echo
           echo "附件清单："

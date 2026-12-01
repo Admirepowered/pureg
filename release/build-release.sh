@@ -85,7 +85,7 @@ echo "  使用 $BOOT"
 # 2. 自举一轮，拿到第二代
 # --------------------------------------------------------------------
 echo
-echo "== 自举收敛到第二代 =="
+echo "== 自举收敛 =="
 "$BOOT" --target=x86 -I src -o build/stage1-x86.exe main.pg
 "$BOOT" --target=x64 -I src -o build/stage1-x64.exe main.pg
 "$BOOT" -I src -o build/stage1-linux.elf main_linux.pg
@@ -93,23 +93,18 @@ chmod +x build/stage1-linux.elf
 echo "  stage1 就绪"
 
 # --------------------------------------------------------------------
-# 3. 第二代产三端发布二进制
+# 3. 产三端发布二进制
 # --------------------------------------------------------------------
-# stage1-*.exe 是 PE，只有 Windows 能跑；Linux 上只能用 stage1-linux.elf。
-# 因此：
-#   - 本机是 Windows 时，三端都能由 stage1 生成
-#   - 本机是 Linux 时，Windows 两端只能取 stage1 本身（第一代），
-#     linux 端取第二代
+# 说明：
+#   stage1-*.exe 是 PE，只有 Windows 能执行。
+#   在 Linux 上无法用它继续自举，所以 Windows 产物只能停在 stage1
+#   （stage1 已是 PureG 自己产的，功能完整）。
+#   在 Windows 上则能再走一代，得到与纯自举一致的产物。
 #
-# CI 里用 windows-latest 跑完整三端；这个脚本在 ubuntu 上也能跑，
-# 只是 Windows 产物停在第一代（功能等价，fixpoint 由 Windows job 验证）。
+#   linux 端无论在哪个 host 都能继续用 ELF 自举，所以总能拿到第二代。
 case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*)
-        HOST=windows
-        ;;
-    *)
-        HOST=linux
-        ;;
+    MINGW*|MSYS*|CYGWIN*) HOST=windows ;;
+    *)                    HOST=linux   ;;
 esac
 echo
 echo "== 生成三端二进制（host=$HOST）=="
@@ -118,25 +113,21 @@ if [ "$HOST" = "windows" ]; then
     ./build/stage1-x86.exe --target=x86 -I src -o "$OUT/pureg-x86.exe" main.pg
     ./build/stage1-x64.exe --target=x64 -I src -o "$OUT/pureg-x64.exe" main.pg
 else
-    # Windows 产物直接用 stage1（第一代）
     cp build/stage1-x86.exe "$OUT/pureg-x86.exe"
     cp build/stage1-x64.exe "$OUT/pureg-x64.exe"
 fi
 
-# linux 端：无论 host 都能继续用 ELF 自举
 OUT_ABS="$(cd "$OUT" && pwd)"
-chmod +x build/stage1-linux.elf
 ./build/stage1-linux.elf -o "$OUT_ABS/pureg-linux.elf" main_linux.pg
 
-if [ ! -f "$OUT_ABS/pureg-linux.elf" ]; then
-    echo "::error::pureg-linux.elf 未生成" >&2
-    exit 1
-fi
-chmod +x "$OUT_ABS/pureg-linux.elf"
-
 for f in pureg-x86.exe pureg-x64.exe pureg-linux.elf; do
+    if [ ! -f "$OUT/$f" ]; then
+        echo "::error::$f 未生成" >&2
+        exit 1
+    fi
     printf '  %-20s %8s bytes\n' "$f" "$(stat -c%s "$OUT/$f")"
 done
+chmod +x "$OUT/pureg-linux.elf"
 
 # --------------------------------------------------------------------
 # 4. linux 端 fixpoint
