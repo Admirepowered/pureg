@@ -1,0 +1,99 @@
+name: selfhost
+
+# 自举验证：从 Release 下载三个平台二进制，在 Linux runner 上验证
+# 「用发布二进制重建源码」这条路是否真的走得通。
+#
+# 全程不依赖 gcc —— 只用 Release 里的二进制。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '从哪个 Release 下载二进制'
+        required: false
+        default: 'v0.1'
+
+env:
+  RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v0.1' }}
+
+jobs:
+  selfhost:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载 Release 二进制
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" \
+            --repo "${{ github.repository }}" \
+            --pattern 'pureg-*' \
+            --dir dist
+          chmod +x dist/pureg-linux.elf
+          ls -l dist
+
+      - name: 校验和
+        run: |
+          cd dist
+          sha256sum pureg-x86.exe pureg-x64.exe pureg-linux.elf
+
+      - name: linux 端自举 fixpoint
+        run: |
+          set -euo pipefail
+          C=dist/pureg-linux.elf
+
+          ./$C -o gen1.elf main_linux.pg
+          chmod +x gen1.elf
+          ./gen1.elf -o gen2.elf main_linux.pg
+
+          H0=$(sha256sum < $C          | cut -d' ' -f1)
+          H1=$(sha256sum < gen1.elf    | cut -d' ' -f1)
+          H2=$(sha256sum < gen2.elf    | cut -d' ' -f1)
+
+          echo "release : $H0"
+          echo "gen1    : $H1"
+          echo "gen2    : $H2"
+
+          [ "$H1" = "$H2" ] || { echo "::error::linux fixpoint failed (gen1 != gen2)"; exit 1; }
+          [ "$H0" = "$H1" ] || { echo "::error::release binary does not reproduce itself"; exit 1; }
+          echo "linux fixpoint OK"
+
+      - name: 生成的 ELF 可执行
+        run: |
+          set -euo pipefail
+          ./dist/pureg-linux.elf -o hello.elf tests/lpi.pg
+          chmod +x hello.elf
+          got=$(./hello.elf)
+          want=$(printf '9\n123\n7')
+          echo "got: $got"
+          [ "$got" = "$want" ] || { echo "::error::生成的 ELF 输出不符"; exit 1; }
+          echo "generated ELF runs OK"
+
+      - name: 网络 —— http://baidu.com
+        run: |
+          set -euo pipefail
+          ./dist/pureg-linux.elf -o http.elf tests/h4.pg
+          chmod +x http.elf
+          out=$(timeout 30 ./http.elf || true)
+          echo "$out"
+          echo "$out" | grep -q 'HTTP/1.0 301' || { echo "::error::HTTP 未返回预期状态行"; exit 1; }
+          echo "HTTP OK"
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selfhost-artifacts
+          path: |
+            gen1.elf
+            gen2.elf
+            hello.elf
+            http.elf
+          if-no-files-found: ignore
