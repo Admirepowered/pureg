@@ -494,7 +494,7 @@ fn int[:] pe_build(PeImage p){
 		// 16MB 保留给足余量
 		pd(w, 0x1000000)             // StackReserve 低
 		pd(w, 0)                     // StackReserve 高
-		pd(w, 0x1000000)             // StackCommit 低
+	pd(w, 0x10000)               // StackCommit 低 (64KB，按需增长)
 		pd(w, 0)                     // StackCommit 高
 		pd(w, 0x100000)              // HeapReserve 低
 		pd(w, 0)                     // HeapReserve 高
@@ -503,7 +503,7 @@ fn int[:] pe_build(PeImage p){
 	} else {
 		// 编译器是深递归程序，与 x64 保持一致给 16MB
 		pd(w, 0x1000000)             // StackReserve
-		pd(w, 0x1000000)             // StackCommit
+	pd(w, 0x10000)               // StackCommit  (64KB，按需增长)
 		pd(w, 0x100000)              // HeapReserve
 		pd(w, 0x1000)                // HeapCommit
 	}
