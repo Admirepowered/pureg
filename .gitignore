@@ -5,6 +5,7 @@ dl/
 release-assets/
 *.exe
 *.elf
+*.bin
 *.dll
 *.pdb
 *.obj
@@ -21,6 +22,7 @@ chk.c
 gen[0-9]*.c
 gen[0-9]*.exe
 gen[0-9]*.elf
+*.bin
 
 # 编辑器
 .vs/
