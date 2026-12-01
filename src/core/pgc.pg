@@ -1684,6 +1684,18 @@ fn void gen_os_call(Node e, string fname){
 		ein(")")
 		return
 	}
+	if fname == "printInt" {
+		ein("pg_print_int(")
+		gen_expr(kid(e, 1))
+		ein(")")
+		return
+	}
+	if fname == "printChar" {
+		ein("pg_print_char(")
+		gen_expr(kid(e, 1))
+		ein(")")
+		return
+	}
 	if fname == "write" {
 		ein("pg_write_str(")
 		gen_expr(kid(e, 1))
@@ -2164,6 +2176,7 @@ fn void gen_expr(Node e){
 	if e.kind == N_CALL {
 		var callee = kid(e, 0)
 		var r = e.csym
+
 		if r.len() == 0 {
 			if callee.kind == N_IDENT && has_struct(callee.sval) {
 				ein("mk_")
@@ -2189,7 +2202,8 @@ fn void gen_expr(Node e){
 		   r == "os.readFile" || r == "os.writeFile" || r == "os.exists" ||
 		   r == "os.run" || r == "os.argc" || r == "os.arg" ||
 		   r == "os.exit" || r == "os.str" || r == "os.int" ||
-		   r == "os.float" || r == "os.now" || r == "os.sb" || r == "os.writeBytes" {
+		   r == "os.float" || r == "os.now" || r == "os.sb" || r == "os.writeBytes" ||
+		   r == "os.printInt" || r == "os.printChar" {
 			gen_os_call(e, r.sub(3, r.len()))
 			return
 		}
@@ -2203,6 +2217,16 @@ fn void gen_expr(Node e){
 		ein(")")
 		return
 	}
+	if e.kind == N_ARRLIT {
+		// 空数组字面量：重置成空 vec。
+		// C 后端没有数组字面量表达式，这里只支持空字面量；
+		// 非空的由 gen_decl 按 vec_new + push 展开。
+		// 类型来自 check_expr 写在节点上的 tname（形如 "int[:]"）
+		ein(vec_new_fn(e.tname))
+		ein("()")
+		return
+	}
+
 	ein("/* gen_expr: unhandled */0")
 }
 

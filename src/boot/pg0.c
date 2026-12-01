@@ -1608,6 +1608,18 @@ static void gen_os_call(Node *e, const char *fn) {
     E(")");
     return;
   }
+  if (seq(fn, "printInt")) {
+    E("pg_print_int(");
+    gen_expr(kid(e, 1));
+    E(")");
+    return;
+  }
+  if (seq(fn, "printChar")) {
+    E("pg_print_char(");
+    gen_expr(kid(e, 1));
+    E(")");
+    return;
+  }
   if (seq(fn, "write")) {
     E("pg_write_str(");
     gen_expr(kid(e, 1));
@@ -2091,7 +2103,8 @@ static void gen_expr(Node *e) {
         seq(e->csym, "os.arg") || seq(e->csym, "os.exit") ||
         seq(e->csym, "os.str") || seq(e->csym, "os.int") ||
         seq(e->csym, "os.float") || seq(e->csym, "os.now") ||
-        seq(e->csym, "os.sb") || seq(e->csym, "os.writeBytes")) {
+        seq(e->csym, "os.sb") || seq(e->csym, "os.writeBytes") ||
+        seq(e->csym, "os.printInt") || seq(e->csym, "os.printChar")) {
       gen_os_call(e, e->csym + 3);
       return;
     }

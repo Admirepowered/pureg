@@ -379,6 +379,7 @@ static void pg_print_str(const char *s) {
   fputc('\n', stdout);
 }
 static void pg_print_int(long long v) { printf("%lld\n", v); }
+static void pg_print_char(int c) { printf("%c", c); fflush(stdout); }
 static void pg_print_float(double v) { printf("%g\n", v); }
 static void pg_print_bool(int v) { fputs(v ? "true\n" : "false\n", stdout); }
 
