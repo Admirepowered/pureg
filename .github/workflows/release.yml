@@ -90,14 +90,18 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path gen1 -Force | Out-Null
 
-          # 用 x64 引导编译器产三端：它同时含 Windows 与 Linux 后端
-          ./boot/pureg-x64.exe --target=x86   -I src -o gen1/pureg-x86.exe   main.pg
+          # 用 x64 引导编译器产三端：它同时含 Windows 与 Linux 后端。
+          # 路径先放进变量再调用 —— 直接写 "./boot/pureg-x64.exe"
+          # 在 PowerShell 里可行，但混入变量时容易出问题，统一风格。
+          $comp = Join-Path $PWD 'boot/pureg-x64.exe'
+
+          & $comp --target=x86   -I src -o gen1/pureg-x86.exe   main.pg
           if ($LASTEXITCODE -ne 0) { throw "gen1 x86 失败" }
 
-          ./boot/pureg-x64.exe --target=x64   -I src -o gen1/pureg-x64.exe   main.pg
+          & $comp --target=x64   -I src -o gen1/pureg-x64.exe   main.pg
           if ($LASTEXITCODE -ne 0) { throw "gen1 x64 失败" }
 
-          ./boot/pureg-x64.exe --target=linux -I src -o gen1/pureg-linux.elf main.pg
+          & $comp --target=linux -I src -o gen1/pureg-linux.elf main.pg
           if ($LASTEXITCODE -ne 0) { throw "gen1 linux 失败" }
 
           Get-ChildItem gen1 | Format-Table Name, Length
@@ -171,7 +175,10 @@ jobs:
           foreach ($t in @('x86', 'x64')) {
             $h = "gen2/hello-$t.exe"
             Remove-Item $h -Force -ErrorAction SilentlyContinue
-            ./gen2/pureg-$t.exe "--target=$t" -I src -o $h tests/lpi.pg
+            # 用变量持有路径再调用："./gen2/pureg-$t.exe" 这种写法
+            # PowerShell 不会展开 $t，会当成字面文件名。
+            $comp = Join-Path $PWD "gen2/pureg-$t.exe"
+            & $comp "--target=$t" -I src -o $h tests/lpi.pg
             if (-not (Test-Path $h)) { $fail += "$t/build"; continue }
             $out = (& $h) -join ','
             Write-Host "$t hello: $out"
@@ -180,6 +187,7 @@ jobs:
 
           if ($fail.Count -gt 0) { throw "功能自检失败: $($fail -join ', ')" }
           Write-Host "OK"
+          exit 0
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
