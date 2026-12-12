@@ -1,0 +1,53 @@
+// ===================================================================
+// hmac —— HMAC（FIPS 198-1）与 TLS 1.2 的伪随机函数 PRF（RFC 5246 §5）
+//
+// 只接 SHA-256：本库唯一支持的密码套件 ECDHE_RSA_AES128_GCM_SHA256
+// 的 PRF 就是 P_SHA256。输入输出都是字节串（int[:]，见 bytes）。
+// ===================================================================
+import bytes
+import sha256
+
+var BLOCK: int = 64
+
+// HMAC-SHA256(key, msg[off, off+n))，返回 32 字节
+public fn int[:] hmac_sha256(int[:] key, int[:] msg, int off, int n){
+	// 密钥超过 64 字节先哈希，不足补 0
+	var k = bytes.new_bytes(BLOCK)
+	if key.len() > BLOCK {
+		var hk = sha256.sha256(key)
+		bytes.copy_into(k, 0, hk, 0, 32)
+	} else {
+		bytes.copy_into(k, 0, key, 0, key.len())
+	}
+	var ipad = bytes.new_bytes(BLOCK)
+	var opad = bytes.new_bytes(BLOCK)
+	var i = 0
+	while i < BLOCK {
+		ipad[i] = k[i] ^ 0x36
+		opad[i] = k[i] ^ 0x5C
+		i = i + 1
+	}
+	var inner = bytes.cat(ipad, bytes.slice(msg, off, n))
+	var outer = bytes.cat(opad, sha256.sha256(inner))
+	return sha256.sha256(outer)
+}
+
+// TLS 1.2 PRF：P_SHA256(secret, label + seed)，输出 outlen 字节
+//   A(0) = label + seed
+//   A(i) = HMAC(secret, A(i-1))
+//   输出 = HMAC(secret, A(1) + label + seed) || HMAC(secret, A(2) + label + seed) || ...
+public fn int[:] prf(int[:] secret, string label, int[:] seed, int outlen){
+	var ls = bytes.cat(bytes.from_str(label), seed)
+	var out: int[:] = []
+	var a = ls
+	while out.len() < outlen {
+		a = hmac_sha256(secret, a, 0, a.len())
+		out = bytes.cat(out, hmac_sha256(secret, bytes.cat(a, ls), 0, a.len() + ls.len()))
+	}
+	return bytes.slice(out, 0, outlen)
+}
+
+// 两个种子片段的 PRF：seed = seed1 || seed2（省得调用方再拼一次）
+public fn int[:] prf2(int[:] secret, string label, int[:] seed1, int[:] seed2, int outlen){
+	return prf(secret, label, bytes.cat(seed1, seed2), outlen)
+}

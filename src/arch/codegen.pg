@@ -147,10 +147,18 @@ fn void gen_binop(FnCtx c, string op){
 		asm.shl_cl(a, asm.RAX)
 	}
 	if op == ">>" {
+		// 算术右移（符号扩展），与 C 后端的 >> 一致
 		asm.mov_rr(a, asm.RDX, asm.RAX)
 		asm.mov_rr(a, asm.RAX, asm.RCX)
 		asm.mov_rr(a, asm.RCX, asm.RDX)
 		asm.sar_cl(a, asm.RAX)
+	}
+	if op == ">>>" {
+		// 逻辑右移（高位补 0）：密码学里的循环右移要靠它
+		asm.mov_rr(a, asm.RDX, asm.RAX)
+		asm.mov_rr(a, asm.RAX, asm.RCX)
+		asm.mov_rr(a, asm.RCX, asm.RDX)
+		asm.shr_cl(a, asm.RAX)
 	}
 }
 

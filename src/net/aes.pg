@@ -1,0 +1,238 @@
+// ===================================================================
+// aes —— AES-128 分组加密 / 解密（FIPS 197）
+//
+// 输入输出都是字节串（int[:]，见 bytes）。S 盒和 GF(2^8) 乘法表
+// 在第一次使用时按定义算出来（不写死，免得手抄出错）。
+// 轮密钥是 44 个 32 位字的 int[:]（每项一个字，不是字节）。
+// ===================================================================
+import bytes
+
+var SBOX: int[:] = []
+var INV_SBOX: int[:] = []
+var MUL9: int[:] = []
+var MUL11: int[:] = []
+var MUL13: int[:] = []
+var MUL14: int[:] = []
+var READY: int = 0
+
+// x 乘以 2，模 x^8 + x^4 + x^3 + x + 1
+fn int xtime(int x){
+	var y = x << 1
+	if y >= 256 { y = y ^ 0x11B }
+	return y
+}
+
+// GF(2^8) 乘法
+fn int gmul(int a, int b){
+	var r = 0
+	var i = 0
+	while i < 8 {
+		if (b & 1) != 0 { r = r ^ a }
+		a = xtime(a)
+		b = b >>> 1
+		i = i + 1
+	}
+	return r
+}
+
+fn void init_tables(){
+	if READY == 1 { return }
+	SBOX = bytes.new_bytes(256)
+	INV_SBOX = bytes.new_bytes(256)
+	MUL9 = bytes.new_bytes(256)
+	MUL11 = bytes.new_bytes(256)
+	MUL13 = bytes.new_bytes(256)
+	MUL14 = bytes.new_bytes(256)
+	var i = 0
+	while i < 256 {
+		// 乘法逆元：a^254（平方-相乘），0 的逆元规定为 0
+		var inv = 0
+		if i != 0 {
+			var r = 1
+			var b = i
+			var e = 254
+			while e > 0 {
+				if (e & 1) != 0 { r = gmul(r, b) }
+				b = gmul(b, b)
+				e = e >>> 1
+			}
+			inv = r
+		}
+		// 仿射变换：s = inv ^ rotl1 ^ rotl2 ^ rotl3 ^ rotl4 ^ 0x63
+		var s = inv
+		var rot = inv
+		var k = 1
+		while k <= 4 {
+			rot = ((rot << 1) | (rot >>> 7)) & 0xFF
+			s = s ^ rot
+			k = k + 1
+		}
+		s = s ^ 0x63
+		SBOX[i] = s
+		INV_SBOX[s] = i
+		MUL9[i] = gmul(i, 9)
+		MUL11[i] = gmul(i, 11)
+		MUL13[i] = gmul(i, 13)
+		MUL14[i] = gmul(i, 14)
+		i = i + 1
+	}
+	READY = 1
+}
+
+// 密钥扩展：16 字节密钥 -> 44 个 32 位字
+public fn int[:] expand_key(int[:] key){
+	init_tables()
+	var rk: int[:] = []
+	var i = 0
+	while i < 4 {
+		rk.push(bytes.get32(key, i * 4))
+		i = i + 1
+	}
+	var rcon = 1
+	while i < 44 {
+		var t = rk[i - 1]
+		if i % 4 == 0 {
+			// RotWord + SubWord + Rcon
+			var w = ((t << 8) & 0xFFFFFFFF) | (t >>> 24)
+			t = (SBOX[(w >>> 24) & 0xFF] << 24) | (SBOX[(w >>> 16) & 0xFF] << 16)
+			t = t | (SBOX[(w >>> 8) & 0xFF] << 8) | SBOX[w & 0xFF]
+			t = t ^ (rcon << 24)
+			rcon = xtime(rcon)
+		}
+		rk.push((rk[i - 4] ^ t) & 0xFFFFFFFF)
+		i = i + 1
+	}
+	return rk
+}
+
+// 状态加轮密钥（列 c 的 4 个字节对应轮密钥字 rk[round*4+c]，大端）
+fn void add_round_key(int[:] s, int[:] rk, int round){
+	var c = 0
+	while c < 4 {
+		var w = rk[round * 4 + c]
+		var o = c * 4
+		s[o] = s[o] ^ ((w >>> 24) & 0xFF)
+		s[o + 1] = s[o + 1] ^ ((w >>> 16) & 0xFF)
+		s[o + 2] = s[o + 2] ^ ((w >>> 8) & 0xFF)
+		s[o + 3] = s[o + 3] ^ (w & 0xFF)
+		c = c + 1
+	}
+}
+
+// SubBytes + ShiftRows：状态按列存放（下标 = 行 + 4*列），第 r 行循环左移 r
+fn void sub_shift(int[:] s){
+	var t = bytes.clone(s)
+	var r = 0
+	while r < 4 {
+		var c = 0
+		while c < 4 {
+			s[r + c * 4] = SBOX[t[r + ((c + r) % 4) * 4]]
+			c = c + 1
+		}
+		r = r + 1
+	}
+}
+
+fn void inv_sub_shift(int[:] s){
+	var t = bytes.clone(s)
+	var r = 0
+	while r < 4 {
+		var c = 0
+		while c < 4 {
+			s[r + c * 4] = INV_SBOX[t[r + ((c + 4 - r) % 4) * 4]]
+			c = c + 1
+		}
+		r = r + 1
+	}
+}
+
+fn void mix_columns(int[:] s){
+	var c = 0
+	while c < 4 {
+		var o = c * 4
+		var a0 = s[o]
+		var a1 = s[o + 1]
+		var a2 = s[o + 2]
+		var a3 = s[o + 3]
+		s[o] = xtime(a0) ^ (xtime(a1) ^ a1) ^ a2 ^ a3
+		s[o + 1] = a0 ^ xtime(a1) ^ (xtime(a2) ^ a2) ^ a3
+		s[o + 2] = a0 ^ a1 ^ xtime(a2) ^ (xtime(a3) ^ a3)
+		s[o + 3] = (xtime(a0) ^ a0) ^ a1 ^ a2 ^ xtime(a3)
+		c = c + 1
+	}
+}
+
+fn void inv_mix_columns(int[:] s){
+	var c = 0
+	while c < 4 {
+		var o = c * 4
+		var a0 = s[o]
+		var a1 = s[o + 1]
+		var a2 = s[o + 2]
+		var a3 = s[o + 3]
+		s[o] = MUL14[a0] ^ MUL11[a1] ^ MUL13[a2] ^ MUL9[a3]
+		s[o + 1] = MUL9[a0] ^ MUL14[a1] ^ MUL11[a2] ^ MUL13[a3]
+		s[o + 2] = MUL13[a0] ^ MUL9[a1] ^ MUL14[a2] ^ MUL11[a3]
+		s[o + 3] = MUL11[a0] ^ MUL13[a1] ^ MUL9[a2] ^ MUL14[a3]
+		c = c + 1
+	}
+}
+
+// 加密一个 16 字节块：src[soff, soff+16) -> dst[doff, doff+16)
+public fn void encrypt_block(int[:] rk, int[:] src, int soff, int[:] dst, int doff){
+	init_tables()
+	var s = bytes.slice(src, soff, 16)
+	add_round_key(s, rk, 0)
+	var round = 1
+	while round < 10 {
+		sub_shift(s)
+		mix_columns(s)
+		add_round_key(s, rk, round)
+		round = round + 1
+	}
+	sub_shift(s)
+	add_round_key(s, rk, 10)
+	bytes.copy_into(dst, doff, s, 0, 16)
+}
+
+// 解密一个 16 字节块
+public fn void decrypt_block(int[:] rk, int[:] src, int soff, int[:] dst, int doff){
+	init_tables()
+	var s = bytes.slice(src, soff, 16)
+	add_round_key(s, rk, 10)
+	var round = 9
+	while round >= 1 {
+		inv_sub_shift(s)
+		add_round_key(s, rk, round)
+		inv_mix_columns(s)
+		round = round - 1
+	}
+	inv_sub_shift(s)
+	add_round_key(s, rk, 0)
+	bytes.copy_into(dst, doff, s, 0, 16)
+}
+
+// 计数块末尾 4 字节 +1（模 2^32）
+public fn void inc32(int[:] b){
+	var v = (bytes.get32(b, 12) + 1) & 0xFFFFFFFF
+	bytes.put32(b, 12, v)
+}
+
+// 计数器模式：icb 是初始计数块（会被原地递增），
+// src[soff, soff+n) -> dst[doff, doff+n)。src 和 dst 可以是同一个数组。
+public fn void ctr(int[:] rk, int[:] icb, int[:] src, int soff, int n, int[:] dst, int doff){
+	var ks = bytes.new_bytes(16)
+	var i = 0
+	while i < n {
+		encrypt_block(rk, icb, 0, ks, 0)
+		var j = 0
+		while j < 16 {
+			if i + j < n {
+				dst[doff + i + j] = src[soff + i + j] ^ ks[j]
+			}
+			j = j + 1
+		}
+		inc32(icb)
+		i = i + 16
+	}
+}

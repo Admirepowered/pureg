@@ -105,6 +105,9 @@ fn PeImage pe_new(){
 fn PeImage pe_new_mode(int mode){
 	var p = PeImage.new()
 	p.entry_rva = TEXT_RVA
+	p.data_rva = DATA_RVA
+	p.idata_rva = IDATA_RVA
+	p.text_rva = TEXT_RVA
 	p.dll = "kernel32.dll"
 	// .data 必须预留出运行时槽区的空间。
 	// 之前这里留空，导致 .data 虚拟大小为 0，所有 rt_slot 写入
@@ -160,9 +163,42 @@ fn string[:] pe_dlls(PeImage p){
 	return out
 }
 
+// 计算各节的 RVA，写进 p.idata_rva / p.text_rva。
+//
+// 必须在代码生成之前调用：后端用绝对地址引用字符串池（.text 开头）
+// 和 IAT（.idata），这两个节的位置得在生成第一条指令之前就定下来。
+// .data 的大小在代码生成前就已确定（运行时槽 + 全局变量），所以没有循环依赖。
+//
+// 默认固定布局：.data 0x1000（12KB）、.idata 0x4000、.text 0x5000。
+// .data 超过 12KB 时，后面两节顺推到按节对齐的位置。
+//
+// 以前 pe_build 遇到大 .data 也会自己顺推，但后端仍按 0x4000 / 0x5000
+// 生成绝对地址，于是所有对 IAT 和字符串池的引用都指到别处，
+// 程序一启动就崩 —— 只要 .data 超过 12KB 就触发（例如把网络接收缓冲加大）。
+// 现在布局只在这里算一次，pe_build 和后端读的是同一份结果。
+fn void pe_layout(PeImage p){
+	var L = idata_layout(p)
+	var data_vsize = align_up(p.data.len(), SEC_ALIGN)
+	if data_vsize == 0 { data_vsize = 1 }
+	var idata_vsize = align_up(L.size, SEC_ALIGN)
+
+	var idata_rva = IDATA_RVA
+	if data_vsize > IDATA_RVA - DATA_RVA {
+		idata_rva = align_up(DATA_RVA + data_vsize, SEC_ALIGN)
+	}
+	var text_rva = TEXT_RVA
+	var text_min = align_up(idata_rva + idata_vsize, SEC_ALIGN)
+	if text_min > text_rva { text_rva = text_min }
+
+	p.data_rva = DATA_RVA
+	p.idata_rva = idata_rva
+	p.text_rva = text_rva
+}
+
 // IAT 里第 id 项的地址（链接时用来生成 call/mov）
 // 注意：必须用 idata_layout 算出的 iat_off —— INT 和 IAT 是两段不同的表，
 // 加载器只回填 IAT，call 到 INT 上会拿到未解析的 RVA 直接崩。
+// 节位置取自 pe_layout 的结果，不能用常量：.data 大于 12KB 时 .idata 会后移。
 fn int pe_iat_addr(PeImage p, int id){
 	var L = idata_layout(p)
 	var ps = pe_ptr_size(p)
@@ -178,7 +214,7 @@ fn int pe_iat_addr(PeImage p, int id){
 		// 该组的 INT 占 (cnt+1)*ps，IAT 紧随其后
 		var iat_start = base + (cnt + 1) * ps
 		if id >= seen && id < seen + cnt {
-			return pe_imgbase(p.mode) + IDATA_RVA + iat_start + (id - seen) * ps
+			return pe_imgbase(p.mode) + p.idata_rva + iat_start + (id - seen) * ps
 		}
 		base = base + (cnt + 1) * ps * 2
 		seen = seen + cnt
@@ -186,9 +222,9 @@ fn int pe_iat_addr(PeImage p, int id){
 	}
 	// 兜底：单 DLL 情形
 	if pe_is64(p) {
-		return pe_imgbase(64) + IDATA_RVA + L.iat_off + id * 8
+		return pe_imgbase(64) + p.idata_rva + L.iat_off + id * 8
 	}
-	return IMAGE_BASE + IDATA_RVA + L.iat_off + id * 4
+	return IMAGE_BASE + p.idata_rva + L.iat_off + id * 4
 }
 
 // IAT/INT 每项宽度：x64 是 8 字节
@@ -335,15 +371,12 @@ fn int[:] pe_build(PeImage p){
 	//   .data  : 0x1000，虚拟大小固定 0x3000（12KB，够放运行时缓冲）
 	//   .idata : 0x4000
 	//   .text  : 0x5000
-	// 全局变量与运行时槽都落在 0x1000..0x3FFF 内。
-	var data_rva = DATA_RVA
-	var idata_rva = IDATA_RVA
-	var text_rva = TEXT_RVA
-	if data_vsize > (IDATA_RVA - DATA_RVA) {
-		// .data 放不下就顺推（少见，但别静默重叠）
-		idata_rva = data_rva + data_vsize
-		text_rva = idata_rva + idata_vsize
-	}
+	// 全局变量与运行时槽都落在 0x1000..0x3FFF 内；超出时由 pe_layout 顺推。
+	// 这里直接读 pe_layout 的结果，保证与代码生成期使用的绝对地址一致。
+	pe_layout(p)
+	var data_rva = p.data_rva
+	var idata_rva = p.idata_rva
+	var text_rva = p.text_rva
 
 	// 两个尺寸概念必须分开：
 	//   VirtualSize      —— 内存里占多大，按 SectionAlignment 对齐

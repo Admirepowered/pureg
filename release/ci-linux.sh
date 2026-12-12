@@ -51,9 +51,9 @@ echo
 echo "== 自举 fixpoint =="
 H0=$(sha256sum < "$BIN_ABS" | cut -d' ' -f1)
 
-"$BIN_ABS" -o "$WORK/gen1.elf" main_linux.pg
+"$BIN_ABS" --target=linux -o "$WORK/gen1.elf" main.pg
 chmod +x "$WORK/gen1.elf"
-"$WORK/gen1.elf" -o "$WORK/gen2.elf" main_linux.pg
+"$WORK/gen1.elf" --target=linux -o "$WORK/gen2.elf" main.pg
 
 H1=$(sha256sum < "$WORK/gen1.elf" | cut -d' ' -f1)
 H2=$(sha256sum < "$WORK/gen2.elf" | cut -d' ' -f1)

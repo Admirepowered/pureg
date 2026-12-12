@@ -1,0 +1,217 @@
+// ===================================================================
+// sha512 —— SHA-512 与 SHA-384（FIPS 180-4）
+//
+// 与 sha256 同样的接口，但字长 64 位、分组 1024 位、80 轮。
+// 加减法直接用 64 位整数回绕，不需要显式归约。
+// K / H0 是前 80 / 8 个素数的立方根 / 平方根的小数部分，按定义算出后写死。
+// ===================================================================
+import bytes
+
+var SHA512_K: int[:] = [
+	0x428a2f98d728ae22, 0x7137449123ef65cd,
+	0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+	0x3956c25bf348b538, 0x59f111f1b605d019,
+	0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+	0xd807aa98a3030242, 0x12835b0145706fbe,
+	0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+	0x72be5d74f27b896f, 0x80deb1fe3b1696b1,
+	0x9bdc06a725c71235, 0xc19bf174cf692694,
+	0xe49b69c19ef14ad2, 0xefbe4786384f25e3,
+	0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+	0x2de92c6f592b0275, 0x4a7484aa6ea6e483,
+	0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+	0x983e5152ee66dfab, 0xa831c66d2db43210,
+	0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+	0xc6e00bf33da88fc2, 0xd5a79147930aa725,
+	0x06ca6351e003826f, 0x142929670a0e6e70,
+	0x27b70a8546d22ffc, 0x2e1b21385c26c926,
+	0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+	0x650a73548baf63de, 0x766a0abb3c77b2a8,
+	0x81c2c92e47edaee6, 0x92722c851482353b,
+	0xa2bfe8a14cf10364, 0xa81a664bbc423001,
+	0xc24b8b70d0f89791, 0xc76c51a30654be30,
+	0xd192e819d6ef5218, 0xd69906245565a910,
+	0xf40e35855771202a, 0x106aa07032bbd1b8,
+	0x19a4c116b8d2d0c8, 0x1e376c085141ab53,
+	0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+	0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb,
+	0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+	0x748f82ee5defb2fc, 0x78a5636f43172f60,
+	0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+	0x90befffa23631e28, 0xa4506cebde82bde9,
+	0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+	0xca273eceea26619c, 0xd186b8c721c0c207,
+	0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+	0x06f067aa72176fba, 0x0a637dc5a2c898a6,
+	0x113f9804bef90dae, 0x1b710b35131c471b,
+	0x28db77f523047d84, 0x32caab7b40c72493,
+	0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+	0x4cc5d4becb3e42b6, 0x597f299cfc657e2a,
+	0x5fcb6fab3ad6faec, 0x6c44198c4a475817
+]
+
+var SHA512_H0: int[:] = [
+	0x6a09e667f3bcc908, 0xbb67ae8584caa73b,
+	0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+	0x510e527fade682d1, 0x9b05688c2b3e6c1f,
+	0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+	0xcbbb9d5dc1059ed8, 0x629a292a367cd507,
+	0x9159015a3070dd17, 0x152fecd8f70e5939,
+	0x67332667ffc00b31, 0x8eb44a8768581511,
+	0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+	0xae5f9156e7b6d99b, 0xcf6c85d39d1a1e15,
+	0x2f73477d6a4563ca, 0x6d1826cafd82e1ed,
+	0x8b43d4570a51b936, 0xe360b596dc380c3f,
+	0x1c456002ce13e9f8, 0x6f19633143a0af0e,
+	0xd94ebeb1ab313933, 0x0cc4a61194f81760,
+	0x261dc1f2b8a998c8, 0x5815a7be0543c11c,
+	0x70b7ed67fc9b5c42, 0xa1513c69681ad6d4,
+	0x44f9363580e83d02, 0x720dcdfd9dba5b44,
+	0xb467369e08efd70e, 0xca320b75e2b634f9,
+	0x34e0d42e61a33f99, 0x49c7d9bde4e071f7,
+	0x87abb9f2087207ed, 0xc463a2fc42c92b5e,
+	0xec3fc3f38a10ea02, 0x27277f6d1a6f06be,
+	0x610bebf29db2faf5, 0x7420b49edc5a21ee,
+	0xd1fd8a3396bdeee8, 0xe477359432dca729,
+	0x092197f60194adc1, 0x1b530c95f8b3def8,
+	0x869d6342f6d22822, 0xeee52e4fb5f41185,
+	0x11076689f6aff6b0, 0x21fba37bbcad59c3,
+	0x43ab9fb62162bb7f, 0x75a9f91d5813e9e8,
+	0x86305019d3d95c9e, 0xd7cd8173f479197a,
+	0x07fe00ff606fac41, 0x379f513f856fc7a9,
+	0x66b651a8ab0e883b, 0x764ab8429c65817e,
+	0xa4b06be193b8ce0d, 0xc3578c15393dbe7b,
+	0xd2962a53c75de5c1, 0x1e039f40ee65e7f5,
+	0x857b7bee690d3012, 0xa29bf2defe493534,
+	0xb11a32e8d06c3ddc, 0xcdf34e803fd487d1,
+	0x318304261d998c2e, 0x5b89092b8fbef3e8,
+	0xa0c06a13c70b322b, 0xae79842f2857aad9,
+	0xc9cda6892035228a, 0xf281f2397b1d4610,
+	0x284125920f32f7f8, 0x502e64db5455ca07,
+	0x77c9c2114e14fd92, 0x9204cd9d81d6771e,
+	0xb91bf663f039c764, 0xecc38c9d6d4cdf96,
+	0x066560954a8e8129, 0x39479381ecbce703
+]
+
+// SHA-384 的初始状态（FIPS 180-2 给定的固定值，不由素数根导出）
+var SHA384_H0: int[:] = [
+	0xcbbb9d5dc1059ed8, 0x629a292a367cd507,
+	0x9159015a3070dd17, 0x152fecd8f70e5939,
+	0x67332667ffc00b31, 0x8eb44a8768581511,
+	0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4
+]
+
+var W: int[:] = []
+
+// 64 位循环右移
+fn int rotr(int x, int n){
+	return (x >>> n) | (x << (64 - n))
+}
+
+// 处理 m[off, off+128)，状态 h 是 8 个 64 位字
+fn void block(int[:] h, int[:] m, int off){
+	if W.len() == 0 { W = bytes.new_bytes(80) }
+	var i = 0
+	while i < 16 {
+		W[i] = bytes.get64(m, off + i * 8)
+		i = i + 1
+	}
+	while i < 80 {
+		var x = W[i - 15]
+		var y = W[i - 2]
+		var s0 = rotr(x, 1) ^ rotr(x, 8) ^ (x >>> 7)
+		var s1 = rotr(y, 19) ^ rotr(y, 61) ^ (y >>> 6)
+		W[i] = W[i - 16] + s0 + W[i - 7] + s1
+		i = i + 1
+	}
+	var a = h[0]
+	var b = h[1]
+	var c = h[2]
+	var d = h[3]
+	var e = h[4]
+	var f = h[5]
+	var g = h[6]
+	var hh = h[7]
+	i = 0
+	while i < 80 {
+		var s1 = rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41)
+		var ch = (e & f) ^ ((e ^ -1) & g)
+		var t1 = hh + s1 + ch + SHA512_K[i] + W[i]
+		var s0 = rotr(a, 28) ^ rotr(a, 34) ^ rotr(a, 39)
+		var maj = (a & b) ^ (a & c) ^ (b & c)
+		var t2 = s0 + maj
+		hh = g
+		g = f
+		f = e
+		e = d + t1
+		d = c
+		c = b
+		b = a
+		a = t1 + t2
+		i = i + 1
+	}
+	h[0] = h[0] + a
+	h[1] = h[1] + b
+	h[2] = h[2] + c
+	h[3] = h[3] + d
+	h[4] = h[4] + e
+	h[5] = h[5] + f
+	h[6] = h[6] + g
+	h[7] = h[7] + hh
+}
+
+// 内部：m[off, off+n)，h0 是初始状态，outlen 是 64（SHA-512）或 48（SHA-384）
+fn int[:] digest(int[:] m, int off, int n, int[:] h0, int outlen){
+	var h: int[:] = []
+	bytes.push_bytes(h, h0, 0, 8)
+
+	var end = off + n
+	var i = off
+	while i + 128 <= end {
+		block(h, m, i)
+		i = i + 128
+	}
+
+	// 末尾：0x80，补 0 到 112 (mod 128)，再跟 128 位大端的比特长度（高 64 位恒为 0）
+	var tail = bytes.slice(m, i, end - i)
+	tail.push(0x80)
+	if tail.len() > 112 {
+		while tail.len() < 128 {
+			tail.push(0)
+		}
+		block(h, tail, 0)
+		tail = bytes.new_bytes(112)
+	}
+	while tail.len() < 112 {
+		tail.push(0)
+	}
+	bytes.put64(tail, 112, 0)
+	bytes.put64(tail, 120, n * 8)
+	block(h, tail, 0)
+
+	var out = bytes.new_bytes(outlen)
+	i = 0
+	while i * 8 < outlen {
+		bytes.put64(out, i * 8, h[i])
+		i = i + 1
+	}
+	return out
+}
+
+// m[off, off+n) 的 SHA-512，返回 64 字节
+public fn int[:] sha512_n(int[:] m, int off, int n){
+	return digest(m, off, n, SHA512_H0, 64)
+}
+
+public fn int[:] sha512(int[:] m){
+	return sha512_n(m, 0, m.len())
+}
+
+// m[off, off+n) 的 SHA-384，返回 48 字节
+public fn int[:] sha384_n(int[:] m, int off, int n){
+	return digest(m, off, n, SHA384_H0, 48)
+}
+
+public fn int[:] sha384(int[:] m){
+	return sha384_n(m, 0, m.len())
+}

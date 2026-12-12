@@ -3,9 +3,9 @@
 #
 # Phase A — 编译器自举（C 引导）
 #   src/boot/pg0.c   (C)          -> pg0.exe
-#   src/pgc.pg       (pg0 编译)   -> pg1.exe    PureG 写的编译器（输出 C）
-#   src/pgc.pg       (pg1 编译)   -> pg2.exe    纯自举
-#   src/pgc.pg       (pg2 编译)   -> pg3.c      须与 pg2.c 逐字节相同
+#   src/core/pgc.pg       (pg0 编译)   -> pg1.exe    PureG 写的编译器（输出 C）
+#   src/core/pgc.pg       (pg1 编译)   -> pg2.exe    纯自举
+#   src/core/pgc.pg       (pg2 编译)   -> pg3.c      须与 pg2.c 逐字节相同
 #
 # Phase B — 原生后端（不经过 gcc/ld）
 #   main.pg          (pg2 编译)   -> pg.exe     直接产 Windows PE32（编译器本体）
@@ -44,22 +44,22 @@ Step "Phase A / stage0: 编译 C 引导编译器"
 if ($LASTEXITCODE -ne 0) { Fail "pg0.c 编译失败" }
 Ok "build/pg0.exe"
 
-Step "Phase A / stage1: pg0 编译 src/pgc.pg"
-& "$Build/pg0.exe" -o "$Build/pg1.c" -I src "src/pgc.pg"
+Step "Phase A / stage1: pg0 编译 src/core/pgc.pg"
+& "$Build/pg0.exe" -o "$Build/pg1.c" -I src "src/core/pgc.pg"
 if ($LASTEXITCODE -ne 0) { Fail "pg0 无法编译 pgc.pg" }
 & $CC @CFLAGS "$Build/pg1.c" -o "$Build/pg1.exe"
 if ($LASTEXITCODE -ne 0) { Fail "pg1.c 编译失败" }
 Ok "build/pg1.exe"
 
-Step "Phase A / stage2: pg1 编译 src/pgc.pg"
-& "$Build/pg1.exe" -o "$Build/pg2.c" -I src "src/pgc.pg"
+Step "Phase A / stage2: pg1 编译 src/core/pgc.pg"
+& "$Build/pg1.exe" -o "$Build/pg2.c" -I src "src/core/pgc.pg"
 if ($LASTEXITCODE -ne 0) { Fail "pg1 无法编译 pgc.pg" }
 & $CC @CFLAGS "$Build/pg2.c" -o "$Build/pg2.exe"
 if ($LASTEXITCODE -ne 0) { Fail "pg2.c 编译失败" }
 Ok "build/pg2.exe"
 
 Step "Phase A / fixpoint 校验"
-& "$Build/pg2.exe" -o "$Build/pg3.c" -I src "src/pgc.pg"
+& "$Build/pg2.exe" -o "$Build/pg3.c" -I src "src/core/pgc.pg"
 $h2 = (Get-FileHash "$Build/pg2.c" -Algorithm SHA256).Hash
 $h3 = (Get-FileHash "$Build/pg3.c" -Algorithm SHA256).Hash
 Write-Host "    pg2.c $h2"

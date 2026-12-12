@@ -11,33 +11,33 @@ PureG 是一门小型静态类型语言。它有两条独立的编译链：
 
 | 链 | 输入 | 输出 | 依赖外部工具链？ |
 |---|---|---|---|
-| **Phase A** 自举 | `src/pgc.pg` | C 源码 | 需要 gcc（编译 C） |
-| **Phase B** 原生 | 任意 `.pg` | Windows PE32 | **不需要**，纯手写机器码 |
+| **Phase A** 自举 | `src/core/pgc.pg` | C 源码 | 需要 gcc（编译 C） |
+| **Phase B** 原生 | 任意 `.pg` | Windows PE32/PE32+、Linux ELF64 | **不需要**，纯手写机器码 |
 
-Phase B 是项目的核心价值：`pg.exe` 自己拼 x86 指令、自己拼 PE 头、自己不依赖 CRT。
+Phase B 是项目的核心价值：`pg.exe` 自己拼 x86 指令、PE/ELF 头和运行时，不依赖 CRT。网络与密码学库目前要求 64 位目标。
 
 ---
 
 ## 目录职责
 
 ```
-main.pg              ★ 编译器本体（驱动 + 前端 + 后端 + PE 打包）
-                     编译它得到 pg.exe；它也能编译自己
-src/pgc.pg           PureG 写的编译器前端（词法/语法/类型检查），输出 C
-src/emit.pg          AST → x86 机器码
-src/asm.pg           x86-32 机器码编码器（标签 + 前向回填）
-src/pe.pg            PE32 文件生成器
-src/rt.pg            无 libc 运行时（print/printInt/字符串/文件 IO，全手写汇编）
-src/x86.pg           表达式代码生成原语
-src/ntsys.pg         int 0x2E 系统调用层（含实测结论）
-src/boot/pg0.c       C 写的第一代编译器（只用于把 pgc.pg 变成 pg1）
-runtime/pg_runtime.h Phase A 各 stage 共用的 C 运行时
-examples/main.pg     示例程序（结构体/数组/字符串/控制流全覆盖）
-examples/lib/        示例模块：suanshu.pg、geom.pg
-tests/               语言测试 + 各层自检
-tools/win/           Windows 构建脚本与开发工具
-tools/linux/         Linux/POSIX 构建脚本
-build.ps1            根目录薄入口，转发到 tools/win/build.ps1
+main.pg                 ★ 编译器入口（驱动 + 前端 + 目标选择）
+src/core/pgc.pg         PureG 前端：词法/语法/类型检查/C 后端
+src/core/emit.pg        Windows PE32/PE32+ 原生后端
+src/arch/asm.pg         x86/x64 指令编码器
+src/arch/pe.pg          PE 文件布局与导入表
+src/arch/elf.pg         ELF64 打包器
+src/plat/win/rt.pg      Windows 无 libc 运行时与网络原语
+src/plat/linux/lrt.pg   Linux syscall 运行时、TCP/UDP/poll
+src/plat/linux/emit_linux.pg  Linux 原生代码生成
+src/net/                 字节工具、SHA、HMAC/PRF、AES-GCM（x64-only）
+src/boot/pg0.c          C 写的第一代编译器
+runtime/pg_runtime.h    Phase A 各 stage 共用的 C 运行时
+examples/                示例程序与模块
+tests/                    语言、后端、网络和密码学自检
+tools/win/               Windows 构建脚本与开发工具
+tools/linux/             Linux/POSIX 构建脚本
+build.ps1                根目录薄入口，转发到 tools/win/build.ps1
 ```
 
 **根目录只有一个 `.pg` 文件：`main.pg`，它就是编译器。**
@@ -51,16 +51,16 @@ build.ps1            根目录薄入口，转发到 tools/win/build.ps1
 pwsh build.ps1 -Test      # 完整构建 + fixpoint + 测试
 ```
 
-产物：
+产物按目标区分：
 
-| 文件 | 说明 |
+| 产物 | 说明 |
 |---|---|
-| `build/pg0.exe` | C 引导编译器 |
-| `build/pg1.exe` | pg0 编出的 PureG 编译器 |
-| `build/pg2.exe` | 纯自举编译器（fixpoint 已达成） |
-| `build/pg.exe` | **原生后端编译器，直接产 exe** |
+| `build/pg0.exe` / `pg1` / `pg2` | Phase A C 引导链 |
+| `build/fix-x86.exe` | 原生 PE32 编译器 |
+| `build/fix-x64.exe` | 原生 PE32+ 编译器 |
+| `build/linux-fix.elf` | 原生 ELF64 编译器（WSL 中运行） |
 
-`pg2.c == pg3.c`（SHA256）是 Phase A 的验收条件。
+`pg2.c == pg3.c`（SHA256）以及三端自托管与 C 链字节一致，是当前验收条件。
 
 ---
 
@@ -71,16 +71,15 @@ pwsh build.ps1 -Test      # 完整构建 + fixpoint + 测试
 模块按 import 的后序 DFS、函数按声明顺序、无哈希遍历、无时间戳。
 任何非确定性都会让 fixpoint 失败。
 
-### 2. Phase B 的节布局是固定常量
+### 2. Phase B 的节布局
 
-```
-.data  : RVA 0x1000   （后端在生成指令时就写死绝对地址）
-.idata : RVA 0x2000   （IAT 地址必须编译期可知）
-.text  : RVA 0x3000   （常量池在前，代码在后）
-```
+`.data` 的基址保持 RVA `0x1000`，`.idata` 默认从 RVA `0x4000` 开始，`.text`
+默认从 RVA `0x5000` 开始；当 `.data` 超过预留空间时，`pe_layout()` 会按节对齐
+把 `.idata/.text` 顺延。代码生成必须使用布局计算后的 `data_rva/idata_rva/text_rva`，
+不能再写死旧的 `0x2000/0x3000`。Linux ELF64 则使用独立的 ELF 布局和固定数据区。
 
-原因：后端生成 `mov [0x401000], eax` 这类绝对寻址指令，`.data` 地址必须
-在代码生成期就确定。如果把节顺序改成 `.data` 依赖代码长度，就形成循环依赖。
+原因：绝对地址在代码生成期必须对应最终布局；动态顺延解决了全局表、接收缓冲和
+网络运行时扩大后覆盖 `.idata/.text` 的问题。
 
 ### 2.5 跨模块常量必须写 `mod.NAME`（**已踩坑两次**）
 
@@ -109,12 +108,13 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
 
 ### 3. Phase B 的寄存器约定
 
-- 函数调用：cdecl（调用方清栈）
-- 返回值：`eax`
-- 表达式中间值：压栈
-- **只用低位寄存器 `eax/ebx/ecx/edx/esi/edi/ebp`**
-  高位寄存器 `r8-r15` 的字节形式在 32 位下不存在，`mov [mem], r8`
-  只能选 `al/cl/dl/bl`，用错会静默写错字节。
+- PE32：cdecl/栈参数，返回值 `eax`；字节写入只能使用 `al/cl/dl/bl`。
+- PE32+：Windows x64 ABI，前 4 个参数在 `rcx/rdx/r8/r9`，其余在 shadow-space
+  之后的栈上；`mov_imm64`、REX.W 和 `sext_rax` 必须成套使用。
+- ELF64：Linux SysV ABI，前 6 个参数在 `rdi/rsi/rdx/rcx/r8/r9`，第 7 个起在
+  `[rbp+16]` 等栈槽；调用方按源码顺序压栈后，函数端需反向定位。
+- x64 的 `int`/指针/数组元素按 64 位代码生成；x86 仅保留 32 位兼容目标。
+- 表达式中间值通常压栈或放临时槽；每个运行时片段必须严格栈平衡。
 
 ### 3.5 栈帧大小必须按函数实际局部槽数分配
 
@@ -124,8 +124,8 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
 `gen_expr` 有 89 个 var = 356 字节 → 局部槽 `[ebp-356]` 落在 `esp` 之下，
 被后续 `call` 压入的返回地址覆盖。**症状不是崩溃，而是「生成的代码随机丢几条指令」。**
 
-现已改为 `count_local_vars(fnode) + 8`，并设 1280 槽（5 KB）保底。
-新增 `gen_*` 函数时不需要手动维护帧大小。
+Windows 后端按 AST 估算槽位并保留余量；Linux 后端为复杂网络/密码学表达式保留 64KB 固定帧。
+新增 `gen_*` 函数时仍必须检查临时槽是否成对 mark/release。
 
 ### 4. 入口桩不能"掉"进函数体
 
@@ -149,6 +149,11 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
 ## 已知技术债
 
 按风险从高到低排列。**新增已知问题时必须在此登记。**
+
+### TD-6 网络与密码学库当前为 x64-only
+
+`src/net` 的 SHA-512、AES-GCM、TLS PRF 和后续椭圆曲线/大整数实现依赖 64 位 `int`。
+PE32 x86 仍可编译语言与编译器回归，但网络/TLS/crypto 测试由 runner 明确跳过。
 
 ### TD-0 结构体字段必须递归初始化（已修复，留档警示）
 
@@ -288,3 +293,4 @@ asm.mov_ri(a, asm.RDI, 0)     // 对
 | [0010](AGENT/0010-cross-module-constant-silent-zero.md) | 本轮 | **跨模块常量裸名静默变 0**（stdout 被写成 cap）+ .data 节从未分配 |
 | [0011](AGENT/0011-fixed-stack-frame-overflow.md) | 本轮 | 栈帧固定 256 字节导致局部槽溢出 |
 | [0012](AGENT/0012-bootstrap-loop-complete.md) | 本轮 | **自举闭环完成** + sb 扩容丢字节（最后一个根因） |
+| [0013](AGENT/0013-native-network-crypto.md) | 本轮 | 三端原生目标、网络原语、SHA/HMAC/AES-GCM 基础与回归测试 |

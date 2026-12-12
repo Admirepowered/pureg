@@ -219,6 +219,12 @@ static void lex(const char *src) {
       tok_push(T_STR, pg_sb_str(b), line);
       continue;
     }
+    /* 逻辑右移 >>> 必须先于两字符的 >> 匹配 */
+    if (c == '>' && i + 2 < n && src[i + 1] == '>' && src[i + 2] == '>') {
+      tok_push(T_PUNCT, ">>>", line);
+      i += 3;
+      continue;
+    }
     {
       const char *two = pg_str_sub(src, i, i + 2);
       if (seq(two, "==") || seq(two, "!=") || seq(two, "<=") || seq(two, ">=") ||
@@ -494,7 +500,8 @@ static Node *parse_block(void) {
 static Node *parse_primary(void) {
   Tok *t = cur();
   if (t->kind == T_INT) {
-    Node *n = mk(N_INT);
+    /* sval 留着字面量的原始文本，与 pgc.pg 保持一致 */
+    Node *n = mk1(N_INT, t->text);
     n->ival = t->ival;
     n->line = t->line;
     p++;
@@ -650,7 +657,7 @@ static Node *parse_add(void) {
 }
 static Node *parse_bitshift(void) {
   Node *l = parse_add();
-  PARSE_BIN_LOOP(is_punct("<<") || is_punct(">>"), parse_add);
+  PARSE_BIN_LOOP(is_punct("<<") || is_punct(">>") || is_punct(">>>"), parse_add);
   return l;
 }
 static Node *parse_bitand(void) {
@@ -1138,6 +1145,23 @@ static const char *builtin_os_ret(const char *name) {
   if (seq(name, "sb")) return "sb";
   if (seq(name, "writeBytes")) return "bool";
   if (seq(name, "byteLen")) return "int";
+  /* 网络（原生后端实现，这里只登记返回类型，与 pgc.pg 保持一致） */
+  if (seq(name, "socket")) return "int";
+  if (seq(name, "connect")) return "int";
+  if (seq(name, "send")) return "int";
+  if (seq(name, "recv")) return "int";
+  if (seq(name, "recvbuf")) return "string";
+  if (seq(name, "close")) return "void";
+  /* TLS / HTTPS 补充的原语 */
+  if (seq(name, "recvByte")) return "int";
+  if (seq(name, "getHostByName")) return "int";
+  if (seq(name, "connectIP")) return "int";
+  if (seq(name, "sendBytes")) return "int";
+  if (seq(name, "poll")) return "int";
+  if (seq(name, "rand")) return "int";
+  if (seq(name, "time")) return "int";
+  if (seq(name, "socketU")) return "int";
+  if (seq(name, "sendto")) return "int";
   return "";
 }
 
@@ -1191,6 +1215,8 @@ static const char *method_ret(const char *recv, const char *m) {
     if (seq(m, "str")) return "string";
     if (seq(m, "len")) return "int";
     if (seq(m, "clear")) return "void";
+    if (seq(m, "at")) return "int";
+    if (seq(m, "set")) return "void";
     return "";
   }
   return "";
@@ -1335,7 +1361,8 @@ static const char *check_expr(Node *e, const char *hint) {
       e->tname = "bool";
       return e->tname;
     }
-    if (seq(op, "&") || seq(op, "|") || seq(op, "^") || seq(op, "<<") || seq(op, ">>")) {
+    if (seq(op, "&") || seq(op, "|") || seq(op, "^") || seq(op, "<<") || seq(op, ">>") ||
+        seq(op, ">>>")) {
       if ((!seq(lt, "int") && !seq(lt, "bool")) || (!seq(rt, "int") && !seq(rt, "bool")))
         die_at((int)e->line, "bitwise operators need int operands");
       e->tname = "int";
@@ -1979,13 +2006,89 @@ static void gen_method(Node *e, Node *recv, const char *m) {
       E(")");
       return;
     }
+    if (seq(m, "at")) {
+      E("pg_sb_get(");
+      gen_expr(recv);
+      E(", ");
+      gen_expr(kid(e, 1));
+      E(")");
+      return;
+    }
+    if (seq(m, "set")) {
+      E("pg_sb_set(");
+      gen_expr(recv);
+      E(", ");
+      gen_expr(kid(e, 1));
+      E(", ");
+      gen_expr(kid(e, 2));
+      E(")");
+      return;
+    }
   }
   Ef("/* unsupported method .%s on %s */ 0", m, rt);
+}
+
+/* 整数字面量的高 32 位（与 pgc.pg 的 lit_hi 逐条对应）。
+   这里只用它判断常量是否 >= 2^63。 */
+static int lit_is_hex(const char *s) {
+  return strlen(s) >= 3 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+}
+
+static long long lit_hex32(const char *s, int a, int b) {
+  unsigned long long v = 0;
+  int i;
+  for (i = a; i < b; i++) {
+    int d = (unsigned char)s[i];
+    if (d >= 97)
+      d = d - 97 + 10;
+    else if (d >= 65)
+      d = d - 65 + 10;
+    else
+      d = d - 48;
+    v = (v * 16 + (unsigned long long)d) & 0xFFFFFFFFULL;
+  }
+  return (long long)v;
+}
+
+static long long lit_hi(const char *s) {
+  int n = (int)strlen(s), e, a, i, r, carry;
+  unsigned long long h;
+  int ds[80];
+  if (n > 80) return 0;
+  if (lit_is_hex(s)) {
+    e = n - 8;
+    if (e < 2) return 0;
+    a = e - 8;
+    if (a < 2) a = 2;
+    return lit_hex32(s, a, e);
+  }
+  /* 十进制：对串做 32 次「除以 2」，剩下的就是高 32 位 */
+  for (i = 0; i < n; i++) ds[i] = s[i] - '0';
+  for (r = 0; r < 32; r++) {
+    carry = 0;
+    for (i = 0; i < n; i++) {
+      int cur = carry * 10 + ds[i];
+      ds[i] = cur / 2;
+      carry = cur % 2;
+    }
+  }
+  h = 0;
+  for (i = 0; i < n; i++) h = (h * 10 + (unsigned long long)ds[i]) & 0xFFFFFFFFULL;
+  return (long long)h;
 }
 
 static void gen_expr(Node *e) {
   switch (e->kind) {
   case N_INT:
+    /* >= 2^63 的常量：ival 不可靠（十进制经 atoll 会饱和成 LLONG_MAX，
+       十六进制的累乘是有符号溢出）。改用无符号字面量再转回有符号，
+       值按 2^64 取模，与原生后端一致。 */
+    if ((lit_hi(e->sval) & 0x80000000LL) != 0) {
+      E("((long long)");
+      E(e->sval);
+      E("ULL)");
+      return;
+    }
     EN(e->ival);
     E("LL");
     return;
@@ -2056,6 +2159,15 @@ static void gen_expr(Node *e) {
 
   case N_BIN: {
     const char *op = e->sval;
+    if (seq(op, ">>>")) {
+      /* 逻辑右移：转成无符号再移，高位补 0 */
+      E("((unsigned long long)(");
+      gen_expr(kid(e, 0));
+      E(") >> ");
+      gen_expr(kid(e, 1));
+      E(")");
+      return;
+    }
     if (seq(op, "&") || seq(op, "|") || seq(op, "^") || seq(op, "<<") || seq(op, ">>")) {
       E("(");
       gen_expr(kid(e, 0));

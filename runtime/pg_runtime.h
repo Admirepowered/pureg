@@ -100,6 +100,15 @@ static void pg_sb_push_float(PgSb *b, double v) {
 
 static const char *pg_sb_str(PgSb *b) { return b ? b->d : ""; }
 static int pg_sb_len(PgSb *b) { return b ? b->n : 0; }
+/* 按下标读写单个字节（越界读返回 0，越界写忽略），与原生后端的 sb.at / sb.set 对应 */
+static long long pg_sb_get(PgSb *b, long long i) {
+  if (!b || i < 0 || i >= b->n) return 0;
+  return (unsigned char)b->d[i];
+}
+static void pg_sb_set(PgSb *b, long long i, long long c) {
+  if (!b || i < 0 || i >= b->n) return;
+  b->d[i] = (char)(c & 0xff);
+}
 
 static void pg_sb_clear(PgSb *b) {
   if (!b) return;
@@ -254,8 +263,10 @@ static const char *pg_float_str(double v) {
 /* ------------------------------------------------------------------ */
 /* 向量                                                                */
 /* ------------------------------------------------------------------ */
+/* int[:] 的元素是 64 位：语言里 int 就是 64 位有符号整数（见 SPEC.md），
+   原生 x64 后端的数组元素同样是 8 字节。 */
 typedef struct {
-  int *d;
+  long long *d;
   int n, cap;
 } PgIVec;
 typedef struct {
@@ -274,21 +285,21 @@ typedef struct {
 static PgIVec *pg_ivec_new(void) {
   PgIVec *v = (PgIVec *)pg_alloc(sizeof(PgIVec));
   v->cap = 8;
-  v->d = (int *)pg_alloc((int)sizeof(int) * v->cap);
+  v->d = (long long *)pg_alloc((int)sizeof(long long) * v->cap);
   return v;
 }
-static void pg_ivec_push(PgIVec *v, int x) {
+static void pg_ivec_push(PgIVec *v, long long x) {
   if (v->n == v->cap) {
     v->cap *= 2;
-    v->d = (int *)realloc(v->d, sizeof(int) * (size_t)v->cap);
+    v->d = (long long *)realloc(v->d, sizeof(long long) * (size_t)v->cap);
   }
   v->d[v->n++] = x;
 }
-static int pg_ivec_get(PgIVec *v, int i) {
+static long long pg_ivec_get(PgIVec *v, int i) {
   if (!v || i < 0 || i >= v->n) return 0;
   return v->d[i];
 }
-static void pg_ivec_set(PgIVec *v, int i, int x) {
+static void pg_ivec_set(PgIVec *v, int i, long long x) {
   if (v && i >= 0 && i < v->n) v->d[i] = x;
 }
 static int pg_ivec_len(PgIVec *v) { return v ? v->n : 0; }

@@ -1,7 +1,6 @@
 # PureG 语言规范 v1.0
 
-PureG 是一门静态类型、C 风格语法的小型系统语言。它的设计目的只有两个：
-**能被 2000 行 C 编译**，以及 **能编译它自己**。
+PureG 是一门静态类型、C 风格语法的小型系统语言。设计目标是能由约束明确的 C 引导编译器编译，并能编译自身。
 
 ---
 
@@ -10,136 +9,94 @@ PureG 是一门静态类型、C 风格语法的小型系统语言。它的设计
 | 类别 | 形式 |
 |---|---|
 | 标识符 | `[A-Za-z_][A-Za-z0-9_]*` |
-| 整数 | `[0-9]+`（十进制，64 位有符号） |
+| 整数 | 十进制或 `0x` 十六进制；语义按目标位宽回绕 |
 | 浮点 | `[0-9]+\.[0-9]+` / `[0-9]+[eE][+-]?[0-9]+` |
-| 字符串 | `"..."`，支持转义 `\" \\ \n \t \r \0` |
+| 字符串 | `"..."`，支持 `\" \\ \n \t \r \0` |
 | 注释 | `//` 行注释、`/* */` 块注释 |
-| 关键字 | `import public fn let var if else while break continue return true false void int float string bool` |
-| 运算符 | `+ - * / % = == != < <= > >= && \|\| ! . , ( ) { } [ ] [:] ++ -- += -=` |
+| 关键字 | `import public fn let var if else while break continue return true false void int float string bool struct` |
+| 运算符 | `+ - * / % = == != < <= > >= && || ! . , ( ) { } [ ] [:] ++ -- += -= & | ^ << >> >>>` |
 
 `[:]` 是数组类型后缀，例如 `int[:]`。
 
 ---
 
-## 2. 类型
+## 2. 类型与目标位宽
 
-```
-int       64 位有符号整数
-float     64 位双精度
-string    不可变字节串
+```text
+int       目标机器字宽的有符号整数
+float     64 位双精度（原生后端当前按整数路径截断）
+string    NUL 结尾的不可变字节串
 bool      布尔
 void      无返回值
 T[:]      动态数组，T 为元素类型
+sb        字节缓冲，支持二进制数据
 ```
 
-**纯函数语义**：所有值类型按值传递。数组是引用类型（共享同一份底层存储），
-与 Java 一致，这是编译器实现中所需要的。
+x64 PE32+ 与 ELF64 的 `int` 为 64 位；x86 PE32 的 `int` 为 32 位并截断低位。
+网络和密码学库要求 64 位目标。数组是引用类型，结构体和整数按值语义由后端实现。
 
 ---
 
-## 3. 模块与可见性
+## 3. 模块、内建模块与可见性
 
-一个文件就是一个模块，文件名去掉 `.pg` 即模块名。
-模块内的顶层 `fn` 需 `public` 才能被其它模块 `import` 后使用。
+一个文件就是一个模块，文件名去掉 `.pg` 即模块名。模块内的顶层 `fn` 需 `public` 才能被其它模块 `import` 后使用。点号表示目录层级，例如 `import arch.asm`。
 
-```
-# suanshu.pg
-public fn int add(int a, int b){ ... }
-fn int helper(int x){ ... }        # 私有，仅本模块可见
-```
+内建 `os` API 包括：
 
-```
-# main.pg
-import suanshu
-fn void main(){
-    os.print(suanshu.add(1, 2))
-}
+```text
+print / printInt / printChar / write / eprint
+readFile / writeFile / exists / run / argc / arg / exit / now / time / rand
+sb / socket / connect / send / recv / recvbuf / close
+recvByte / getHostByName / connectIP / sendBytes / poll
+socketU / sendto
 ```
 
-`import` 名称在当前文件内的作用域解析：`import` 声明的模块名 + 编译器内置模块 `os`。
-
-内置模块 `os` 由运行时提供，无需 import（也可显式 import）：
-
-```
-os.print(x)        打印任意值并换行
-os.write(s)        打印字符串，不换行
-os.eprint(s)       打印到 stderr
-os.readFile(path)  读整个文件为 string，失败返回 ""
-os.writeFile(path, s) 写文件，成功 true
-os.exists(path)    文件是否存在
-os.run(cmd)        执行命令，返回退出码
-os.argc()          参数个数
-os.arg(i)          第 i 个参数
-os.exit(code)      退出进程
-```
+`os.print` 在 C 运行时带换行；原生后端保留历史上的不换行行为。`os.write` 不换行。
 
 ---
 
-## 4. 声明与语句
+## 4. 声明、语句与表达式
 
-```
-let x = 1              # 不可重新赋值(抛出编译期错误)
-var y = 1.5            # 可重新赋值
-var z: int = 0         # 显式类型
-var a: int[:] = []     # 空数组
+```text
+let x = 1
+var y = 1
+var z: int = 0
+var a: int[:] = []
 
-y = y + 1              # 赋值
-y += 2
-y++
-
-if cond { ... } else if cond2 { ... } else { ... }
+if cond { ... } else { ... }
 while cond { ... }
 break
 continue
 return expr
 ```
 
-**注意**：`if` / `while` 的条件不需要括号，花括号必须存在。
+表达式优先级从低到高：`||`、`&&`、比较、`+ -`、`* / %`、位运算与移位、一元运算、调用/字段/下标。
+`>>` 是算术右移，`>>>` 是逻辑右移。数组下标为 `a[i]`。
+
+字节缓冲方法：`b.push(x)`、`b.pushChar(x)`、`b.len()`、`b.at(i)`、`b.set(i, x)`、`b.str()`、`b.clear()`。
+`b.at` 越界返回 0，`b.set` 越界忽略；字节值写入低 8 位。
 
 ---
 
-## 5. 函数
+## 5. 编译器项目结构与密码学库
 
-```
-fn int add(int a, int b){ return a + b }
-public fn void say(string s){ os.print(s) }
+```text
+src/boot/pg0.c       C 引导编译器
+src/core/pgc.pg      PureG 前端与 C 后端
+src/core/emit.pg     Windows 原生后端
+src/arch/             指令、PE、ELF 编码器
+src/plat/win/         Windows 运行时
+src/plat/linux/       Linux ELF 运行时
+src/net/               bytes、SHA-256/384/512、HMAC-SHA256/TLS PRF、AES-128-GCM
+runtime/pg_runtime.h  C 运行时
 ```
 
-- 参数类型全部必须显式标注。
-- 返回值类型必须显式标注（`void` 表示无返回值）。
-- 返回类型为 `void` 的 `fn` 中 `return` 可省略表达式。
-- 只允许 `return <expr>`，无多返回值。
+`src/net/bytes.pg` 提供字节数组、大小端读写、切片、拼接、比较和 hex 工具。
+SHA-2 遵循 FIPS 180-4；HMAC 遵循 FIPS 198-1；TLS PRF 使用 RFC 5246 的 P_SHA256；
+AES-128 遵循 FIPS 197；GCM 遵循 NIST SP 800-38D。上述密码学模块当前要求 x64/ELF64 或 PE32+ 目标。
 
 ---
 
-## 6. 表达式
+## 6. 自举验收
 
-优先级从低到高：
-
-```
-1  ||
-2  &&
-3  == !=
-4  < <= > >=
-5  + -
-6  * / %
-7  一元 ! -  ++x --x
-8  后缀 () . [] ++ --
-```
-
-数组字面量：`[1, 2, 3]`、`[]`（需在带类型上下文中）；
-下标：`a[i]`；长度：`a.length`（属性，非方法）。
-
----
-
-## 7. 编译器自身的项目结构
-
-```
-runtime/pg_runtime.h   纯 C 运行时（stage0 与 stage1 共用）
-stage0/pg0.c           C 引导编译器：PureG -> C
-self/pgc.pg            PureG 写的编译器：PureG -> C
-build.ps1              三段自举链
-```
-
-stage0 与 stage1 输出的 C 语义必须完全一致，因此
-`build.ps1` 的最后一步对 `stage1` 与 `stage2` 的产物做字节级比对。
+Phase A 的 `pg2.c` 与 `pg3.c` 必须字节一致；原生 x86、x64、Linux 三端分别达到 fixpoint，且与对应 C 引导链输出一致。网络冒烟与密码学向量测试见 `tests/netprim.pg`、`tests/net_hash.pg`、`tests/net_aes.pg`。

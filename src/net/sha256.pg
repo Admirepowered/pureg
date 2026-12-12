@@ -1,0 +1,163 @@
+// ===================================================================
+// sha256 —— SHA-256（FIPS 180-4）
+//
+// 输入输出都是字节串（int[:]，见 bytes）。所有中间量都保持 32 位无符号
+// （& 0xFFFFFFFF）：int 是 64 位，加减在归约之前不会溢出。
+// K / H0 是前 64 / 8 个素数的立方根 / 平方根的小数部分，按定义算出后写死。
+// ===================================================================
+import bytes
+
+var SHA256_K: int[:] = [
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+	0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+	0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+	0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+	0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+	0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+	0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+	0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+	0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+	0xca273ece, 0xd186b8c7, 0xeada7dd6, 0xf57d4f7f,
+	0x06f067aa, 0x0a637dc5, 0x113f9804, 0x1b710b35,
+	0x28db77f5, 0x32caab7b, 0x3c9ebe0a, 0x431d67c4,
+	0x4cc5d4be, 0x597f299c, 0x5fcb6fab, 0x6c44198c
+]
+
+var SHA256_H0: int[:] = [
+	0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+	0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+	0xcbbb9d5d, 0x629a292a, 0x9159015a, 0x152fecd8,
+	0x67332667, 0x8eb44a87, 0xdb0c2e0d, 0x47b5481d,
+	0xae5f9156, 0xcf6c85d3, 0x2f73477d, 0x6d1826ca,
+	0x8b43d457, 0xe360b596, 0x1c456002, 0x6f196331,
+	0xd94ebeb1, 0x0cc4a611, 0x261dc1f2, 0x5815a7be,
+	0x70b7ed67, 0xa1513c69, 0x44f93635, 0x720dcdfd,
+	0xb467369e, 0xca320b75, 0x34e0d42e, 0x49c7d9bd,
+	0x87abb9f2, 0xc463a2fc, 0xec3fc3f3, 0x27277f6d,
+	0x610bebf2, 0x7420b49e, 0xd1fd8a33, 0xe4773594,
+	0x092197f6, 0x1b530c95, 0x869d6342, 0xeee52e4f,
+	0x11076689, 0x21fba37b, 0x43ab9fb6, 0x75a9f91d,
+	0x86305019, 0xd7cd8173, 0x07fe00ff, 0x379f513f,
+	0x66b651a8, 0x764ab842, 0xa4b06be1, 0xc3578c15,
+	0xd2962a53, 0x1e039f40, 0x857b7bee, 0xa29bf2de,
+	0xb11a32e8, 0xcdf34e80, 0x31830426, 0x5b89092b,
+	0xa0c06a13, 0xae79842f, 0xc9cda689, 0xf281f239,
+	0x28412592, 0x502e64db, 0x77c9c211, 0x9204cd9d,
+	0xb91bf663, 0xecc38c9d, 0x06656095, 0x39479381
+]
+
+// 压缩函数的工作数组，首次使用时分配
+var W: int[:] = []
+
+// 32 位循环右移
+fn int rotr(int x, int n){
+	return ((x >>> n) | (x << (32 - n))) & 0xFFFFFFFF
+}
+
+// 处理 m[off, off+64)，状态 h 是 8 个 32 位字
+fn void block(int[:] h, int[:] m, int off){
+	if W.len() == 0 { W = bytes.new_bytes(64) }
+	var i = 0
+	while i < 16 {
+		W[i] = bytes.get32(m, off + i * 4)
+		i = i + 1
+	}
+	while i < 64 {
+		var x = W[i - 15]
+		var y = W[i - 2]
+		var s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3)
+		var s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10)
+		W[i] = (W[i - 16] + s0 + W[i - 7] + s1) & 0xFFFFFFFF
+		i = i + 1
+	}
+	var a = h[0]
+	var b = h[1]
+	var c = h[2]
+	var d = h[3]
+	var e = h[4]
+	var f = h[5]
+	var g = h[6]
+	var hh = h[7]
+	i = 0
+	while i < 64 {
+		var s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+		var ch = (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
+		var t1 = (hh + s1 + ch + SHA256_K[i] + W[i]) & 0xFFFFFFFF
+		var s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+		var maj = (a & b) ^ (a & c) ^ (b & c)
+		var t2 = (s0 + maj) & 0xFFFFFFFF
+		hh = g
+		g = f
+		f = e
+		e = (d + t1) & 0xFFFFFFFF
+		d = c
+		c = b
+		b = a
+		a = (t1 + t2) & 0xFFFFFFFF
+		i = i + 1
+	}
+	h[0] = (h[0] + a) & 0xFFFFFFFF
+	h[1] = (h[1] + b) & 0xFFFFFFFF
+	h[2] = (h[2] + c) & 0xFFFFFFFF
+	h[3] = (h[3] + d) & 0xFFFFFFFF
+	h[4] = (h[4] + e) & 0xFFFFFFFF
+	h[5] = (h[5] + f) & 0xFFFFFFFF
+	h[6] = (h[6] + g) & 0xFFFFFFFF
+	h[7] = (h[7] + hh) & 0xFFFFFFFF
+}
+
+// m[off, off+n) 的 SHA-256，返回 32 字节
+public fn int[:] sha256_n(int[:] m, int off, int n){
+	var h: int[:] = []
+	bytes.push_bytes(h, SHA256_H0, 0, 8)
+
+	var end = off + n
+	var i = off
+	while i + 64 <= end {
+		block(h, m, i)
+		i = i + 64
+	}
+
+	// 末尾：0x80，补 0 到 56 (mod 64)，再跟 64 位大端的比特长度
+	var tail = bytes.slice(m, i, end - i)
+	tail.push(0x80)
+	if tail.len() > 56 {
+		while tail.len() < 64 {
+			tail.push(0)
+		}
+		block(h, tail, 0)
+		tail = bytes.new_bytes(56)
+	}
+	while tail.len() < 56 {
+		tail.push(0)
+	}
+	bytes.put64(tail, 56, n * 8)
+	block(h, tail, 0)
+
+	var out = bytes.new_bytes(32)
+	i = 0
+	while i < 8 {
+		bytes.put32(out, i * 4, h[i])
+		i = i + 1
+	}
+	return out
+}
+
+public fn int[:] sha256(int[:] m){
+	return sha256_n(m, 0, m.len())
+}
+
+public fn int[:] sha256_str(string s){
+	return sha256(bytes.from_str(s))
+}
+
+public fn string hex32(int[:] digest32){
+	return bytes.hex(digest32, 0, 32)
+}

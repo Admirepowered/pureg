@@ -20,11 +20,12 @@ if [ ! -f "$BIN" ]; then
     exit 1
 fi
 chmod +x "$BIN"
+mkdir -p build
 
 echo "== linux 端自举 fixpoint =="
-"$BIN" -o build/l1.elf main_linux.pg
+"$BIN" --target=linux -o build/l1.elf main.pg
 chmod +x build/l1.elf
-./build/l1.elf -o build/l2.elf main_linux.pg
+./build/l1.elf --target=linux -o build/l2.elf main.pg
 
 H0=$(sha256sum < "$BIN"        | cut -d' ' -f1)
 H1=$(sha256sum < build/l1.elf  | cut -d' ' -f1)

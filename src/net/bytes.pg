@@ -1,0 +1,279 @@
+// ===================================================================
+// bytes —— 字节数组工具（net 库的公共底座）
+//
+// 约定：一个「字节串」就是 int[:]，每个元素是 0..255 的整数。
+// 多字节数一律按大端（网络字节序）读写。
+// 需要 64 位整数：只能由 x64 目标的编译器编译（x86 目标上 int 只有 32 位）。
+// ===================================================================
+
+// n 个 0 的新字节数组
+public fn int[:] new_bytes(int n){
+	var a: int[:] = []
+	var i = 0
+	while i < n {
+		a.push(0)
+		i = i + 1
+	}
+	return a
+}
+
+// 字符串 -> 字节数组（字符串里不能含 NUL，所以长度就是字节数）
+public fn int[:] from_str(string s){
+	var a: int[:] = []
+	var i = 0
+	while i < s.len() {
+		a.push(s.at(i))
+		i = i + 1
+	}
+	return a
+}
+
+// 字节数组 -> 字符串（遇到 NUL 为止）
+public fn string to_str(int[:] b){
+	return to_str_n(b, 0, b.len())
+}
+
+// 字节数组 [off, off+n) -> 字符串（遇到 NUL 为止）
+public fn string to_str_n(int[:] b, int off, int n){
+	var sb = os.sb()
+	var i = 0
+	while i < n {
+		var c = b[off + i]
+		if c == 0 { break }
+		sb.pushChar(c)
+		i = i + 1
+	}
+	return sb.str()
+}
+
+// 字符串追加到字节缓冲末尾
+public fn void push_str(int[:] b, string s){
+	var i = 0
+	while i < s.len() {
+		b.push(s.at(i))
+		i = i + 1
+	}
+}
+
+// ---- 大端读写 ----
+
+public fn void put16(int[:] b, int off, int v){
+	b[off] = (v >>> 8) & 0xFF
+	b[off + 1] = v & 0xFF
+}
+
+public fn int get16(int[:] b, int off){
+	return (b[off] << 8) | b[off + 1]
+}
+
+public fn void put32(int[:] b, int off, int v){
+	b[off] = (v >>> 24) & 0xFF
+	b[off + 1] = (v >>> 16) & 0xFF
+	b[off + 2] = (v >>> 8) & 0xFF
+	b[off + 3] = v & 0xFF
+}
+
+public fn int get32(int[:] b, int off){
+	return (b[off] << 24) | (b[off + 1] << 16) | (b[off + 2] << 8) | b[off + 3]
+}
+
+public fn void put64(int[:] b, int off, int v){
+	put32(b, off, (v >>> 32) & 0xFFFFFFFF)
+	put32(b, off + 4, v & 0xFFFFFFFF)
+}
+
+// 高 32 位可能置了符号位，结果按有符号 64 位整数看可能是负数，位模式不变。
+public fn int get64(int[:] b, int off){
+	return (get32(b, off) << 32) | get32(b, off + 4)
+}
+
+// 3 字节整数（DER 长度、TLS 记录长度用）
+public fn void put24(int[:] b, int off, int v){
+	b[off] = (v >>> 16) & 0xFF
+	b[off + 1] = (v >>> 8) & 0xFF
+	b[off + 2] = v & 0xFF
+}
+
+public fn int get24(int[:] b, int off){
+	return (b[off] << 16) | (b[off + 1] << 8) | b[off + 2]
+}
+
+// ---- 拼接 / 切片 / 比较 ----
+
+public fn int[:] cat(int[:] a, int[:] b){
+	var r: int[:] = []
+	push_bytes(r, a, 0, a.len())
+	push_bytes(r, b, 0, b.len())
+	return r
+}
+
+// 把 src[off, off+n) 追加到 dst 末尾
+public fn void push_bytes(int[:] dst, int[:] src, int off, int n){
+	var i = 0
+	while i < n {
+		dst.push(src[off + i])
+		i = i + 1
+	}
+}
+
+// 取 src[off, off+n) 的副本
+public fn int[:] slice(int[:] src, int off, int n){
+	var r: int[:] = []
+	push_bytes(r, src, off, n)
+	return r
+}
+
+public fn void copy_into(int[:] dst, int doff, int[:] src, int soff, int n){
+	var i = 0
+	while i < n {
+		dst[doff + i] = src[soff + i]
+		i = i + 1
+	}
+}
+
+public fn int[:] clone(int[:] a){
+	return slice(a, 0, a.len())
+}
+
+public fn bool eq(int[:] a, int[:] b){
+	if a.len() != b.len() { return false }
+	return eq_n(a, 0, b, 0, a.len())
+}
+
+public fn bool eq_n(int[:] a, int aoff, int[:] b, int boff, int n){
+	var i = 0
+	while i < n {
+		if a[aoff + i] != b[boff + i] { return false }
+		i = i + 1
+	}
+	return true
+}
+
+// 常量时间比较：逐字节累计差值，不提前返回
+public fn bool eq_consttime(int[:] a, int[:] b){
+	var d = 0
+	var n = a.len()
+	if b.len() < n { n = b.len() }
+	var i = 0
+	while i < n {
+		d = d | (a[i] ^ b[i])
+		i = i + 1
+	}
+	if d == 0 { return true }
+	return false
+}
+
+// a 与 b 的 [0, n) 逐字节异或，结果写回 a
+public fn void xor_into(int[:] a, int[:] b, int n){
+	var i = 0
+	while i < n {
+		a[i] = a[i] ^ b[i]
+		i = i + 1
+	}
+}
+
+// 字典序比较：-1 / 0 / 1
+public fn int cmp(int[:] a, int[:] b){
+	var n = a.len()
+	if b.len() < n { n = b.len() }
+	var i = 0
+	while i < n {
+		if a[i] < b[i] { return -1 }
+		if a[i] > b[i] { return 1 }
+		i = i + 1
+	}
+	if a.len() < b.len() { return -1 }
+	if a.len() > b.len() { return 1 }
+	return 0
+}
+
+// ---- hex ----
+
+public fn int hex_val(int c){
+	if c >= 48 {
+		if c <= 57 { return c - 48 }
+	}
+	if c >= 97 {
+		if c <= 102 { return c - 87 }
+	}
+	if c >= 65 {
+		if c <= 70 { return c - 55 }
+	}
+	return -1
+}
+
+// b[off, off+n) -> 小写 hex
+public fn string hex(int[:] b, int off, int n){
+	var digits = "0123456789abcdef"
+	var sb = os.sb()
+	var i = 0
+	while i < n {
+		var c = b[off + i]
+		sb.pushChar(digits.at((c >>> 4) & 15))
+		sb.pushChar(digits.at(c & 15))
+		i = i + 1
+	}
+	return sb.str()
+}
+
+// hex 字符串 -> 字节数组；遇到非 hex 字符就停
+public fn int[:] unhex(string s){
+	var a: int[:] = []
+	var i = 0
+	while i + 1 < s.len() {
+		var hi = hex_val(s.at(i))
+		var lo = hex_val(s.at(i + 1))
+		if hi < 0 { return a }
+		if lo < 0 { return a }
+		a.push(hi * 16 + lo)
+		i = i + 2
+	}
+	return a
+}
+
+// 点分十进制 "a.b.c.d" -> a | b<<8 | c<<16 | d<<24（与 os.connectIP 的约定一致：
+// 第一个八位组在最低字节）。格式不对返回 -1。
+public fn int parse_ip(string s){
+	var parts = 0
+	var cur = -1
+	var ip = 0
+	var i = 0
+	while i < s.len() {
+		var ch = s.at(i)
+		if ch == 46 {
+			if cur < 0 { return -1 }
+			if parts >= 3 { return -1 }
+			if cur > 255 { return -1 }
+			ip = ip | (cur << (parts * 8))
+			parts = parts + 1
+			cur = -1
+		} else if ch >= 48 {
+			if ch <= 57 {
+				if cur < 0 { cur = 0 }
+				cur = cur * 10 + (ch - 48)
+			} else {
+				return -1
+			}
+		} else {
+			return -1
+		}
+		i = i + 1
+	}
+	if parts != 3 { return -1 }
+	if cur < 0 { return -1 }
+	if cur > 255 { return -1 }
+	return ip | (cur << 24)
+}
+
+// a | b<<8 | c<<16 | d<<24 -> 点分十进制
+public fn string ip_str(int ip){
+	var r = ""
+	var i = 0
+	while i < 4 {
+		if i > 0 { r = r + "." }
+		var oct = (ip >>> (i * 8)) & 0xFF
+		r = r + oct.str()
+		i = i + 1
+	}
+	return r
+}

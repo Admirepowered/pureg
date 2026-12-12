@@ -1,0 +1,134 @@
+// ===================================================================
+// gcm —— AES-128-GCM（NIST SP 800-38D）
+//
+// 输入输出都是字节串（int[:]，见 bytes）。认证标签固定 16 字节。
+// 只用 12 字节的 IV（TLS 1.2 里 IV = 4 字节隐式盐 || 8 字节显式部分）。
+//
+// GHASH 用逐位乘法：每块 128 次循环，慢，但对 TLS 记录（<= 16KB）足够。
+// ===================================================================
+import bytes
+import aes
+
+// 上下文 = 轮密钥（44 个字）+ H 的高 64 位 + H 的低 64 位，共 46 项
+public fn int[:] prepare(int[:] key){
+	var rk = aes.expand_key(key)
+	var zero = bytes.new_bytes(16)
+	var h = bytes.new_bytes(16)
+	aes.encrypt_block(rk, zero, 0, h, 0)
+	rk.push(bytes.get64(h, 0))
+	rk.push(bytes.get64(h, 8))
+	return rk
+}
+
+// GHASH 的累加器 Y，拆成高 / 低两个 64 位
+var YH: int = 0
+var YL: int = 0
+
+// Y = (Y ^ (bh, bl)) · H
+// GCM 的位序：第一个字节的最高位是第 0 位，所以从高位往低位扫，
+// H 每步右移一位，移出 1 时异或 R = 0xE1 || 0^120。
+fn void gmul_step(int[:] ctx, int bh, int bl){
+	var xh = YH ^ bh
+	var xl = YL ^ bl
+	var zh = 0
+	var zl = 0
+	var vh = ctx[44]
+	var vl = ctx[45]
+	var i = 0
+	while i < 128 {
+		var bit = 0
+		if i < 64 {
+			bit = (xh >>> (63 - i)) & 1
+		} else {
+			bit = (xl >>> (127 - i)) & 1
+		}
+		var m = 0 - bit                 // 0 或 -1（全 1），不分支
+		zh = zh ^ (vh & m)
+		zl = zl ^ (vl & m)
+		var lsb = vl & 1
+		vl = (vl >>> 1) | (vh << 63)
+		vh = vh >>> 1
+		vh = vh ^ (0xE100000000000000 & (0 - lsb))
+		i = i + 1
+	}
+	YH = zh
+	YL = zl
+}
+
+// 对 data[off, off+n) 按 16 字节块累乘，末块补 0
+fn void ghash_data(int[:] ctx, int[:] data, int off, int n){
+	var i = 0
+	var full = n - (n % 16)
+	while i < full {
+		gmul_step(ctx, bytes.get64(data, off + i), bytes.get64(data, off + i + 8))
+		i = i + 16
+	}
+	if i < n {
+		var last = bytes.new_bytes(16)
+		bytes.copy_into(last, 0, data, off + i, n - i)
+		gmul_step(ctx, bytes.get64(last, 0), bytes.get64(last, 8))
+	}
+}
+
+// GHASH(H, AAD, C)：Y = 0；对 AAD、C 逐块 Y = (Y ^ X)·H；最后乘长度块
+// 长度块 = AAD 的比特长度（64 位）|| C 的比特长度（64 位）
+fn void ghash(int[:] ctx, int[:] aad, int[:] data, int doff, int dn, int[:] out16){
+	YH = 0
+	YL = 0
+	ghash_data(ctx, aad, 0, aad.len())
+	ghash_data(ctx, data, doff, dn)
+	var lens = bytes.new_bytes(16)
+	bytes.put64(lens, 0, aad.len() * 8)
+	bytes.put64(lens, 8, dn * 8)
+	gmul_step(ctx, bytes.get64(lens, 0), bytes.get64(lens, 8))
+	bytes.put64(out16, 0, YH)
+	bytes.put64(out16, 8, YL)
+}
+
+// 由 12 字节 IV 得到 J0 = IV || 0x00000001
+fn int[:] j0(int[:] iv12){
+	var b = bytes.slice(iv12, 0, 12)
+	bytes.put32(b, 12, 1)
+	return b
+}
+
+// 认证标签：E(K, J0) ^ GHASH(AAD, C)
+fn void tag(int[:] ctx, int[:] iv12, int[:] aad, int[:] ct, int cn, int[:] out16){
+	var s = bytes.new_bytes(16)
+	ghash(ctx, aad, ct, 0, cn, s)
+	var j = j0(iv12)
+	var e = bytes.new_bytes(16)
+	aes.encrypt_block(ctx, j, 0, e, 0)
+	var i = 0
+	while i < 16 {
+		out16[i] = s[i] ^ e[i]
+		i = i + 1
+	}
+}
+
+// 加密：返回 密文 || 16 字节标签
+public fn int[:] encrypt(int[:] ctx, int[:] iv12, int[:] aad, int[:] plain){
+	var n = plain.len()
+	var ct = bytes.new_bytes(n + 16)
+	var j = j0(iv12)
+	aes.inc32(j)
+	aes.ctr(ctx, j, plain, 0, n, ct, 0)
+	var t = bytes.new_bytes(16)
+	tag(ctx, iv12, aad, ct, n, t)
+	bytes.copy_into(ct, n, t, 0, 16)
+	return ct
+}
+
+// 解密并验签：返回明文；标签不对返回长度为 0 的数组
+public fn int[:] decrypt(int[:] ctx, int[:] iv12, int[:] aad, int[:] ct){
+	if ct.len() < 16 { return bytes.new_bytes(0) }
+	var n = ct.len() - 16
+	var t = bytes.new_bytes(16)
+	tag(ctx, iv12, aad, ct, n, t)
+	if !bytes.eq_consttime(t, bytes.slice(ct, n, 16)) { return bytes.new_bytes(0) }
+	var pt = bytes.new_bytes(n)
+	var j = j0(iv12)
+	aes.inc32(j)
+	aes.ctr(ctx, j, ct, 0, n, pt, 0)
+	return pt
+}

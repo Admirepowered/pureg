@@ -434,11 +434,25 @@ fn void lex(string src){
 			tok_push(TOK_STR, b.str(), line)
 			continue
 		}
+		// 逻辑右移 >>> 必须先于两字符的 >> 匹配。
+		// 用嵌套 if 而不是 &&：原生后端的 && 不短路，
+		// 写成一条链会在 i + 2 >= n 时越界读 src.at(i + 2)。
+		if c == 62 {
+			if i + 2 < n {
+				if src.at(i + 1) == 62 {
+					if src.at(i + 2) == 62 {
+						tok_push(TOK_PUNCT, ">>>", line)
+						i = i + 3
+						continue
+					}
+				}
+			}
+		}
 		var two = src.sub(i, i + 2)
 		if two == "==" || two == "!=" || two == "<=" || two == ">=" ||
 		   two == "&&" || two == "||" || two == "+=" || two == "-=" ||
 		   two == "*=" || two == "/=" || two == "++" || two == "--" ||
-		   two == "<<" || two == ">>" {
+			   two == "<<" || two == ">>" {
 			tok_push(TOK_PUNCT, two, line)
 			i = i + 2
 			continue
@@ -455,6 +469,107 @@ fn void lex(string src){
 		i = i + 1
 	}
 	tok_push(TOK_EOF, "", line)
+}
+
+// ==================================================================
+// 整数字面量：从文本拆出 64 位值
+//
+// 为什么不用 ival：
+//   x86 自举出来的编译器里 int 只有 32 位，Tok.ival / Node.ival 装不下
+//   超过 32 位的常量（SHA-256 的 K 表、X25519 的素数这类），一存就截断。
+//   所以字面量一律以文本为准，在生成代码时现算高 / 低 32 位。
+//
+// 约定：字面量按 2^64 取模（二进制补码），再截到目标位宽
+// （x86 目标只保留低 32 位）。
+//
+// 下面的算法只用「乘 10 / 乘 16 再 & 0xFFFFFFFF」和除法，
+// 在 32 位与 64 位的编译器里结果完全一致 —— 这一点是关键：
+// 否则 x86 编译器交叉生成 x64 目标时，常量会和 x64 编译器产出的不同。
+// ==================================================================
+
+fn bool lit_is_hex(string s){
+	if s.len() < 3 { return false }
+	if s.at(0) != 48 { return false }
+	return s.at(1) == 120 || s.at(1) == 88
+}
+
+// 十六进制串 [a, b) 的值，只保留低 32 位
+fn int lit_hex(string s, int a, int b){
+	var v = 0
+	var i = a
+	while i < b {
+		var d = s.at(i)
+		if d >= 97 {
+			d = d - 97 + 10
+		} else if d >= 65 {
+			d = d - 65 + 10
+		} else {
+			d = d - 48
+		}
+		v = (v * 16 + d) & 0xFFFFFFFF
+		i = i + 1
+	}
+	return v
+}
+
+// 字面量的低 32 位
+fn int lit_lo(string s){
+	if lit_is_hex(s) {
+		var n = s.len()
+		var a = n - 8
+		if a < 2 { a = 2 }
+		return lit_hex(s, a, n)
+	}
+	// 十进制：逐位累乘。32 位编译器里自然回绕，
+	// 64 位编译器里靠 & 0xFFFFFFFF 截断，两者得到同一个低 32 位。
+	var v = 0
+	var i = 0
+	while i < s.len() {
+		v = (v * 10 + (s.at(i) - 48)) & 0xFFFFFFFF
+		i = i + 1
+	}
+	return v
+}
+
+// 字面量的高 32 位
+fn int lit_hi(string s){
+	if lit_is_hex(s) {
+		var n = s.len()
+		// 末尾 8 个十六进制位属于低 32 位
+		var e = n - 8
+		if e < 2 { return 0 }
+		// 再往前最多取 8 位（合计 16 位），更前面的按 2^64 取模丢掉
+		var a = e - 8
+		if a < 2 { a = 2 }
+		return lit_hex(s, a, e)
+	}
+	// 十进制没有现成的进位可借，就对十进制串做 32 次「除以 2」：
+	// 每次的余数是低 32 位的一位，除完剩下的串就是高 32 位。
+	var ds: int[:] = []
+	var i = 0
+	while i < s.len() {
+		ds.push(s.at(i) - 48)
+		i = i + 1
+	}
+	var r = 0
+	while r < 32 {
+		var carry = 0
+		i = 0
+		while i < ds.len() {
+			var cur = carry * 10 + ds[i]
+			ds[i] = cur / 2
+			carry = cur % 2
+			i = i + 1
+		}
+		r = r + 1
+	}
+	var h = 0
+	i = 0
+	while i < ds.len() {
+		h = (h * 10 + ds[i]) & 0xFFFFFFFF
+		i = i + 1
+	}
+	return h
 }
 
 // ==================================================================
@@ -559,7 +674,9 @@ fn Node parse_primary(){
 	var k = cur_kind()
 	var ln = cur_line()
 	if k == TOK_INT {
-		var n = mknode(N_INT)
+		// sval 留着字面量的原始文本：后端以它为准拆出 64 位值
+		// （见 lit_lo / lit_hi）。ival 只是给小整数用的便捷字段。
+		var n = mknode1(N_INT, cur_text())
 		n.ival = toks.items[tp].ival
 		n.line = ln
 		tp = tp + 1
@@ -699,9 +816,10 @@ fn Node parse_add(){
 	return l
 }
 
+// << / >> / >>> 同级；>> 是算术右移，>>> 是逻辑右移
 fn Node parse_bitshift(){
 	var l = parse_add()
-	while is_punct("<<") || is_punct(">>") {
+	while is_punct("<<") || is_punct(">>") || is_punct(">>>") {
 		var op = cur_text()
 		tp = tp + 1
 		l = bin_node(op, l, parse_add())
@@ -1274,6 +1392,17 @@ fn string builtin_os_ret(string name){
 	if name == "recv" { return "int" }
 	if name == "recvbuf" { return "string" }
 	if name == "close" { return "void" }
+	// TLS / HTTPS 补充的原语（原生后端实现；见 emit.pg / emit_linux.pg）
+	if name == "recvByte" { return "int" }
+	if name == "getHostByName" { return "int" }
+	if name == "connectIP" { return "int" }
+	if name == "sendBytes" { return "int" }
+	if name == "poll" { return "int" }
+	if name == "rand" { return "int" }
+	if name == "time" { return "int" }
+	// UDP（Linux 上由 PureG 标准库 net.dns 自己发 DNS 查询）
+	if name == "socketU" { return "int" }
+	if name == "sendto" { return "int" }
 	return ""
 }
 
@@ -1326,6 +1455,8 @@ fn string method_ret(string recv, string m){
 		if m == "str" { return "string" }
 		if m == "len" { return "int" }
 		if m == "clear" { return "void" }
+		if m == "at" { return "int" }
+		if m == "set" { return "void" }
 		return ""
 	}
 	return ""
@@ -1454,7 +1585,7 @@ fn string check_expr(Node e, string hint){
 			e.tname = "bool"
 			return e.tname
 		}
-		if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
+		if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == ">>>" {
 			if (!(lt == "int" || lt == "bool")) || (!(rt == "int" || rt == "bool")) {
 				die_at(e.line, "bitwise operators need int operands")
 			}
@@ -2048,6 +2179,24 @@ fn void gen_method(Node e, Node recv, string m){
 			ein(")")
 			return
 		}
+		if m == "at" {
+			ein("pg_sb_get(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
+		if m == "set" {
+			ein("pg_sb_set(")
+			gen_expr(recv)
+			ein(", ")
+			gen_expr(kid(e, 1))
+			ein(", ")
+			gen_expr(kid(e, 2))
+			ein(")")
+			return
+		}
 	}
 	ein("/* unsupported method .")
 	ein(m)
@@ -2058,6 +2207,15 @@ fn void gen_method(Node e, Node recv, string m){
 
 fn void gen_expr(Node e){
 	if e.kind == N_INT {
+		// >= 2^63 的常量：ival 不可靠（十进制经 atoll 会饱和成 LLONG_MAX，
+		// 十六进制的累乘是有符号溢出）。改用无符号字面量再转回有符号，
+		// 值按 2^64 取模，与原生后端一致。
+		if (lit_hi(e.sval) & 0x80000000) != 0 {
+			ein("((long long)")
+			ein(e.sval)
+			ein("ULL)")
+			return
+		}
 		OUT.pushInt(e.ival)
 		ein("LL")
 		return
@@ -2138,6 +2296,15 @@ fn void gen_expr(Node e){
 	}
 	if e.kind == N_BIN {
 		var op = e.sval
+		if op == ">>>" {
+			// 逻辑右移：转成无符号再移，高位补 0
+			ein("((unsigned long long)(")
+			gen_expr(kid(e, 0))
+			ein(") >> ")
+			gen_expr(kid(e, 1))
+			ein(")")
+			return
+		}
 		if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
 			ein("(")
 			gen_expr(kid(e, 0))
@@ -3089,7 +3256,7 @@ fn void compile_program(string entry){
 	compiling = false
 }
 
-// 对所有已加载模块的函数体做类型检查
+// 对所有已加载模块的函数体、以及全局量的初始化表达式做类型检查
 fn void check_all(){
 	var mi = 0
 	while mi < mods.items.len() {
@@ -3099,6 +3266,25 @@ fn void check_all(){
 			var d = kid(m.ast, i)
 			if d.kind == N_FUNC { check_function(m.name, d) }
 			i = i + 1
+		}
+		mi = mi + 1
+	}
+	// 全局量的初始化表达式也要过一遍类型检查，而且要排在所有函数体之后
+	// （那时全部函数和全局量都已登记，前向引用才能解析）。
+	// 后端完全依赖节点上的 tname：不检查的话 `var G: string = "a" + "b"`
+	// 里的 + 没有 string 类型，原生后端会把它编成两个指针相加。
+	// C 后端那条路（emit_init）本来就自己调 check_expr，这里多做一遍是幂等的。
+	mi = 0
+	while mi < mods.items.len() {
+		var m2 = mods.items[mi]
+		cur_mod = m2.name
+		var j = 0
+		while j < nkids(m2.ast) {
+			var d2 = kid(m2.ast, j)
+			if d2.kind == N_GLOBAL {
+				if nkids(d2) > 0 { check_expr(kid(d2, 0), d2.tname) }
+			}
+			j = j + 1
 		}
 		mi = mi + 1
 	}

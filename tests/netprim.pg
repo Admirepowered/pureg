@@ -1,0 +1,77 @@
+// ===================================================================
+// 网络原语冒烟测试：time / rand / sb 读写 / DNS / connectIP /
+// sendBytes / poll / recv / recvByte
+//
+// 需要能联网。结果依赖网络，所以只打印不比对；
+// 期望形态见每行行尾的注释。
+// ===================================================================
+fn void main(){
+	// 时间：Unix 秒，应在 2020 年之后
+	if os.time() > 1577836800 { os.printInt(1) } else { os.printInt(0) }     // 1
+
+	// 随机数：非负且两次不同
+	var r1 = os.rand()
+	var r2 = os.rand()
+	if r1 >= 0 && r2 >= 0 { os.printInt(1) } else { os.printInt(0) }        // 1
+	if r1 != r2 { os.printInt(1) } else { os.printInt(0) }                  // 1（极小概率抖动）
+
+	// sb 按字节读写
+	var b = os.sb()
+	b.push("ABC")
+	b.pushChar(68)
+	b.set(0, 97)
+	os.printInt(b.len())                // 4
+	os.printInt(b.at(0))                // 97 ('a')
+	os.printInt(b.at(3))                // 68 ('D')
+
+	// DNS + TCP
+	var ip = os.getHostByName("www.baidu.com")
+	os.printInt(ip)                     // 非 0
+	var fd = os.socket()
+	var rc = os.connectIP(fd, ip, 80)
+	os.printInt(rc)                     // 0
+
+	var req = "GET / HTTP/1.0\r\nHost: www.baidu.com\r\nConnection: close\r\n\r\n"
+	var out = os.sb()
+	out.push(req)
+	os.printInt(os.sendBytes(fd, out, out.len()))     // 请求长度
+	os.printInt(os.poll(fd, 5000))                    // > 0：可读
+
+	var got = os.recv(fd)
+	os.printInt(got)                                 // > 0：字节数
+	os.printInt(os.recvByte(0))                      // 72 ('H')
+	os.printInt(os.recvByte(1))                      // 84 ('T')
+
+	// 状态行：读到 \r 为止
+	var line = os.sb()
+	var i = 0
+	while i < got {
+		var c = os.recvByte(i)
+		if c == 13 {
+			i = got
+		} else {
+			line.pushChar(c)
+		}
+		i = i + 1
+	}
+	os.print(line.str())
+	os.printInt(line.len())                          // 17（"HTTP/1.0 301 ..." 的实际长度）
+
+	// 对端关闭后再 recv：应当 <= 0，且不能把内存写坏
+	var total = 0
+	while true {
+		var p = os.poll(fd, 3000)
+		if p <= 0 {
+			os.printInt(p)                  // 0（超时）或 < 0
+			break
+		}
+		var n = os.recv(fd)
+		if n <= 0 {
+			os.printInt(n)                  // 0：对端关闭
+			break
+		}
+		total = total + n
+	}
+	os.printInt(total)                               // 剩余字节数，> 0
+	os.close(fd)
+}

@@ -56,7 +56,7 @@ fn int ctx_str(Ctx c, string s){
 	var k = 0
 	while k < c.str_texts.items.len() {
 		if c.str_texts.items[k] == s {
-			return pe.pe_imgbase(rt.RT_MODE) + pe.TEXT_RVA + c.str_offs[k]
+			return pe.pe_imgbase(rt.RT_MODE) + c.img.text_rva + c.str_offs[k]
 		}
 		k = k + 1
 	}
@@ -69,7 +69,7 @@ fn int ctx_str(Ctx c, string s){
 	c.pool.push(0)
 	c.str_texts.items.push(s)
 	c.str_offs.push(off)
-	return pe.pe_imgbase(rt.RT_MODE) + pe.TEXT_RVA + off
+	return pe.pe_imgbase(rt.RT_MODE) + c.img.text_rva + off
 }
 
 // ------------------------------------------------------------------
@@ -199,6 +199,36 @@ fn void gen_un(Ctx c, FnTable ft, pgc.Node e){
 	asm.neg_r(a, asm.RAX)
 }
 
+// os.write(s)：把字符串写到 stdout，不换行。字符串以 NUL 结尾，先数出长度。
+// （os.print 在原生后端里也不换行，这是既有行为， tests/ 下有程序依赖它，
+//   与 SPEC / C 运行时不一致的地方留待单独决定，这里不动。）
+fn void gen_write_str(Ctx c, FnTable ft, pgc.Node arg){
+	var a = c.a
+	if arg.tname != "string" {
+		gen_expr(c, ft, arg)
+		rt.rt_emit_print_int(a, c.img, c.rti)
+		return
+	}
+	gen_expr(c, ft, arg)
+	asm.mov_rr(a, asm.RBX, asm.RAX)          // rbx = str
+	asm.mov_ri(a, asm.RCX, 0)                // rcx = len
+	var lbl_count = asm.asm_label(a)
+	var lbl_go = asm.asm_label(a)
+	asm.asm_bind(a, lbl_count)
+	asm.mov_rr(a, asm.RDX, asm.RBX)
+	asm.add_rr(a, asm.RDX, asm.RCX)
+	asm.mov_bai_deref_at(a, asm.RDX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, lbl_go, 0)
+	asm.inc_r(a, asm.RCX)
+	asm.jmp_rel32(a, lbl_count, 0)
+	asm.asm_bind(a, lbl_go)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.mov_rr(a, asm.RBX, asm.RCX)
+	rt.rt_emit_print(a, c.img, c.rti)
+	asm.mov_ri(a, asm.RAX, 0)
+}
+
 fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 	var a = c.a
 	var callee = pgc.kid(e, 0)
@@ -212,6 +242,11 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			if m == "printInt" {
 				gen_expr(c, ft, pgc.kid(e, 1))
 				rt.rt_emit_print_int(a, c.img, c.rti)
+				return
+			}
+			if m == "write" {
+				// 此前没有这个分支：os.write 在原生后端里是静默空操作
+				gen_write_str(c, ft, pgc.kid(e, 1))
 				return
 			}
 			if m == "print" {
@@ -316,6 +351,11 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				asm.mov_ri(a, asm.RDX, rt.rt_slot(rt.RT_RECVBUF))
 				asm.mov_ri(a, asm.R8, rt.RT_RECVBUF_SIZE - 1)
 				rt.rt_emit_recv(a, c.img, c.rti)
+				// n <= 0（出错或对端关闭）：直接返回。
+				// 补 NUL 要写在 recvbuf + n，n 为负时会写到缓冲区前面一格。
+				var nul_ok = asm.asm_label(a)
+				asm.test_rr(a, asm.RAX, asm.RAX)
+				asm.jcc(a, asm.CC_LE, nul_ok, 0)
 				// 补 NUL
 				asm.push_r(a, asm.RAX)
 				asm.mov_ri(a, asm.RCX, rt.rt_slot(rt.RT_RECVBUF))
@@ -323,10 +363,86 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				asm.mov_ri(a, asm.RDX, 0)
 				asm.mov_br(a, asm.RCX, 0, asm.RDX)
 				asm.pop_r(a, asm.RAX)
+				asm.asm_bind(a, nul_ok)
 				return
 			}
 			if m == "recvbuf" {
 				asm.mov_ri(a, asm.RAX, rt.rt_slot(rt.RT_RECVBUF))
+				return
+			}
+			// ---- TLS / HTTPS 补充的原语（只保证 x64 目标正确）----
+			if m == "recvByte" {
+				// recvByte(i) -> 上一次 os.recv 收到的第 i 个字节（0..255）
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				asm.mov_ri(a, asm.RAX, rt.rt_slot(rt.RT_RECVBUF))
+				asm.add_rr(a, asm.RAX, asm.RCX)
+				asm.movzx_mem(a, asm.RAX, asm.RAX)
+				return
+			}
+			if m == "getHostByName" {
+				// getHostByName(host) -> 网络字节序的 IPv4（低 32 位），失败返回 0
+				// 先 WSAStartup 再取主机名：WSAStartup 首次执行时会用掉 rcx/rdx，
+				// 主机名指针先放进 rcx 的话到这里已经被冲掉了。
+				rt.rt_emit_wsa_startup(a, c.img, c.rti)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				rt.rt_emit_gethostbyname(a, c.img, c.rti)
+				return
+			}
+			if m == "connectIP" {
+				// connectIP(fd, ip, port)：ip / port 是运行期的值，
+				// 例如 os.getHostByName 的结果。connect 只接受字面量。
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 3))
+				asm.mov_rr(a, asm.R9, asm.RAX)            // r9 = port（主机序）
+				asm.pop_r(a, asm.RDX)                     // ip
+				asm.pop_r(a, asm.RCX)                     // fd
+				// port 转网络字节序
+				asm.mov_rr(a, asm.R8, asm.R9)
+				asm.and_ri(a, asm.R8, 0xFF)
+				asm.shl_ri(a, asm.R8, 8)
+				asm.shr_ri(a, asm.R9, 8)
+				asm.and_ri(a, asm.R9, 0xFF)
+				asm.or_rr(a, asm.R8, asm.R9)
+				rt.rt_emit_connect(a, c.img, c.rti)
+				return
+			}
+			if m == "sendBytes" {
+				// sendBytes(fd, sb, n)：发送字节缓冲的前 n 个字节
+				gen_expr(c, ft, pgc.kid(e, 3))
+				asm.push_r(a, asm.RAX)                     // n
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.push_r(a, asm.RAX)                     // sb
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)            // fd
+				asm.pop_r(a, asm.RDX)
+				asm.mov_rm(a, asm.RDX, asm.RDX, ARR_PTR_OFF)   // 数据指针
+				asm.pop_r(a, asm.R8)                       // len
+				rt.rt_emit_send(a, c.img, c.rti)
+				return
+			}
+			if m == "poll" {
+				// poll(fd, timeout_ms) -> > 0 就绪 / 0 超时 / < 0 出错
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.mov_rr(a, asm.RDX, asm.RAX)
+				asm.pop_r(a, asm.RCX)
+				rt.rt_emit_poll(a, c.img, c.rti)
+				return
+			}
+			if m == "rand" {
+				// rand() -> [0, 2^31) 的密码学安全随机整数
+				rt.rt_emit_rand(a, c.img, c.rti)
+				return
+			}
+			if m == "time" {
+				// time() -> Unix 秒
+				rt.rt_emit_time(a, c.img, c.rti)
 				return
 			}
 			if m == "close" {
@@ -401,17 +517,46 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				return
 			}
 			if callee.sval == "push" && argc == 1 {
-				// 追加整个字符串
+				// 追加整个字符串。rt_emit_sb_push_str 的约定是 rax = sb 句柄、rcx = 字符串。
+				// 这里曾经写成 pop 到 rcx（句柄）、字符串留在 rax，两个参数正好交换：
+				// 被调用方把字符串字节当数组头读，一追加就崩。
 				gen_expr(c, ft, rcvb)
 				asm.push_r(a, asm.RAX)
 				gen_expr(c, ft, pgc.kid(e, 1))
-				asm.pop_r(a, asm.RCX)
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				asm.pop_r(a, asm.RAX)
 				rt.rt_emit_sb_push_str(a, c.img, c.rti)
 				return
 			}
 			if callee.sval == "len" && argc == 0 {
 				gen_expr(c, ft, rcvb)
 				asm.mov_rm32(a, asm.RAX, asm.RAX, ARR_LEN_OFF)
+				return
+			}
+			if callee.sval == "at" && argc == 1 {
+				// sb.at(i)：读第 i 个字节。下标先压栈，因为接收者表达式可能含调用
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, rcvb)
+				asm.mov_rm(a, asm.RAX, asm.RAX, ARR_PTR_OFF)
+				asm.pop_r(a, asm.RCX)
+				asm.add_rr(a, asm.RAX, asm.RCX)
+				asm.movzx_mem(a, asm.RAX, asm.RAX)
+				return
+			}
+			if callee.sval == "set" && argc == 2 {
+				// sb.set(i, v)：写第 i 个字节（取 v 的低 8 位）
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)                     // i
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.push_r(a, asm.RAX)                     // v
+				gen_expr(c, ft, rcvb)
+				asm.mov_rm(a, asm.RAX, asm.RAX, ARR_PTR_OFF)
+				asm.pop_r(a, asm.RCX)                      // v（字节写入用 cl）
+				asm.pop_r(a, asm.RDX)                      // i
+				asm.add_rr(a, asm.RAX, asm.RDX)
+				asm.mov_br(a, asm.RAX, 0, asm.RCX)
+				asm.mov_ri(a, asm.RAX, 0)
 				return
 			}
 			if callee.sval == "str" && argc == 0 {
@@ -714,9 +859,10 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 fn void gen_expr(Ctx c, FnTable ft, pgc.Node e){
 	var a = c.a
 	if e.kind == pgc.N_INT {
-		// 用 64 位装载：e.ival 可能超过 32 位
-		// （密码学常量、时间戳、大整数等）
-		asm.mov_ri64(a, asm.RAX, e.ival)
+		// 以字面量文本为准拆出 64 位值。
+		// 不能用 e.ival：x86 自举的编译器里它只有 32 位，
+		// 超过 32 位的常量（密码学常量、时间戳、大整数等）会被截断。
+		asm.mov_imm64(a, asm.RAX, pgc.lit_hi(e.sval), pgc.lit_lo(e.sval))
 		return
 	}
 	if e.kind == pgc.N_FLOAT {
@@ -849,31 +995,13 @@ fn void gen_field(Ctx c, FnTable ft, pgc.Node e){
 	gen_expr(c, ft, pgc.kid(e, 0))
 	var off = field_offset_asm(a, pgc.kid(e, 0).tname, e.sval)
 	if off < 0 { off = 0 }
-	// 字段宽度：int 类字段是 4 字节；指针类（结构体 / 数组 / 字符串）
-	// 在 x64 下是 8 字节。用 64 位读 int 字段会把相邻字段一起读进来
-	// （症状：p.x 打印出 0x4_00000003 这种高低位混值）。
-	if field_is_ptr(pgc.kid(e, 0).tname, e.sval) {
-		asm.mov_rm(a, asm.RAX, asm.RAX, off)
-	} else {
-		asm.mov_rm32(a, asm.RAX, asm.RAX, off)
-	}
-}
-
-// 结构体字段是否为指针宽度（x64 下 8 字节）
-fn bool field_is_ptr(string ty, string fname){
-	var sp = pgc.struct_lookup(ty)
-	var i = 0
-	while i < sp.fnames.items.len() {
-		if sp.fnames.items[i] == fname {
-			var ft = sp.ftypes[i]
-			if pgc.is_arr(ft) { return true }
-			if ft == "string" { return true }
-			if pgc.struct_exists(ft) { return true }
-			return false
-		}
-		i = i + 1
-	}
-	return false
+	// 字段一律按 8 字节读：每个字段本来就占一个 8 字节槽
+	// （见 gen_struct_new），int 在 x64 下是 64 位值。
+	// 原先 int 字段用 mov_rm32 只读 4 字节 —— 于是 Tok.ival / Node.ival
+	// 里的 64 位字面量一读就只剩低 32 位。
+	// 64 位读要求「从没写过的字节是 0」：分配器用 HEAP_ZERO_MEMORY，
+	// 字段的每次写入也都是 64 位（见 gen_stmt 的字段赋值）。
+	asm.mov_rm(a, asm.RAX, asm.RAX, off)
 }
 
 // 索引：
@@ -1241,7 +1369,7 @@ fn int build_target(string entry, string out_path, int mode){
 	}
 	img.data = zeros
 
-	var a = asm.asm_new_mode(pe.pe_imgbase(mode) + pe.TEXT_RVA, mode)
+	var a = asm.asm_new_mode(pe.pe_imgbase(mode) + img.text_rva, mode)
 	var c = ctx_new(a, img, rti)
 
 	// ---- 1) 先给所有函数分配标签 ----
@@ -1294,6 +1422,9 @@ fn int build_target(string entry, string out_path, int mode){
 	while img.data.len() < need {
 		img.data.push(0)
 	}
+	// .data 到此定长，节布局随之确定。后面所有对字符串池（.text 开头）
+	// 和 IAT（.idata）的绝对地址都以 img.text_rva / img.idata_rva 为准。
+	pe.pe_layout(img)
 
 	// ---- 2) 收集字符串常量，写常量池 ----
 	mi = 0
@@ -1340,6 +1471,16 @@ fn int build_target(string entry, string out_path, int mode){
 	rt.rt_emit_cmdline_args(a, img, rti)
 
 	// 全局变量初始化（在调用 main 之前执行）
+	//
+	// gen_expr 的临时槽是 [rbp - off]，而入口桩没有 rbp 帧：初始化表达式只要
+	// 用到临时槽（例如三项以上的字符串拼接），就会经由未初始化的 rbp 往随机
+	// 地址写 —— 表现是拼接结果长度不对，或者程序一启动就崩。
+	// 所以这里临时立一个 4KB 的帧，初始化完拆掉再 call main（栈对齐不变）。
+	// 每个全局量换一张全新的槽表：槽偏移不在全局量之间累加，单条初始化表达式
+	// 的临时槽远小于 4KB。
+	asm.push_r(a, asm.RBP)
+	asm.mov_rr(a, asm.RBP, asm.RSP)
+	asm.sub_ri(a, asm.RSP, 4096)
 	mi = 0
 	while mi < pgc.mods.items.len() {
 		var mg2 = pgc.mods.items[mi]
@@ -1347,6 +1488,12 @@ fn int build_target(string entry, string out_path, int mode){
 		while ig2 < pgc.nkids(mg2.ast) {
 			var dg2 = pgc.kid(mg2.ast, ig2)
 			if dg2.kind == pgc.N_GLOBAL && pgc.nkids(dg2) > 0 {
+				// 入口桩在所有函数体之前生成，此时 c.cur_mod_of 还是零指针：
+				// 初始化表达式里一出现标识符，gen_expr 拿它拼全局符号名就会
+				// 解引用空指针（v0.1.3 起 `var G: int = A` 就会让编译器崩）。
+				// 这里按全局量所在的模块来解析它引用的其它全局量。
+				c.cur_mod_of = mg2.name
+				c.cur = codegen.fctx_new(a)
 				gen_expr(c, ft, pgc.kid(dg2, 0))
 				asm.mov_ea_r(a, global_addr(c, pgc.node_csym_of(mg2.name, dg2.sval)), asm.RAX)
 			}
@@ -1354,6 +1501,8 @@ fn int build_target(string entry, string out_path, int mode){
 		}
 		mi = mi + 1
 	}
+	asm.mov_rr(a, asm.RSP, asm.RBP)
+	asm.pop_r(a, asm.RBP)
 
 	var main_mod = ""
 	mi = 0
@@ -1389,7 +1538,7 @@ fn int build_target(string entry, string out_path, int mode){
 
 	asm.asm_finish(a)
 	img.text = a.buf
-	img.entry_rva = pe.TEXT_RVA + entry_off
+	img.entry_rva = img.text_rva + entry_off
 
 	var bytes = pe.pe_build(img)
 	os.writeBytes(out_path, bytes)

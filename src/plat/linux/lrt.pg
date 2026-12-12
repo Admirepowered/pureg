@@ -143,9 +143,12 @@ var SYS_SENDTO: int = 44
 var SYS_RECVFROM: int = 45
 var SYS_CLOSE: int = 3
 var SYS_POLL: int = 7
+var SYS_GETRANDOM: int = 318
+var SYS_TIME: int = 201
 
 var AF_INET: int = 2
 var SOCK_STREAM: int = 1
+var SOCK_DGRAM: int = 2
 
 // sockaddr_in 结构（16 字节）放在 .data 里
 //   [0:2][2:2] sin_family   AF_INET
@@ -155,10 +158,18 @@ var SOCK_STREAM: int = 1
 var LRT_ARGV: int = 1024
 var LRT_ARGC: int = 1032
 var LRT_SOCKADDR: int = 64
+var LRT_SOCKADDR_UDP: int = 144    // DNS 查询用的 UDP 地址，与 TCP 的分开
 
-// 收包缓冲（.data 内）
-var LRT_RECVBUF: int = 128
-var LRT_RECVBUF_SIZE: int = 8192
+// TLS / HTTPS 用的临时槽
+var LRT_RANDBUF: int = 128         // 8 字节随机数缓冲
+var LRT_POLLFD: int = 136          // struct pollfd { int fd; short events; short revents; }
+
+// 收包缓冲（.data 内）。
+// 必须放在全局变量区（LGLOBAL_BASE = 8192）之上：
+// 旧位置是 128 起长 8192，与全局区重叠 128 字节，
+// 单次收满缓冲会把最前面的全局变量盖掉。
+var LRT_RECVBUF: int = 65536
+var LRT_RECVBUF_SIZE: int = 32768
 
 // ------------------------------------------------------------------
 // socket(AF_INET, SOCK_STREAM, 0) -> fd
@@ -244,6 +255,134 @@ fn void lrt_emit_recv(Asm a){
 // ------------------------------------------------------------------
 fn void lrt_emit_close(Asm a){
 	asm.mov_ri(a, asm.RAX, SYS_CLOSE)
+	asm.syscall(a)
+}
+
+// ==================================================================
+// TLS / HTTPS 补充的原语（没有 libc，全部直接走 syscall）
+// ==================================================================
+
+// socket(AF_INET, type, 0) -> fd
+//   in: rax = type（SOCK_STREAM / SOCK_DGRAM）
+//   out: rax = fd（负数表示失败）
+fn void lrt_emit_socket_type(Asm a){
+	asm.mov_rr(a, asm.RSI, asm.RAX)
+	asm.mov_ri(a, asm.RAX, SYS_SOCKET)
+	asm.mov_ri(a, asm.RDI, AF_INET)
+	asm.mov_ri(a, asm.RDX, 0)
+	asm.syscall(a)
+}
+
+// sendto(fd, buf, len, 0, &sockaddr_in, 16)
+//   in: rdi = fd, rsi = buf, rdx = len, rcx = ip（网络字节序）, r9 = port（网络字节序）
+//   out: rax = 写入字节数（负数表示失败）
+fn void lrt_emit_sendto(Asm a){
+	var sa = lrt_slot(LRT_SOCKADDR_UDP)
+
+	// rax / rbx / rcx / r9 都要用作临时，先把实参压栈
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RCX)
+	asm.push_r(a, asm.R9)
+
+	asm.mov_ri(a, asm.RAX, sa)
+	asm.mov_ri(a, asm.RBX, AF_INET)
+	asm.shl_ri(a, asm.R9, 16)
+	asm.add_rr(a, asm.RBX, asm.R9)
+	asm.mov_mr(a, asm.RAX, 0, asm.RBX)       // family + port，顺带清掉 sin_addr
+	asm.mov_mr(a, asm.RAX, 4, asm.RCX)      // sin_addr
+	asm.mov_ri(a, asm.RBX, 0)
+	asm.mov_mr(a, asm.RAX, 8, asm.RBX)      // sin_zero
+
+	asm.pop_r(a, asm.R9)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RBX)
+
+	asm.mov_ri(a, asm.RAX, SYS_SENDTO)
+	asm.mov_ri(a, asm.R10, 0)               // flags
+	asm.mov_ri(a, asm.R8, sa)
+	asm.mov_ri(a, asm.R9, 16)
+	asm.syscall(a)
+}
+
+// rand() -> [0, 2^31) 的密码学安全随机整数
+//   getrandom(buf, 8, 0)；内核太旧或被 seccomp 拦掉时退回 /dev/urandom
+fn void lrt_emit_rand(Asm a){
+	var ok = asm.asm_label(a)
+	var fail = asm.asm_label(a)
+	var done = asm.asm_label(a)
+
+	asm.mov_ri(a, asm.RAX, SYS_GETRANDOM)
+	asm.mov_ri(a, asm.RDI, lrt_slot(LRT_RANDBUF))
+	asm.mov_ri(a, asm.RSI, 8)
+	asm.mov_ri(a, asm.RDX, 0)
+	asm.syscall(a)
+	asm.cmp_ri(a, asm.RAX, 8)
+	asm.jcc(a, asm.CC_GE, ok, 0)
+
+	// "/dev/urandom" 不在 .data 里（没有现成的字节池），在栈上拼出来。
+	// 每个 dword 立即数都 < 2^31：编译器自己可能是 x86 的（int 只有 32 位），
+	// 后端源码里不能出现 64 位字面量。
+	asm.sub_ri(a, asm.RSP, 16)
+	asm.mov_rr(a, asm.RAX, asm.RSP)
+	asm.mov_mi(a, asm.RAX, 0, 0x7665642F)   // "/dev"
+	asm.mov_mi(a, asm.RAX, 4, 0x6E617275)   // "uran"
+	asm.mov_mi(a, asm.RAX, 8, 0x006D6F64)   // "dom\0"
+	asm.mov_rr(a, asm.RSI, asm.RSP)
+	asm.mov_ri(a, asm.RAX, SYS_OPENAT)
+	asm.mov_ri(a, asm.RDI, -100)
+	asm.mov_ri(a, asm.RDX, 0)
+	asm.mov_ri(a, asm.R10, 0)
+	asm.syscall(a)
+	asm.add_ri(a, asm.RSP, 16)
+	asm.mov_rr(a, asm.RDI, asm.RAX)         // fd；syscall 不会动 rdi
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_L, fail, 0)
+	asm.mov_ri(a, asm.RAX, SYS_READ)
+	asm.mov_ri(a, asm.RSI, lrt_slot(LRT_RANDBUF))
+	asm.mov_ri(a, asm.RDX, 8)
+	asm.syscall(a)
+	asm.mov_ri(a, asm.RAX, SYS_CLOSE)
+	asm.syscall(a)
+
+	asm.asm_bind(a, ok)
+	asm.mov_r_ea(a, asm.RAX, lrt_slot(LRT_RANDBUF))
+	asm.and_ri(a, asm.RAX, 0x7FFFFFFF)
+	asm.jmp_rel32(a, done, 0)
+
+	// 两条路都没拿到随机数：明确失败，不返回可预测的值
+	asm.asm_bind(a, fail)
+	asm.mov_ri(a, asm.RAX, -1)
+	asm.asm_bind(a, done)
+}
+
+// time() -> Unix 秒
+//   time(0)：syscall 201，rdi = 0 表示不写回
+fn void lrt_emit_time(Asm a){
+	asm.mov_ri(a, asm.RAX, SYS_TIME)
+	asm.mov_ri(a, asm.RDI, 0)
+	asm.syscall(a)
+}
+
+// poll(fd, timeout_ms) -> 等待 fd 可读
+//   in: rax = fd, rdx = 超时毫秒数
+//   out: rax = 就绪的 fd 个数（0 超时，负数出错）
+// pollfd { int fd; short events; short revents; }：events = POLLIN(1)
+fn void lrt_emit_poll(Asm a){
+	var pfd = lrt_slot(LRT_POLLFD)
+	asm.mov_ea_r(a, pfd, asm.RAX)                 // fd（高 4 字节为 0，随后被 events 覆盖）
+	asm.mov_rr(a, asm.R10, asm.RDX)               // 先把 timeout 挪开：rdx 稍后要复用
+	asm.mov_ri(a, asm.RAX, pfd)
+	asm.mov_mi(a, asm.RAX, 4, 1)                  // events = POLLIN, revents = 0
+	asm.mov_rr(a, asm.RDI, asm.RAX)
+	asm.mov_ri(a, asm.RSI, 1)
+	asm.mov_rr(a, asm.RDX, asm.R10)
+	asm.mov_ri(a, asm.RAX, SYS_POLL)
 	asm.syscall(a)
 }
 

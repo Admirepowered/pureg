@@ -1,0 +1,87 @@
+// ===================================================================
+// sb（字节缓冲）回归测试：pushChar / push / at / set / str / clear
+//
+// 重点覆盖扩容边界（第 8、16、32、64 个字节）：
+// pushChar 在扩容那一轮曾把新容量当成字节值写进去。
+// 只用 printInt，每行一个值。
+// ===================================================================
+fn void main(){
+	var b = os.sb()
+	var i = 0
+	while i < 70 {
+		b.pushChar(48 + i % 10)
+		i = i + 1
+	}
+	os.printInt(b.len())          // 70
+	os.printInt(b.at(0))          // 48
+	os.printInt(b.at(8))          // 56
+	os.printInt(b.at(16))         // 54
+	os.printInt(b.at(32))         // 50
+	os.printInt(b.at(64))         // 52
+	os.printInt(b.at(69))         // 57
+
+	// 整体求和：任何一位被毁都会变
+	var sum = 0
+	i = 0
+	while i < b.len() {
+		sum = sum + b.at(i)
+		i = i + 1
+	}
+	os.printInt(sum)
+
+	b.set(3, 65)
+	b.set(8, 66)
+	os.printInt(b.at(3))          // 65
+	os.printInt(b.at(8))          // 66
+
+	var s = "hello"
+	b.push(s)
+	os.printInt(b.len())          // 75
+	os.printInt(b.at(70))         // 104
+	os.printInt(b.at(74))         // 111
+
+	var t = b.str()
+	os.printInt(t.len())          // 75
+	os.printInt(t.at(0))          // 48
+	os.printInt(t.at(70))         // 104
+	os.printInt(t.at(74))         // 111
+
+	b.clear()
+	os.printInt(b.len())          // 0
+	b.pushChar(200)
+	os.printInt(b.at(0))          // 200
+	os.printInt(b.len())          // 1
+
+	// 二进制安全：NUL 字节后面还能继续追加和读回
+	var z = os.sb()
+	z.pushChar(0)
+	z.pushChar(255)
+	z.pushChar(0)
+	z.pushChar(7)
+	os.printInt(z.len())          // 4
+	os.printInt(z.at(1))          // 255
+	os.printInt(z.at(3))          // 7
+
+	// 从空缓冲追加长字符串：中途多次扩容（8/16/32）
+	var w = os.sb()
+	w.push("abcdefghijklmnopqrstuvwxyz0123456789")
+	w.push("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	os.printInt(w.len())          // 62
+	os.printInt(w.at(0))          // 97
+	os.printInt(w.at(7))          // 104
+	os.printInt(w.at(8))          // 105
+	os.printInt(w.at(15))         // 112
+	os.printInt(w.at(16))         // 113
+	os.printInt(w.at(31))         // 53
+	os.printInt(w.at(32))         // 54
+	os.printInt(w.at(35))         // 57
+	os.printInt(w.at(36))         // 65
+	os.printInt(w.at(61))         // 90
+	var sum2 = 0
+	i = 0
+	while i < w.len() {
+		sum2 = sum2 + w.at(i)
+		i = i + 1
+	}
+	os.printInt(sum2)
+}

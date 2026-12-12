@@ -1,0 +1,75 @@
+// ===================================================================
+// 64 位整数特性测试：字面量、变量移位、逻辑右移 >>>、字段/数组往返
+//
+// 原生后端都可跑（不依赖 float / 结构体构造器）。
+// 期望输出按目标位宽不同：x64 / ELF64 是完整 64 位值，x86 截到低 32 位。
+// 只用 printInt（自带换行），每行一个值。
+// ===================================================================
+
+struct Box {
+	public int v
+	public int w
+}
+
+fn int id(int x){
+	return x
+}
+
+// 循环右移 8 位：>>> 的典型用法
+fn int rotr8(int x){
+	return (x >>> 8) | (x << 56)
+}
+
+fn void main(){
+	// --- 字面量：十六进制 / 十进制，正负边界 ---
+	os.printInt(0x428a2f98d728ae22)
+	os.printInt(0x7fffffffffffffff)
+	os.printInt(0xffffffffffffffff)
+	os.printInt(18446744073709551615)
+	os.printInt(9223372036854775807)
+	os.printInt(1000000000000)
+
+	// --- 字面量参与运算 ---
+	os.printInt(0x100000000 + 5)
+	os.printInt(3000000000 * 3)
+	os.printInt(0x123456789abcdef0 - 1)
+
+	// --- 变量移位（x64 下必须带 REX.W） ---
+	var n = 40
+	var one = 1
+	os.printInt(one << n)
+	os.printInt(0x1234567890 >>> 36)
+	n = 8
+	os.printInt(rotr8(0x1122334455667788))
+
+	// --- 算术右移 vs 逻辑右移 ---
+	var neg = -8
+	n = 1
+	os.printInt(neg >> n)
+	os.printInt(neg >>> n)
+	os.printInt(-1 >>> 60)
+
+	// --- 结构体 int 字段往返（含负数：曾因 32 位读而变成巨大正数） ---
+	var b = Box.new()
+	b.v = 0x1122334455667788
+	b.w = -1
+	os.printInt(b.v)
+	os.printInt(b.w)
+	if b.w < 0 { os.printInt(1) } else { os.printInt(0) }
+
+	// --- 数组元素往返 ---
+	var xs: int[:] = []
+	xs.push(0x0a0b0c0d0e0f1011)
+	xs.push(-3)
+	os.printInt(xs[0])
+	os.printInt(xs[1])
+
+	// --- 函数传参 / 返回 ---
+	os.printInt(id(0x123456789abcdef0))
+
+	// --- 全局变量 ---
+	G = 0x0f0e0d0c0b0a0908
+	os.printInt(G)
+}
+
+var G: int = 0

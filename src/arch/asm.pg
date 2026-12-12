@@ -198,34 +198,26 @@ fn void mov_ri(Asm a, int reg, int imm){
 	b32(a, imm)
 }
 
-// mov reg64, imm64 —— 支持任意 64 位立即数。
+// mov reg, imm64 —— 支持任意 64 位立即数。
 //
-// mov_ri 的 imm 形参是 32 位 int，高位只能靠符号扩展补，
-// 装不下 64 位常量（SHA-256 的 K 表、Curve25519 素数、
-// ChaCha20 的 sigma 等都是 64 位字面量）。
-// 这里把值拆成高低两个 32 位分别落字节。
-fn void mov_ri64(Asm a, int reg, int v){
+// 值拆成高 / 低两个 32 位传进来。不能用单个 int 形参：
+// 编译器自己可能是 x86 自举出来的（int 只有 32 位），一个形参装不下
+// 64 位常量（SHA-256 的 K 表、X25519 素数、ChaCha20 的 sigma 等）。
+// 高低位由 pgc.lit_hi / pgc.lit_lo 从字面量文本算出，32 位与 64 位
+// 编译器算出来的结果一致。
+//
+// lo / hi 无论按有符号还是无符号解读都对：b32 只取每个字节的低 8 位。
+fn void mov_imm64(Asm a, int reg, int hi, int lo){
 	if !is64(a) {
 		// 32 位目标只能取低 32 位
 		b8(a, 0xB8 + reg)
-		b32(a, v)
+		b32(a, lo)
 		return
 	}
 	rex(a, 1, 0, reg)
 	b8(a, 0xB8 + (reg & 7))
-	// 8 个字节逐个输出。
-	// 不用 v >> 40 这类大移位：48 位和 56 位的移位会落空
-	// （实测得到 0），而 TLS 需要的常量全是高位有值的。
-	// 这里用「反复除以 256 取余」的方式拆字节，只依赖
-	// 32 位安全的运算。
-	var rest = v
-	var k = 0
-	while k < 8 {
-		var byte = rest - (rest / 256) * 256
-		a.buf.push(byte)
-		rest = rest / 256
-		k = k + 1
-	}
+	b32(a, lo)
+	b32(a, hi)
 }
 
 // mov r32, r32
@@ -266,6 +258,19 @@ fn void mov_mr32(Asm a, int base, int disp, int src){
 	rex(a, 0, src, base)
 	b8(a, 0x89)
 	modrm_mem(a, src, base, disp)
+}
+
+// 把 rax 里的 32 位有符号返回值符号扩展到 64 位（movsxd rax, eax）。
+//
+// Win64 ABI 只保证 eax 里是 int 返回值，rax 的高 32 位是未定义的。
+// recv 这类失败时返回 -1 的函数，如果高 32 位恰好是 0，
+// 生成的程序里就会把 -1 读成 4294967295，「n < 0」的判断全部失效。
+// x86 没有高 32 位，什么都不用发。
+fn void sext_rax(Asm a){
+	if !is64(a) { return }
+	b8(a, 0x48)
+	b8(a, 0x63)
+	b8(a, 0xC0)
 }
 
 // mov [disp], r32  (绝对寻址，用于全局变量)
@@ -535,7 +540,9 @@ fn void cdq(Asm a){
 	b8(a, 0x99)
 }
 
-// 移位：shl/shr/sar r32, imm8
+// 移位：shl/shr/sar r, imm8
+// x64 下必须带 REX.W，否则是 32 位移位：
+// 结果的高 32 位被清零（shl/shr），或被截掉（sar）。
 fn void shl_ri(Asm a, int reg, int n){
 	rex_w(a, 0, reg)
 	b8(a, 0xC1)
@@ -543,28 +550,33 @@ fn void shl_ri(Asm a, int reg, int n){
 	b8(a, n)
 }
 fn void shr_ri(Asm a, int reg, int n){
+	rex_w(a, 0, reg)
 	b8(a, 0xC1)
-	b8(a, 0xE8 + reg)
+	b8(a, 0xE8 + (reg & 7))
 	b8(a, n)
 }
 fn void sar_ri(Asm a, int reg, int n){
+	rex_w(a, 0, reg)
 	b8(a, 0xC1)
-	b8(a, 0xF8 + reg)
+	b8(a, 0xF8 + (reg & 7))
 	b8(a, n)
 }
 
-// 移位 r32, cl
+// 移位 r, cl（x64 下带 REX.W，是 64 位移位）
 fn void shl_cl(Asm a, int reg){
+	rex_w(a, 0, reg)
 	b8(a, 0xD3)
-	b8(a, 0xE0 + reg)
+	b8(a, 0xE0 + (reg & 7))
 }
 fn void shr_cl(Asm a, int reg){
+	rex_w(a, 0, reg)
 	b8(a, 0xD3)
-	b8(a, 0xE8 + reg)
+	b8(a, 0xE8 + (reg & 7))
 }
 fn void sar_cl(Asm a, int reg){
+	rex_w(a, 0, reg)
 	b8(a, 0xD3)
-	b8(a, 0xF8 + reg)
+	b8(a, 0xF8 + (reg & 7))
 }
 
 // neg/not/inc/dec
@@ -1025,19 +1037,28 @@ fn void syscall(Asm a){
 	b8(a, 0x05)
 }
 // 变量移位：x86 的移位计数只能来自 cl，先把计数搬到 rcx 再发 D3。
-// modrm 形如 11 100 rrr（shl）与 11 101 rrr（shr）。
+// modrm 形如 11 100 rrr（shl）/ 11 101 rrr（shr）/ 11 111 rrr（sar）。
+// REX 必须带上计数寄存器（REX.R）和目标寄存器（REX.B），
+// 否则 r8-r15 会被编成 r0-r7。
 fn void shl_rr(Asm a, int dst, int cnt){
 	if cnt != RCX { mov_rr(a, RCX, cnt) }
-	rex_w(a, 0, dst)
+	rex_w(a, RCX, dst)
 	b8(a, 0xD3)
 	b8(a, 0xE0 + (dst & 7))
 }
 
 fn void shr_rr(Asm a, int dst, int cnt){
 	if cnt != RCX { mov_rr(a, RCX, cnt) }
-	rex_w(a, 0, dst)
+	rex_w(a, RCX, dst)
 	b8(a, 0xD3)
 	b8(a, 0xE8 + (dst & 7))
+}
+
+fn void sar_rr(Asm a, int dst, int cnt){
+	if cnt != RCX { mov_rr(a, RCX, cnt) }
+	rex_w(a, RCX, dst)
+	b8(a, 0xD3)
+	b8(a, 0xF8 + (dst & 7))
 }
 // 容器结构体的显式构造。
 // C 后端产出的编译器里 Type.new() 只分配内存，

@@ -4,9 +4,9 @@
 #
 # Phase A — 编译器自举（C 引导）
 #   src/boot/pg0.c   (C)          -> pg0
-#   src/pgc.pg       (pg0 编译)   -> pg1.c -> pg1     PureG 写的编译器（输出 C）
-#   src/pgc.pg       (pg1 编译)   -> pg2.c -> pg2     纯自举
-#   src/pgc.pg       (pg2 编译)   -> pg3.c            须与 pg2.c 逐字节相同
+#   src/core/pgc.pg  (pg0 编译)   -> pg1.c -> pg1     PureG 写的编译器（输出 C）
+#   src/core/pgc.pg  (pg1 编译)   -> pg2.c -> pg2     纯自举
+#   src/core/pgc.pg  (pg2 编译)   -> pg3.c            须与 pg2.c 逐字节相同
 #
 # Phase B — 原生后端（不经过 gcc/ld）
 #   main.pg          (pg2 编译)   -> pg.c -> pg       直接产原生可执行文件
@@ -16,13 +16,12 @@
 #   ./build.sh --test       额外跑测试
 #   ./build.sh --clean      先清空 build/
 #
-# 注意：Phase B 的原生后端目前只实现 Windows PE32 目标。
-# 在 Linux 上 Phase A（自举 fixpoint）完整可用；Phase B 产出的
-# exe 需要在 Windows 或 Wine 下运行。原生 ELF 后端是后续工作。
+# 注意：Phase B 支持 Windows PE32/PE32+ 与 Linux ELF64。
+# Linux 目标用原生编译器的 --target=linux 选项生成 ELF64。
 # =====================================================================
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
 CC="${CC:-cc}"
@@ -49,18 +48,18 @@ step "Phase A / stage0: 编译 C 引导编译器"
 "$CC" "${CFLAGS[@]}" src/boot/pg0.c -o "$BUILD/pg0" || die "pg0.c 编译失败"
 ok "build/pg0"
 
-step "Phase A / stage1: pg0 编译 src/pgc.pg"
-"$BUILD/pg0" -o "$BUILD/pg1.c" -I src src/pgc.pg || die "pg0 无法编译 pgc.pg"
+step "Phase A / stage1: pg0 编译 src/core/pgc.pg"
+"$BUILD/pg0" -o "$BUILD/pg1.c" -I src src/core/pgc.pg || die "pg0 无法编译 pgc.pg"
 "$CC" "${CFLAGS[@]}" "$BUILD/pg1.c" -o "$BUILD/pg1" || die "pg1.c 编译失败"
 ok "build/pg1"
 
-step "Phase A / stage2: pg1 编译 src/pgc.pg"
-"$BUILD/pg1" -o "$BUILD/pg2.c" -I src src/pgc.pg || die "pg1 无法编译 pgc.pg"
+step "Phase A / stage2: pg1 编译 src/core/pgc.pg"
+"$BUILD/pg1" -o "$BUILD/pg2.c" -I src src/core/pgc.pg || die "pg1 无法编译 pgc.pg"
 "$CC" "${CFLAGS[@]}" "$BUILD/pg2.c" -o "$BUILD/pg2" || die "pg2.c 编译失败"
 ok "build/pg2"
 
 step "Phase A / fixpoint 校验"
-"$BUILD/pg2" -o "$BUILD/pg3.c" -I src src/pgc.pg
+"$BUILD/pg2" -o "$BUILD/pg3.c" -I src src/core/pgc.pg
 h2=$(sha256sum "$BUILD/pg2.c" | cut -d' ' -f1)
 h3=$(sha256sum "$BUILD/pg3.c" | cut -d' ' -f1)
 printf '    pg2.c %s\n' "$h2"
