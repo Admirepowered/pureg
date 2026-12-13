@@ -1,0 +1,576 @@
+// ===================================================================
+// tls12 —— TLS 1.2 客户端（RFC 5246），套件 ECDHE_RSA_AES128_GCM_SHA256
+//
+// 为什么需要：www.baidu.com 等站点不支持 TLS 1.3，只能用 1.2。
+//
+// 只做 ECDHE + P-256（百度用的曲线），不做 RSA 密钥交换。
+// 不校验证书链、不验证 ServerKeyExchange 签名（链路加密，但不抗中间人）。
+//
+// 关键点：
+//   pre_master_secret = ECDH 共享密钥
+//   master_secret = PRF(pms, "master secret", client_random + server_random, 48)
+//   key_block     = PRF(master, "key expansion", server_random + client_random, 40)
+//       client_write_key(16) | server_write_key(16) |
+//       client_write_IV(4)   | server_write_IV(4)
+//   Finished = PRF(master, "client finished", SHA256(handshake), 12)
+//
+// 记录层（AES-GCM，RFC 5288）：
+//   TLSCiphertext = type | 0x0303 | length | explicit_nonce(8) | ct | tag(16)
+//   nonce = fixed_iv(4) || explicit_nonce(8)
+//   AAD   = seq(8) || type(1) || version(2) || plaintext_len(2)
+//   seq 每个方向从 CCS 之后重新从 0 开始
+// ===================================================================
+import bytes
+import sha256
+import hmac
+import gcm
+import p256
+import dns
+
+var FD: int = -1
+var KEY_C: int[:] = []
+var IV_C: int[:] = []
+var KEY_S: int[:] = []
+var IV_S: int[:] = []
+var SEQ_C: int = 0
+var SEQ_S: int = 0
+var TRANSCRIPT: int[:] = []
+var RAW: int[:] = []
+var RAWPOS: int = 0
+var HSQ: int[:] = []
+var HSQ_POS: int = 0
+var LAST_ERR: string = ""
+var REC_TYPE: int = 0
+var REC_DATA: int[:] = []
+
+fn void fail(string m){
+	if LAST_ERR.len() == 0 { LAST_ERR = m }
+}
+
+// ===================================================================
+// socket 缓冲
+// ===================================================================
+fn bool fill_raw(int n){
+	while RAW.len() - RAWPOS < n {
+		var got = os.recv(FD)
+		if got <= 0 { return false }
+		var i = 0
+		while i < got {
+			RAW.push(os.recvByte(i))
+			i = i + 1
+		}
+	}
+	return true
+}
+
+fn int[:] raw_take(int n){
+	if !fill_raw(n) { return bytes.new_bytes(0) }
+	var r = bytes.slice(RAW, RAWPOS, n)
+	RAWPOS = RAWPOS + n
+	if RAWPOS > 8192 {
+		RAW = bytes.slice(RAW, RAWPOS, RAW.len() - RAWPOS)
+		RAWPOS = 0
+	}
+	return r
+}
+
+fn bool raw_send(int[:] data){
+	var sb = os.sb()
+	var i = 0
+	while i < data.len() {
+		sb.pushChar(data[i])
+		i = i + 1
+	}
+	return os.sendBytes(FD, sb, sb.len()) == data.len()
+}
+
+// ===================================================================
+// 记录层
+// ===================================================================
+
+fn int[:] seq_bytes(int seq){
+	var b: int[:] = []
+	var i = 0
+	while i < 8 {
+		b.push((seq >>> ((7 - i) * 8)) & 0xFF)
+		i = i + 1
+	}
+	return b
+}
+
+fn bool rec_send_plain(int ctype, int[:] data){
+	var hdr: int[:] = []
+	hdr.push(ctype)
+	hdr.push(0x03)
+	hdr.push(0x03)
+	hdr.push((data.len() >>> 8) & 0xFF)
+	hdr.push(data.len() & 0xFF)
+	var rec: int[:] = []
+	bytes.push_bytes(rec, hdr, 0, 5)
+	bytes.push_bytes(rec, data, 0, data.len())
+	return raw_send(rec)
+}
+
+// 加密记录（AES-GCM）
+fn bool rec_send(int ctype, int[:] data){
+	var expl = seq_bytes(SEQ_C)          // 显式 nonce = seq
+	var nonce: int[:] = []
+	bytes.push_bytes(nonce, IV_C, 0, 4)
+	bytes.push_bytes(nonce, expl, 0, 8)
+
+	// AAD = seq || type || version || plaintext_len
+	var aad: int[:] = []
+	bytes.push_bytes(aad, seq_bytes(SEQ_C), 0, 8)
+	aad.push(ctype)
+	aad.push(0x03)
+	aad.push(0x03)
+	aad.push((data.len() >>> 8) & 0xFF)
+	aad.push(data.len() & 0xFF)
+
+	var ctx = gcm.prepare(KEY_C)
+	var ct = gcm.encrypt(ctx, nonce, aad, data)
+	SEQ_C = SEQ_C + 1
+
+	var bodylen = 8 + ct.len()
+	var hdr: int[:] = []
+	hdr.push(ctype)
+	hdr.push(0x03)
+	hdr.push(0x03)
+	hdr.push((bodylen >>> 8) & 0xFF)
+	hdr.push(bodylen & 0xFF)
+	var rec: int[:] = []
+	bytes.push_bytes(rec, hdr, 0, 5)
+	bytes.push_bytes(rec, expl, 0, 8)
+	bytes.push_bytes(rec, ct, 0, ct.len())
+	return raw_send(rec)
+}
+
+// 读一条记录；ENCRYPTED 由调用方保证
+var RAW_ENC: bool = false
+
+fn bool rec_recv(){
+	while true {
+		var hdr = raw_take(5)
+		if hdr.len() < 5 { return false }
+		var rtype = hdr[0]
+		var len = (hdr[3] << 8) | hdr[4]
+		if len > 16640 { return false }
+		var body = raw_take(len)
+		if body.len() < len { return false }
+
+		// 明文的 CCS / alert 单独处理
+		if rtype == 20 {
+			// ChangeCipherSpec：之后的记录开始加密
+			RAW_ENC = true
+			SEQ_S = 0
+			continue
+		}
+		if rtype == 21 {
+			if body.len() >= 2 { fail("服务端 alert: " + body[1].str()) }
+			return false
+		}
+
+		if !RAW_ENC {
+			REC_TYPE = rtype
+			REC_DATA = body
+			return true
+		}
+
+		if len < 8 + 16 { return false }
+		var expl = bytes.slice(body, 0, 8)
+		var ct = bytes.slice(body, 8, len - 8)
+		var nonce: int[:] = []
+		bytes.push_bytes(nonce, IV_S, 0, 4)
+		bytes.push_bytes(nonce, expl, 0, 8)
+
+		var aad: int[:] = []
+		bytes.push_bytes(aad, seq_bytes(SEQ_S), 0, 8)
+		aad.push(rtype)
+		aad.push(0x03)
+		aad.push(0x03)
+		var plen = len - 8 - 16
+		aad.push((plen >>> 8) & 0xFF)
+		aad.push(plen & 0xFF)
+
+		var ctx = gcm.prepare(KEY_S)
+		var pt = gcm.decrypt(ctx, nonce, aad, ct)
+		SEQ_S = SEQ_S + 1
+		if pt.len() == 0 { return false }
+		REC_TYPE = rtype
+		REC_DATA = pt
+		return true
+	}
+	return false
+}
+
+// ===================================================================
+// 握手消息
+// ===================================================================
+fn int[:] hs_wrap(int htype, int[:] body){
+	var out: int[:] = []
+	out.push(htype)
+	out.push((body.len() >>> 16) & 0xFF)
+	out.push((body.len() >>> 8) & 0xFF)
+	out.push(body.len() & 0xFF)
+	bytes.push_bytes(out, body, 0, body.len())
+	return out
+}
+
+fn void transcript_add(int[:] msg){
+	bytes.push_bytes(TRANSCRIPT, msg, 0, msg.len())
+}
+
+var HS_TYPE: int = 0
+var HS_BODY: int[:] = []
+
+fn bool hsq_need(int n){
+	while HSQ.len() - HSQ_POS < n {
+		if !rec_recv() { return false }
+		if REC_TYPE != 22 { return false }
+		bytes.push_bytes(HSQ, REC_DATA, 0, REC_DATA.len())
+	}
+	return true
+}
+
+fn bool msg_recv_hs(){
+	if !hsq_need(4) { return false }
+	HS_TYPE = HSQ[HSQ_POS]
+	var l = (HSQ[HSQ_POS + 1] << 16) | (HSQ[HSQ_POS + 2] << 8) | HSQ[HSQ_POS + 3]
+	if !hsq_need(4 + l) { return false }
+	HS_BODY = bytes.slice(HSQ, HSQ_POS + 4, l)
+	transcript_add(bytes.slice(HSQ, HSQ_POS, 4 + l))
+	HSQ_POS = HSQ_POS + 4 + l
+	return true
+}
+
+// ===================================================================
+// 扩展
+// ===================================================================
+fn void ext_sni(int[:] body, string host){
+	var inner: int[:] = []
+	var hb = bytes.from_str(host)
+	inner.push(0)
+	inner.push((hb.len() >>> 8) & 0xFF)
+	inner.push(hb.len() & 0xFF)
+	bytes.push_bytes(inner, hb, 0, hb.len())
+
+	body.push(0x00)
+	body.push(0x00)
+	var tl = inner.len() + 2
+	body.push((tl >>> 8) & 0xFF)
+	body.push(tl & 0xFF)
+	body.push((inner.len() >>> 8) & 0xFF)
+	body.push(inner.len() & 0xFF)
+	bytes.push_bytes(body, inner, 0, inner.len())
+}
+
+fn void ext_groups(int[:] body){
+	// 只提供 secp256r1 (0x0017)
+	body.push(0x00)
+	body.push(0x0A)
+	body.push(0x00)
+	body.push(0x04)
+	body.push(0x00)
+	body.push(0x02)
+	body.push(0x00)
+	body.push(0x17)
+}
+
+fn void ext_ec_point_formats(int[:] body){
+	body.push(0x00)
+	body.push(0x0B)
+	body.push(0x00)
+	body.push(0x02)
+	body.push(0x01)
+	body.push(0x00)
+}
+
+fn void ext_signature_algorithms(int[:] body){
+	// rsa_pkcs1_sha256(0x0401), sha384, sha512, ecdsa_sha256...
+	var algs: int[:] = []
+	algs.push(0x04)
+	algs.push(0x01)
+	algs.push(0x05)
+	algs.push(0x01)
+	algs.push(0x06)
+	algs.push(0x01)
+	algs.push(0x04)
+	algs.push(0x03)
+	algs.push(0x05)
+	algs.push(0x03)
+	algs.push(0x06)
+	algs.push(0x03)
+	body.push(0x00)
+	body.push(0x0D)
+	body.push(0x00)
+	body.push((algs.len() + 2) & 0xFF)
+	body.push(0x00)
+	body.push(algs.len() & 0xFF)
+	bytes.push_bytes(body, algs, 0, algs.len())
+}
+
+fn int[:] build_client_hello(string host, int[:] pubkey, int[:] sid, int[:] rnd){
+	var body: int[:] = []
+	body.push(0x03)
+	body.push(0x03)
+	bytes.push_bytes(body, rnd, 0, 32)
+	body.push(sid.len() & 0xFF)
+	bytes.push_bytes(body, sid, 0, sid.len())
+	// ECDHE_RSA_AES128_GCM_SHA256 = 0xC02F，外加几个后备
+	var cs: int[:] = [0xC0, 0x2F, 0xC0, 0x2B, 0x00, 0x9C]
+	body.push(0x00)
+	body.push(cs.len() & 0xFF)
+	bytes.push_bytes(body, cs, 0, cs.len())
+	body.push(0x01)
+	body.push(0x00)
+
+	var exts: int[:] = []
+	ext_sni(exts, host)
+	ext_groups(exts)
+	ext_ec_point_formats(exts)
+	ext_signature_algorithms(exts)
+	body.push((exts.len() >>> 8) & 0xFF)
+	body.push(exts.len() & 0xFF)
+	bytes.push_bytes(body, exts, 0, exts.len())
+	return hs_wrap(1, body)
+}
+
+// ===================================================================
+// 主流程
+// ===================================================================
+var SRV_RANDOM: int[:] = []
+var CLI_RANDOM: int[:] = []
+
+public fn bool connect(string host, int port, int[:] rnd){
+	LAST_ERR = ""
+	TRANSCRIPT = bytes.new_bytes(0)
+	RAW = bytes.new_bytes(0)
+	RAWPOS = 0
+	HSQ = bytes.new_bytes(0)
+	HSQ_POS = 0
+	RAW_ENC = false
+	SEQ_C = 0
+	SEQ_S = 0
+
+	FD = os.socket()
+	if FD < 0 {
+		fail("socket 失败")
+		return false
+	}
+	var ip = 0
+	var lit = bytes.parse_ip(host)
+	if lit > 0 { ip = lit }
+	if ip == 0 { ip = dns.resolve(host) }
+	if ip == 0 {
+		fail("域名解析失败")
+		return false
+	}
+	if os.connectIP(FD, ip, port) != 0 {
+		fail("connect 失败")
+		return false
+	}
+
+	// 生成 P-256 密钥对
+	var priv = bytes.new_bytes(32)
+	var i = 0
+	while i < 32 {
+		priv[i] = (rnd[i % rnd.len()] + i * 13 + 7) & 0xFF
+		i = i + 1
+	}
+	var pub = p256.pubkey(priv)
+
+	CLI_RANDOM = bytes.slice(rnd, 0, 32)
+	var sid = bytes.new_bytes(32)
+	i = 0
+	while i < 32 { sid[i] = (rnd[i % rnd.len()] + 0x5A) & 0xFF  i = i + 1 }
+
+	var chr = build_client_hello(host, pub, sid, CLI_RANDOM)
+	transcript_add(chr)
+	if !rec_send_plain(22, chr) {
+		fail("ClientHello 发送失败")
+		return false
+	}
+
+	// ServerHello
+	if !msg_recv_hs() {
+		fail("读 ServerHello 失败")
+		return false
+	}
+	if HS_TYPE != 2 {
+		fail("不是 ServerHello")
+		return false
+	}
+	var sh = HS_BODY
+	 if sh.len() < 38 {
+	 	fail("ServerHello 太短")
+	 	return false
+	 }
+	var p = 0
+	p = p + 2
+	SRV_RANDOM = bytes.slice(sh, p, 32)
+	p = p + 32
+	var sidl = sh[p]
+	p = p + 1 + sidl
+	var cs = (sh[p] << 8) | sh[p + 1]
+	p = p + 2
+	if cs != 0xC02F {
+		fail("服务器选了 " + cs.str() + "，不是 0xC02F")
+		return false
+	}
+	p = p + 1     // compression
+
+	// Certificate / ServerKeyExchange / ServerHelloDone
+	var srv_pub: int[:] = bytes.new_bytes(0)
+	while true {
+		if !msg_recv_hs() {
+			fail("读服务端握手失败")
+			return false
+		}
+		if HS_TYPE == 11 { continue }
+		if HS_TYPE == 12 {
+			// curve_type(1)=3, named_curve(2), pubkey_len(1), pubkey
+			 if HS_BODY.len() < 4 {
+			 	fail("SKE 太短")
+			 	return false
+			 }
+			var ct = HS_BODY[0]
+			 if ct != 3 {
+			 	fail("SKE curve_type 不是 named_curve")
+			 	return false
+			 }
+			var nc = (HS_BODY[1] << 8) | HS_BODY[2]
+			 if nc != 0x0017 {
+			 	fail("SKE 曲线不是 P-256")
+			 	return false
+			 }
+			var pl = HS_BODY[3]
+			 if 4 + pl > HS_BODY.len() {
+			 	fail("SKE 公钥越界")
+			 	return false
+			 }
+			srv_pub = bytes.slice(HS_BODY, 4, pl)
+			continue
+		}
+		if HS_TYPE == 14 { break }      // ServerHelloDone
+		fail("意外握手类型")
+		return false
+	}
+	if srv_pub.len() == 0 {
+		fail("没收到 ServerKeyExchange")
+		return false
+	}
+
+	// ECDH
+	var pms = p256.ecdh(priv, srv_pub)
+	// 私钥随即清零
+	i = 0
+	while i < 32 { priv[i] = 0  i = i + 1 }
+	if pms.len() != 32 {
+		fail("ECDH 失败")
+		return false
+	}
+
+	// master_secret = PRF(pms, "master secret", cli_rand + srv_rand, 48)
+	var seed: int[:] = []
+	bytes.push_bytes(seed, CLI_RANDOM, 0, 32)
+	bytes.push_bytes(seed, SRV_RANDOM, 0, 32)
+	var master = hmac.prf(pms, "master secret", seed, 48)
+
+	// key_block = PRF(master, "key expansion", srv_rand + cli_rand, 40)
+	var seed2: int[:] = []
+	bytes.push_bytes(seed2, SRV_RANDOM, 0, 32)
+	bytes.push_bytes(seed2, CLI_RANDOM, 0, 32)
+	var kb = hmac.prf(master, "key expansion", seed2, 40)
+
+	KEY_C = bytes.slice(kb, 0, 16)
+	KEY_S = bytes.slice(kb, 16, 16)
+	IV_C = bytes.slice(kb, 32, 4)
+	IV_S = bytes.slice(kb, 36, 4)
+
+	// ClientKeyExchange：1 字节长度 + 未压缩公钥(65)
+	var ckeBody: int[:] = []
+	ckeBody.push(pub.len() & 0xFF)
+	bytes.push_bytes(ckeBody, pub, 0, pub.len())
+	var cke = hs_wrap(16, ckeBody)
+	transcript_add(cke)
+	if !rec_send_plain(22, cke) {
+		fail("ClientKeyExchange 发送失败")
+		return false
+	}
+
+	// ChangeCipherSpec
+	var ccs: int[:] = []
+	ccs.push(1)
+	if !rec_send_plain(20, ccs) {
+		fail("CCS 发送失败")
+		return false
+	}
+	SEQ_C = 0
+	RAW_ENC = true      // 之后我们发出的记录要加密
+
+	// Finished：PRF(master, "client finished", SHA256(handshake), 12)
+	var th = sha256.sha256(TRANSCRIPT)
+	var vd = hmac.prf(master, "client finished", th, 12)
+	var fin = hs_wrap(20, vd)
+	transcript_add(fin)
+	if !rec_send(22, fin) {
+		fail("Finished 发送失败")
+		return false
+	}
+
+	// 收服务端 CCS（rec_recv 会处理并置 RAW_ENC）
+	// 然后收服务端 Finished（加密）
+	var got_fin = false
+	var guard = 0
+	while guard < 8 {
+		if !rec_recv() {
+			fail("读服务端 Finished 失败")
+			return false
+		}
+		if REC_TYPE == 22 {
+			got_fin = true
+			break
+		}
+		guard = guard + 1
+	}
+	if !got_fin {
+		fail("没收到服务端 Finished")
+		return false
+	}
+	return true
+}
+
+// 应用数据
+public fn int[:] read_app(){
+	if !rec_recv() { return bytes.new_bytes(0) }
+	if REC_TYPE != 23 { return bytes.new_bytes(0) }
+	return REC_DATA
+}
+
+public fn bool write_app(int[:] data){
+	return rec_send(23, data)
+}
+
+public fn string http_get(string host, string path, int maxlen){
+	var req = "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: pureg-tls12\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+	if !write_app(bytes.from_str(req)) {
+		fail("发送 HTTP 请求失败")
+		return ""
+	}
+	var acc: int[:] = bytes.new_bytes(0)
+	while acc.len() < maxlen {
+		var got = read_app()
+		if got.len() == 0 { break }
+		bytes.push_bytes(acc, got, 0, got.len())
+	}
+	if acc.len() > maxlen { acc = bytes.slice(acc, 0, maxlen) }
+	return bytes.to_str_n(acc, 0, acc.len())
+}
+
+public fn void close(){
+	if FD >= 0 { os.close(FD)  FD = -1 }
+}
+
+public fn string last_error(){
+	return LAST_ERR
+}

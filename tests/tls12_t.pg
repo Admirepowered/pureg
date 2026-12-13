@@ -1,0 +1,21 @@
+import net.tls12
+import net.bytes
+
+fn void main(){
+	var rnd = bytes.new_bytes(32)
+	var t = os.time()
+	var i = 0
+	while i < 32 { rnd[i] = (t + i * 31 + os.rand()) & 0xFF  i = i + 1 }
+	var ok = tls12.connect("www.baidu.com", 443, rnd)
+	if ok {
+		os.print("=== 握手成功 ===\n")
+		var resp = tls12.http_get("www.baidu.com", "/", 600)
+		os.print(resp)
+		os.print("\n=== 结束 ===\n")
+	} else {
+		os.print("FAIL: ")
+		os.print(tls12.last_error())
+		os.print("\n")
+	}
+	tls12.close()
+}

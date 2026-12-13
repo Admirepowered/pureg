@@ -1,0 +1,42 @@
+import net.tls
+import net.tls12
+import net.bytes
+
+fn void t13(string h){
+	var rnd = bytes.new_bytes(32)
+	var t = os.time()
+	var i = 0
+	while i < 32 { rnd[i] = (t + i * 31 + os.rand()) & 0xFF  i = i + 1 }
+	os.print("TLS1.3 ")
+	os.print(h)
+	os.print(": ")
+	if tls.connect(h, 443, rnd) {
+		var r = tls.http_get(h, "/", 300)
+		if r.len() > 12 { os.print(r.sub(0, 12)) } else { os.print("?") }
+	} else {
+		os.print("FAIL " + tls.last_error())
+	}
+	tls.close()
+	os.print("\n")
+}
+fn void t12(string h){
+	var rnd = bytes.new_bytes(32)
+	var t = os.time()
+	var i = 0
+	while i < 32 { rnd[i] = (t + i * 31 + os.rand()) & 0xFF  i = i + 1 }
+	os.print("TLS1.2 ")
+	os.print(h)
+	os.print(": ")
+	if tls12.connect(h, 443, rnd) {
+		var r = tls12.http_get(h, "/", 300)
+		if r.len() > 12 { os.print(r.sub(0, 12)) } else { os.print("?") }
+	} else {
+		os.print("FAIL " + tls12.last_error())
+	}
+	tls12.close()
+	os.print("\n")
+}
+fn void main(){
+	t12("www.baidu.com")
+	t13("www.cloudflare.com")
+}

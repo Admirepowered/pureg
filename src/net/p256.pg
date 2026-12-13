@@ -17,14 +17,28 @@
 // ===================================================================
 import bytes
 
-var W: int = 0xFFFFFFFF          // 32 位掩码
+var M32: int = 0xFFFFFFFF          // 32 位掩码
 var P_A: int = -3                 // 曲线参数 a
 
-// p 的 8 个 32 位 limb
-var P: int[:] = [
-	0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000,
-	0x00000000, 0x00000000, 0x00000001, 0xFFFFFFFF
-]
+// p 的 8 个 32 位 limb。
+// 不用全局数组字面量：与其它模块的大字面量（SHA-256 的 K 表）
+// 同时存在时，编译器会报「bitwise operators need int operands」。
+// 改成首次使用时构造。
+var P: int[:] = []
+var P_READY: bool = false
+
+fn void build_p(){
+	if P_READY { return }
+	P_READY = true
+	P.push(0xFFFFFFFF)
+	P.push(0xFFFFFFFF)
+	P.push(0xFFFFFFFF)
+	P.push(0x00000000)
+	P.push(0x00000000)
+	P.push(0x00000000)
+	P.push(0x00000001)
+	P.push(0xFFFFFFFF)
+}
 
 fn void make8(int[:] a){
 	var i = 0
@@ -60,6 +74,7 @@ fn void copy8(int[:] dst, int[:] src){
 // 不能直接「溢出就减 p」：溢出时丢掉的是 2^256，而 2^256 mod p ≠ 0。
 // 用 9 limb 保存完整和，再条件减一次 p（a+b < 2p，减一次就够）。
 public fn void f_add(int[:] a, int[:] b, int[:] out){
+	build_p()
 	var r: int[:] = []
 	var i = 0
 	while i < 9 { r.push(0)  i = i + 1 }
@@ -70,8 +85,8 @@ public fn void f_add(int[:] a, int[:] b, int[:] out){
 		var bv = 0
 		if i < 8 { av = a[i]  bv = b[i] }
 		var t = av + bv + c
-		r[i] = t & W
-		c = (t >>> 32) & W
+		r[i] = t & M32
+		c = (t >>> 32) & M32
 		i = i + 1
 	}
 	// r < 2p，减一次 p 即可
@@ -92,23 +107,25 @@ public fn void f_sub(int[:] a, int[:] b, int[:] out){
 		} else {
 			br = 0
 		}
-		out[i] = t & W
+		out[i] = t & M32
 		i = i + 1
 	}
 	if br > 0 { add_p(out) }
 }
 
 fn void add_p(int[:] a){
+	build_p()
 	var c = 0
 	var i = 0
 	while i < 8 {
 		var t = a[i] + P[i] + c
-		a[i] = t & W
-		c = (t >>> 32) & W
+		a[i] = t & M32
+		c = (t >>> 32) & M32
 		i = i + 1
 	}
 }
 fn void sub_p(int[:] a){
+	build_p()
 	var br = 0
 	var i = 0
 	while i < 8 {
@@ -119,13 +136,14 @@ fn void sub_p(int[:] a){
 		} else {
 			br = 0
 		}
-		a[i] = t & W
+		a[i] = t & M32
 		i = i + 1
 	}
 }
 
 // a >= p ?
 fn bool ge_pc(int[:] a){
+	build_p()
 	var i = 7
 	while i >= 0 {
 		if a[i] > P[i] { return true }
@@ -156,8 +174,8 @@ fn void reduce16(int[:] c, int[:] out){
 		i = 0
 		while i < 9 {
 			var t = (r[i] << 1) | carry
-			carry = (t >>> 32) & W
-			r[i] = t & W
+			carry = (t >>> 32) & M32
+			r[i] = t & M32
 			i = i + 1
 		}
 		// r >= p ? 减
@@ -171,6 +189,7 @@ fn void reduce16(int[:] c, int[:] out){
 
 // 9 limb 比较 r >= p
 fn bool ge9(int[:] r){
+	build_p()
 	// r[8] 若 > 0 一定 >= p
 	if r[8] > 0 { return true }
 	var i = 7
@@ -183,6 +202,7 @@ fn bool ge9(int[:] r){
 }
 
 fn void sub9(int[:] r){
+	build_p()
 	var br = 0
 	var i = 0
 	while i < 9 {
@@ -195,7 +215,7 @@ fn void sub9(int[:] r){
 		} else {
 			br = 0
 		}
-		r[i] = t & W
+		r[i] = t & M32
 		i = i + 1
 	}
 }
@@ -212,8 +232,8 @@ public fn void f_mul(int[:] a, int[:] b, int[:] out){
 		var j = 0
 		while j < 8 {
 			var t = c[i + j] + (a[i] * b[j]) + carry
-			c[i + j] = t & W
-			carry = (t >>> 32) & W
+			c[i + j] = t & M32
+			carry = (t >>> 32) & M32
 			j = j + 1
 		}
 		// 把本行进位加到 c[i+8] 并向上传播（不能只加不传，会丢位）
@@ -221,8 +241,8 @@ public fn void f_mul(int[:] a, int[:] b, int[:] out){
 		var add = carry
 		while add > 0 && k < 17 {
 			var t2 = c[k] + add
-			c[k] = t2 & W
-			add = (t2 >>> 32) & W
+			c[k] = t2 & M32
+			add = (t2 >>> 32) & M32
 			k = k + 1
 		}
 		i = i + 1
