@@ -1,0 +1,22 @@
+import net.tls
+import net.bytes
+
+fn void main(){
+	var rnd = bytes.new_bytes(32)
+	var t = os.time()
+	var i = 0
+	while i < 32 { rnd[i] = (t + i * 31 + os.rand()) & 0xFF  i = i + 1 }
+	var ok = tls.connect("www.cloudflare.com", 443, rnd)
+	if !ok {
+		os.print("握手失败: ")
+		os.print(tls.last_error())
+		os.print("\n")
+		tls.close()
+		return
+	}
+	os.print("=== 握手成功，发 GET ===\n")
+	var resp = tls.http_get("www.cloudflare.com", "/", 2000)
+	os.print(resp)
+	os.print("\n=== 结束 ===\n")
+	tls.close()
+}

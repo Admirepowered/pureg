@@ -1,0 +1,737 @@
+// ===================================================================
+// tls —— TLS 1.3 客户端（RFC 8446），只做 TLS_AES_128_GCM_SHA256
+//
+// 范围：
+//   - 完整握手：ClientHello / ServerHello / EncryptedExtensions /
+//     Certificate / CertificateVerify / Finished，双向 Finished
+//   - 应用数据收发
+//   - 不做证书链校验、不做 CertificateVerify 签名验证
+//     （因此不具备抗中间人能力，只保证链路加密）
+//
+// 依赖：net.bytes / net.sha256 / net.hmac / net.hkdf / net.aes / net.gcm /
+//       net.x25519
+//
+// 记录层（RFC 8446 §5.2）：
+//   TLSCiphertext = type(1)=23 | legacy_version(2)=0x0303 | length(2) | 密文
+//   内层明文 = content | content_type(1)   （不加填充）
+//   nonce = iv XOR seq（seq 放在末 8 字节，大端）
+//   AAD = 记录头 5 个字节
+// ===================================================================
+import bytes
+import sha256
+import hmac
+import hkdf
+import aes
+import gcm
+import x25519
+import dns
+
+// ---- 连接状态 ----
+var FD: int = -1
+var KEY_C: int[:] = []        // 客户端写密钥（加密我们发出的）
+var IV_C: int[:] = []
+var KEY_S: int[:] = []        // 服务端写密钥（解密我们收到的）
+var IV_S: int[:] = []
+var SEQ_C: int = 0
+var SEQ_S: int = 0
+var TRANSCRIPT: int[:] = []   // 握手消息累积
+var RCV: int[:] = []          // 已解密待消费
+var RCVPOS: int = 0
+var RAW: int[:] = []          // socket 原始缓冲
+var RAWPOS: int = 0
+var LAST_ERR: string = ""
+
+fn void fail(string m){
+	if LAST_ERR.len() == 0 { LAST_ERR = m }
+}
+
+// ===================================================================
+// 底层 socket 读写
+// ===================================================================
+
+// 确保 RAW 里至少有 n 个未消费字节
+fn bool fill_raw(int n){
+	while RAW.len() - RAWPOS < n {
+		var got = os.recv(FD)
+		if got <= 0 { return false }
+		// 把 recvbuf 的 got 字节追加到 RAW，并丢弃已消费部分
+		var i = 0
+		while i < got {
+			RAW.push(os.recvByte(i))
+			i = i + 1
+		}
+	}
+	return true
+}
+
+// 从 RAW 取 n 字节
+fn int[:] raw_take(int n){
+	if !fill_raw(n) { return bytes.new_bytes(0) }
+	var r = bytes.slice(RAW, RAWPOS, n)
+	RAWPOS = RAWPOS + n
+	// 压缩缓冲，避免无限增长
+	if RAWPOS > 4096 {
+		RAW = bytes.slice(RAW, RAWPOS, RAW.len() - RAWPOS)
+		RAWPOS = 0
+	}
+	return r
+}
+
+fn bool raw_send(int[:] data){
+	var sb = os.sb()
+	var i = 0
+	while i < data.len() {
+		sb.pushChar(data[i])
+		i = i + 1
+	}
+	var n = os.sendBytes(FD, sb, sb.len())
+	return n == data.len()
+}
+
+// ===================================================================
+// 握手消息辅助
+// ===================================================================
+
+// 握手消息头：type(1) + length(3)
+fn int[:] hs_wrap(int htype, int[:] body){
+	var out: int[:] = []
+	out.push(htype)
+	out.push((body.len() >>> 16) & 0xFF)
+	out.push((body.len() >>> 8) & 0xFF)
+	out.push(body.len() & 0xFF)
+	bytes.push_bytes(out, body, 0, body.len())
+	return out
+}
+
+fn void transcript_add(int[:] msg){
+	bytes.push_bytes(TRANSCRIPT, msg, 0, msg.len())
+}
+
+fn int[:] transcript_hash(){
+	return sha256.sha256(TRANSCRIPT)
+}
+
+// ===================================================================
+// 记录层
+// ===================================================================
+
+// nonce = iv XOR seq（seq 放末 8 字节）
+fn int[:] make_nonce(int[:] iv, int seq){
+	var n = bytes.clone(iv)
+	// seq 写入末 8 字节（大端）
+	var i = 0
+	while i < 8 {
+		var sh = (7 - i) * 8
+		var b = (seq >>> sh) & 0xFF
+		n[4 + i] = n[4 + i] ^ b
+		i = i + 1
+	}
+	return n
+}
+
+// 发送一条明文记录（ClientHello / ServerHello 阶段用）
+fn bool rec_send_plain(int ctype, int[:] data){
+	var hdr: int[:] = []
+	hdr.push(ctype)
+	hdr.push(0x03)
+	hdr.push(0x03)
+	hdr.push((data.len() >>> 8) & 0xFF)
+	hdr.push(data.len() & 0xFF)
+	var rec: int[:] = []
+	bytes.push_bytes(rec, hdr, 0, 5)
+	bytes.push_bytes(rec, data, 0, data.len())
+	return raw_send(rec)
+}
+
+// 读一条明文记录
+fn bool rec_recv_plain(){
+	var hdr = raw_take(5)
+	if hdr.len() < 5 { return false }
+	var len = (hdr[3] << 8) | hdr[4]
+	if len > 16640 { return false }
+	var body = raw_take(len)
+	if body.len() < len { return false }
+	REC_TYPE = hdr[0]
+	REC_DATA = body
+	if hdr[0] == 21 && body.len() >= 2 {
+	}
+	return true
+}
+
+// 发送一条加密记录
+fn bool rec_send(int ctype, int[:] data){
+	// 内层明文 = data | content_type
+	var inner: int[:] = []
+	bytes.push_bytes(inner, data, 0, data.len())
+	inner.push(ctype)
+
+	var ctlen = inner.len() + 16
+	var hdr: int[:] = []
+	hdr.push(23)          // application_data
+	hdr.push(0x03)
+	hdr.push(0x03)
+	hdr.push((ctlen >>> 8) & 0xFF)
+	hdr.push(ctlen & 0xFF)
+
+	var ctx = gcm.prepare(KEY_C)
+	var nonce = make_nonce(IV_C, SEQ_C)
+	SEQ_C = SEQ_C + 1
+	var ct = gcm.encrypt(ctx, nonce, hdr, inner)
+
+	var rec: int[:] = []
+	bytes.push_bytes(rec, hdr, 0, 5)
+	bytes.push_bytes(rec, ct, 0, ct.len())
+	return raw_send(rec)
+}
+
+// 接收一条记录，返回 [type, data]
+// 返回空数组表示失败
+var REC_TYPE: int = 0
+var REC_DATA: int[:] = []
+
+fn bool rec_recv(){
+	while true {
+		var hdr = raw_take(5)
+		if hdr.len() < 5 {
+			return false
+		}
+		var rtype = hdr[0]
+		var len = (hdr[3] << 8) | hdr[4]
+		if len > 16640 { return false }
+		var body = raw_take(len)
+		if body.len() < len { return false }
+
+		// TLS 1.3 兼容性：ServerHello 之后服务端会发一个明文的
+		// ChangeCipherSpec（type 20，载荷 01），必须跳过，
+		// 不能拿它去解密。
+		if rtype == 20 { continue }
+		// 明文 alert 直接上报
+		if rtype == 21 {
+			if body.len() >= 2 {
+				fail("服务端 alert: " + body[1].str())
+			}
+			return false
+		}
+		if rtype != 23 { return false }
+		if len < 16 { return false }
+
+		var ctx = gcm.prepare(KEY_S)
+		var nonce = make_nonce(IV_S, SEQ_S)
+		SEQ_S = SEQ_S + 1
+		var pt = gcm.decrypt(ctx, nonce, hdr, body)
+		if pt.len() == 0 {
+			return false
+		}
+
+		// 去掉末尾 0 填充，最后一个非 0 字节是 content_type
+		var end = pt.len()
+		while end > 0 {
+			if pt[end - 1] != 0 { break }
+			end = end - 1
+		}
+		if end == 0 { return false }
+		REC_TYPE = pt[end - 1]
+		REC_DATA = bytes.slice(pt, 0, end - 1)
+		return true
+	}
+	return false
+}
+// ===================================================================
+// 密钥调度（RFC 8446 §7.1）
+// ===================================================================
+
+var HANDSHAKE_SECRET: int[:] = []
+var MASTER_SECRET: int[:] = []
+var C_HS_SECRET: int[:] = []
+var S_HS_SECRET: int[:] = []
+
+// 根据 ECDHE 共享密钥和当前 transcript 派生握手密钥
+fn bool derive_handshake_keys(int[:] shared){
+	var zeros = bytes.new_bytes(32)
+
+	// early_secret = Extract(0, 0)
+	var early = hkdf.extract(zeros, zeros)
+	// derived = Derive-Secret(early, "derived", "")
+	var derived = hkdf.derive_secret(early, "derived", hkdf.empty_hash())
+	// handshake_secret = Extract(derived, shared)
+	HANDSHAKE_SECRET = hkdf.extract(derived, shared)
+
+	var th = transcript_hash()
+	C_HS_SECRET = hkdf.derive_secret(HANDSHAKE_SECRET, "c hs traffic", th)
+	S_HS_SECRET = hkdf.derive_secret(HANDSHAKE_SECRET, "s hs traffic", th)
+
+	KEY_C = hkdf.traffic_key(C_HS_SECRET, 16)
+	IV_C = hkdf.traffic_iv(C_HS_SECRET)
+	KEY_S = hkdf.traffic_key(S_HS_SECRET, 16)
+	IV_S = hkdf.traffic_iv(S_HS_SECRET)
+	SEQ_C = 0
+	SEQ_S = 0
+	return true
+}
+
+// 用当前 transcript 派生一个应用流量密钥
+fn int[:] derive_app_key_for(string label){
+	var derived = hkdf.derive_secret(HANDSHAKE_SECRET, "derived", hkdf.empty_hash())
+	var zeros = bytes.new_bytes(32)
+	var master = hkdf.extract(derived, zeros)
+	MASTER_SECRET = master
+	return hkdf.derive_secret(master, label, transcript_hash())
+}
+
+// 服务端 Finished 之后派生应用密钥
+fn bool derive_app_keys(){
+	var derived = hkdf.derive_secret(HANDSHAKE_SECRET, "derived", hkdf.empty_hash())
+	var zeros = bytes.new_bytes(32)
+	MASTER_SECRET = hkdf.extract(derived, zeros)
+
+	var th = transcript_hash()
+	var c_ap = hkdf.derive_secret(MASTER_SECRET, "c ap traffic", th)
+	var s_ap = hkdf.derive_secret(MASTER_SECRET, "s ap traffic", th)
+
+	KEY_C = hkdf.traffic_key(c_ap, 16)
+	IV_C = hkdf.traffic_iv(c_ap)
+	KEY_S = hkdf.traffic_key(s_ap, 16)
+	IV_S = hkdf.traffic_iv(s_ap)
+	SEQ_C = 0
+	SEQ_S = 0
+	return true
+}
+
+// ===================================================================
+// 扩展与消息构造
+// ===================================================================
+
+fn void ext_server_name(int[:] body, string host){
+	// type(2)=0, 总长(2), 列表长(2), name_type(1)=0, name_len(2), name
+	// ServerName 条目：name_type(1) 在前，然后 name_len(2)，然后名字
+	var inner: int[:] = []
+	var hb = bytes.from_str(host)
+	inner.push(0)                                    // name_type = host_name
+	inner.push((hb.len() >>> 8) & 0xFF)
+	inner.push(hb.len() & 0xFF)
+	bytes.push_bytes(inner, hb, 0, hb.len())
+
+	body.push(0x00)
+	body.push(0x00)
+	var tl = inner.len() + 2
+	body.push((tl >>> 8) & 0xFF)
+	body.push(tl & 0xFF)
+	body.push(((inner.len()) >>> 8) & 0xFF)
+	body.push((inner.len()) & 0xFF)
+	bytes.push_bytes(body, inner, 0, inner.len())
+}
+
+fn void ext_supported_versions(int[:] body){
+	body.push(0x00)
+	body.push(0x2B)
+	body.push(0x00)
+	body.push(0x03)
+	body.push(0x02)
+	body.push(0x03)
+	body.push(0x04)
+}
+
+fn void ext_supported_groups(int[:] body){
+	body.push(0x00)
+	body.push(0x0A)
+	body.push(0x00)
+	body.push(0x04)
+	body.push(0x00)
+	body.push(0x02)
+	body.push(0x00)
+	body.push(0x1D)          // x25519
+}
+
+fn void ext_signature_algorithms(int[:] body){
+	body.push(0x00)
+	body.push(0x0D)
+	body.push(0x00)
+	body.push(0x08)
+	body.push(0x00)
+	body.push(0x06)
+	body.push(0x04)
+	body.push(0x03)          // ecdsa_secp256r1_sha256
+	body.push(0x08)
+	body.push(0x04)          // rsa_pss_rsae_sha256
+	body.push(0x08)
+	body.push(0x05)          // rsa_pss_rsae_sha384
+}
+
+// ALPN：h2 + http/1.1（不少边缘节点要求有这个扩展）
+fn void ext_alpn(int[:] body){
+	body.push(0x00)
+	body.push(0x10)
+	body.push(0x00)
+	body.push(0x0E)
+	body.push(0x00)
+	body.push(0x0C)
+	body.push(0x02)
+	body.push(0x68)
+	body.push(0x32)                  // "h2"
+	body.push(0x08)
+	body.push(0x68)
+	body.push(0x74)
+	body.push(0x74)
+	body.push(0x70)
+	body.push(0x2F)
+	body.push(0x31)
+	body.push(0x2E)
+	body.push(0x31)                  // "http/1.1"
+}
+
+// ec_point_formats: uncompressed
+fn void ext_ec_point_formats(int[:] body){
+	body.push(0x00)
+	body.push(0x0B)
+	body.push(0x00)
+	body.push(0x02)
+	body.push(0x01)
+	body.push(0x00)
+}
+
+// renegotiation_info（空）
+fn void ext_renegotiation_info(int[:] body){
+	body.push(0xFF)
+	body.push(0x01)
+	body.push(0x00)
+	body.push(0x01)
+	body.push(0x00)
+}
+
+fn void ext_key_share(int[:] body, int[:] pubkey){
+	body.push(0x00)
+	body.push(0x33)
+	body.push(0x00)
+	body.push(0x26)          // 38 = 2(group) + 2(len) + 32(ke)
+	body.push(0x00)
+	body.push(0x24)          // 列表长度 36
+	body.push(0x00)
+	body.push(0x1D)          // x25519
+	body.push(0x00)
+	body.push(0x20)          // 32
+	bytes.push_bytes(body, pubkey, 0, 32)
+}
+
+// 构造 ClientHello
+fn int[:] build_client_hello(string host, int[:] pubkey, int[:] session_id, int[:] random){
+	var body: int[:] = []
+	// legacy_version = 0x0303
+	body.push(0x03)
+	body.push(0x03)
+	// random(32)
+	bytes.push_bytes(body, random, 0, 32)
+	// legacy_session_id
+	body.push(session_id.len() & 0xFF)
+	bytes.push_bytes(body, session_id, 0, session_id.len())
+	// cipher_suites: TLS_AES_128_GCM_SHA256 = 0x1301
+	body.push(0x00)
+	body.push(0x02)
+	body.push(0x13)
+	body.push(0x01)
+	// legacy_compression_methods
+	body.push(0x01)
+	body.push(0x00)
+	// extensions
+	var exts: int[:] = []
+	ext_server_name(exts, host)
+	ext_supported_versions(exts)
+	ext_supported_groups(exts)
+	ext_signature_algorithms(exts)
+	ext_key_share(exts, pubkey)
+	body.push((exts.len() >>> 8) & 0xFF)
+	body.push(exts.len() & 0xFF)
+	bytes.push_bytes(body, exts, 0, exts.len())
+	var wrapped = hs_wrap(1, body)
+	return wrapped
+}
+
+// 解析 ServerHello，取出 key_share；返回共享密钥（失败返回空）
+var SRV_RANDOM: int[:] = []
+var SRV_SESSION: int[:] = []
+
+fn int[:] parse_server_hello(int[:] body){
+	 if body.len() < 38 {
+	 	fail("ServerHello 太短")
+	 	return bytes.new_bytes(0)
+	 }
+	var p = 0
+	// legacy_version(2)
+	p = p + 2
+	// random(32)
+	SRV_RANDOM = bytes.slice(body, p, 32)
+	p = p + 32
+	// session_id
+	 if p >= body.len() {
+	 	fail("SH sid")
+	 	return bytes.new_bytes(0)
+	 }
+	var sidl = body[p]
+	p = p + 1 + sidl
+	SRV_SESSION = bytes.slice(body, p - sidl, sidl)
+	// cipher_suite(2)
+	 if p + 2 > body.len() {
+	 	fail("SH cs")
+	 	return bytes.new_bytes(0)
+	 }
+	var cs = (body[p] << 8) | body[p + 1]
+	p = p + 2
+	 if cs != 0x1301 {
+	 	fail("服务器选的套件不是 0x1301")
+	 	return bytes.new_bytes(0)
+	 }
+	// compression(1)
+	p = p + 1
+	// extensions 长度
+	 if p + 2 > body.len() {
+	 	fail("SH extlen")
+	 	return bytes.new_bytes(0)
+	 }
+	var extl = (body[p] << 8) | body[p + 1]
+	p = p + 2
+	var end = p + extl
+	 if end > body.len() {
+	 	fail("SH ext 越界")
+	 	return bytes.new_bytes(0)
+	 }
+
+	// 遍历扩展找 key_share(0x0033)
+	while p + 4 <= end {
+		var et = (body[p] << 8) | body[p + 1]
+		var el = (body[p + 2] << 8) | body[p + 3]
+		p = p + 4
+		 if p + el > end {
+		 	fail("SH 扩展越界")
+		 	return bytes.new_bytes(0)
+		 }
+		if et == 0x0033 {
+			// group(2) + ke_len(2) + ke
+			var g = (body[p] << 8) | body[p + 1]
+			var kl = (body[p + 2] << 8) | body[p + 3]
+			 if g != 0x001D {
+			 	fail("服务器 key_share 不是 x25519")
+			 	return bytes.new_bytes(0)
+			 }
+			 if p + 4 + kl > body.len() {
+			 	fail("SH ke 越界")
+			 	return bytes.new_bytes(0)
+			 }
+			return bytes.slice(body, p + 4, kl)
+		}
+		p = p + el
+	}
+	fail("ServerHello 里没有 key_share")
+	return bytes.new_bytes(0)
+}
+
+// ===================================================================
+// 握手主流程
+// ===================================================================
+
+fn bool msg_send_hs(int htype, int[:] body){
+	var msg = hs_wrap(htype, body)
+	transcript_add(msg)
+	return rec_send(22, msg)
+}
+
+// 读一条明文握手记录
+fn bool msg_recv_hs_plain(){
+	if !rec_recv_plain() { return false }
+	if REC_TYPE != 22 { return false }
+	if REC_DATA.len() < 4 { return false }
+	HS_TYPE = REC_DATA[0]
+	var l = (REC_DATA[1] << 16) | (REC_DATA[2] << 8) | REC_DATA[3]
+	if 4 + l > REC_DATA.len() { return false }
+	HS_BODY = bytes.slice(REC_DATA, 4, l)
+	transcript_add(REC_DATA)
+	return true
+}
+
+// 读一条握手记录，拆成 [type, body]；加密记录的明文本身是握手消息
+var HS_TYPE: int = 0
+var HS_BODY: int[:] = []
+
+// 握手消息队列：一个 TLS 记录里可能装多条握手消息，
+// 必须缓存起来逐条消费，不能读完一条就把整个记录丢掉。
+var HSQ: int[:] = []
+var HSQ_POS: int = 0
+
+fn bool hsq_need(int n){
+	while HSQ.len() - HSQ_POS < n {
+		if !rec_recv() { return false }
+		if REC_TYPE != 22 { return false }
+		bytes.push_bytes(HSQ, REC_DATA, 0, REC_DATA.len())
+	}
+	return true
+}
+
+fn bool msg_recv_hs(){
+	if !hsq_need(4) { return false }
+	HS_TYPE = HSQ[HSQ_POS]
+	var l = (HSQ[HSQ_POS + 1] << 16) | (HSQ[HSQ_POS + 2] << 8) | HSQ[HSQ_POS + 3]
+	if !hsq_need(4 + l) { return false }
+	HS_BODY = bytes.slice(HSQ, HSQ_POS + 4, l)
+	// transcript 里放的是完整握手消息（含 4 字节头）
+	transcript_add(bytes.slice(HSQ, HSQ_POS, 4 + l))
+	HSQ_POS = HSQ_POS + 4 + l
+	return true
+}
+// 建连并完成握手
+public fn bool connect(string host, int port, int[:] random){
+	LAST_ERR = ""
+	// 注意：不要写 xxx = []。空数组字面量赋给全局变量在某些路径上
+	// 会生成 NULL，后续 push 直接段错误。用 new_bytes(0) 拿到真正的空数组。
+	TRANSCRIPT = bytes.new_bytes(0)
+	RAW = bytes.new_bytes(0)
+	RAWPOS = 0
+	RCV = bytes.new_bytes(0)
+	HSQ = bytes.new_bytes(0)
+	HSQ_POS = 0
+	RCVPOS = 0
+
+	FD = os.socket()
+	 if FD < 0 {
+	 	fail("socket 失败")
+	 	return false
+	 }
+
+	// 解析域名：先试字面 IP
+	var ip = 0
+	var literal = bytes.parse_ip(host)
+	if literal > 0 { ip = literal }
+	if ip == 0 { ip = dns.resolve(host) }
+	 if ip == 0 {
+	 	fail("域名解析失败")
+	 	return false
+	 }
+
+	 if os.connectIP(FD, ip, port) != 0 {
+	 	fail("connect 失败")
+	 	return false
+	 }
+
+	// 生成 x25519 密钥对（随机来自调用方传入的 random 缓冲）
+	var priv = bytes.new_bytes(32)
+	var i = 0
+	while i < 32 {
+		priv[i] = (random[i % random.len()] + i * 7) & 0xFF
+		i = i + 1
+	}
+	var nine = bytes.new_bytes(32)
+	nine[0] = 9
+	var pubkey = x25519.x25519(priv, nine)
+
+	// session_id 与 random 用不同内容（部分服务端会挑剔）
+	var session = bytes.slice(random, 0, 32)
+	var sid = bytes.new_bytes(32)
+	i = 0
+	while i < 32 { sid[i] = (session[i] + 0x5A) & 0xFF  i = i + 1 }
+	var chr = build_client_hello(host, pubkey, sid, bytes.slice(random, 0, 32))
+	transcript_add(chr)
+	 if !rec_send_plain(22, chr) {
+	 	fail("ClientHello 发送失败")
+	 	return false
+	 }
+
+	// ServerHello（明文）
+	 if !msg_recv_hs_plain() {
+	 	fail("读 ServerHello 失败")
+	 	return false
+	 }
+	 if HS_TYPE != 2 {
+	 	fail("不是 ServerHello")
+	 	return false
+	 }
+	var srv_pub = parse_server_hello(HS_BODY)
+	if srv_pub.len() != 32 { return false }
+
+	// ECDHE 共享密钥，随即清零私钥
+	var shared = x25519.x25519(priv, srv_pub)
+	i = 0
+	while i < 32 { priv[i] = 0  i = i + 1 }
+
+	// 派生握手密钥（此刻 transcript = CH || SH）
+	derive_handshake_keys(shared)
+
+	// 收服务端加密握手消息，直到 Finished
+	var got_finished = false
+	while true {
+		 if !msg_recv_hs() {
+		 	fail("读加密握手消息失败")
+		 	return false
+		 }
+		if HS_TYPE == 8 { continue }        // EncryptedExtensions
+		if HS_TYPE == 11 { continue }       // Certificate
+		if HS_TYPE == 15 { continue }       // CertificateVerify
+		if HS_TYPE == 20 { got_finished = true  break }
+		fail("意外的握手类型")
+		return false
+	}
+	 if !got_finished {
+	 	fail("没收到 Finished")
+	 	return false
+	 }
+
+	// 关键顺序：
+	//   1) 应用密钥用「到服务端 Finished 为止」的 transcript 派生
+	//      （RFC 8446 §7.1：c/s ap traffic 的 context 只到 server Finished）
+	//   2) 用握手密钥发客户端 Finished（transcript 此时还没追加它）
+	//   3) 再切换到应用密钥
+	var app_c = derive_app_key_for("c ap traffic")
+	var app_s = derive_app_key_for("s ap traffic")
+
+	var empty: int[:] = []
+	var fk = hkdf.expand_label(C_HS_SECRET, "finished", empty, 32)
+	var th_now = transcript_hash()
+	var vd = hmac.hmac_sha256(fk, th_now, 0, th_now.len())
+	if !msg_send_hs(20, vd) {
+		fail("客户端 Finished 发送失败")
+		return false
+	}
+
+	KEY_C = hkdf.traffic_key(app_c, 16)
+	IV_C = hkdf.traffic_iv(app_c)
+	KEY_S = hkdf.traffic_key(app_s, 16)
+	IV_S = hkdf.traffic_iv(app_s)
+	SEQ_C = 0
+	SEQ_S = 0
+	return true
+}
+
+
+// 读一条应用数据记录
+public fn int[:] read_app(){
+	if !rec_recv() { return bytes.new_bytes(0) }
+	if REC_TYPE != 23 { return bytes.new_bytes(0) }
+	return REC_DATA
+}
+
+// 发一条应用数据
+public fn bool write_app(int[:] data){
+	return rec_send(23, data)
+}
+
+// 在已建立的 TLS 连接上发一个 HTTP/1.1 GET，返回响应（最多 maxlen 字节）
+public fn string http_get(string host, string path, int maxlen){
+	var req = "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: pureg-tls13\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+	var body = bytes.from_str(req)
+	if !write_app(body) {
+		fail("发送 HTTP 请求失败")
+		return ""
+	}
+	var acc: int[:] = bytes.new_bytes(0)
+	while acc.len() < maxlen {
+		var got = read_app()
+		if got.len() == 0 { break }
+		bytes.push_bytes(acc, got, 0, got.len())
+	}
+	if acc.len() > maxlen { acc = bytes.slice(acc, 0, maxlen) }
+	return bytes.to_str_n(acc, 0, acc.len())
+}
+
+public fn void close(){
+	if FD >= 0 { os.close(FD)  FD = -1 }
+}
+
+public fn string last_error(){
+	return LAST_ERR
+}
