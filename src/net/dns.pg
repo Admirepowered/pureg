@@ -35,7 +35,7 @@ public fn void qname(int[:] out, string host){
 	var start = 0
 	while i < host.len() {
 		if host.at(i) == 46 {
-			var seg = host.sub(start, i - start)
+			var seg = host.sub(start, i)
 			out.push(seg.len())
 			var j = 0
 			while j_lt(j, seg.len()) {
@@ -47,7 +47,7 @@ public fn void qname(int[:] out, string host){
 		i = i + 1
 	}
 	// 最后一段
-	var seg2 = host.sub(start, host.len() - start)
+	var seg2 = host.sub(start, host.len())
 	out.push(seg2.len())
 	var k = 0
 	while j_lt(k, seg2.len()) {
@@ -131,6 +131,9 @@ public fn int dns_parse_answer(int[:] msg){
 	var pos = 12
 	pos = skip_question(msg, pos)
 	if pos < 0 { return 0 }
+	// skip_question 停在 QNAME 结尾的 0 之后，
+	// 还要跳过 QTYPE(2) + QCLASS(2) 才是应答段
+	pos = pos + 4
 
 	var i = 0
 	while i < ancount {
@@ -163,7 +166,14 @@ fn int try_server(int server_ip, int[:] query){
 	var fd = os.socketU()
 	if fd < 0 { return 0 }
 
-	var n = os.sendto(fd, query, query.len(), server_ip, 53)
+	// os.sendto 要的是 sb（字节缓冲），不是 int[:]
+	var sb = os.sb()
+	var qi = 0
+	while k_lt(qi, query.len()) {
+		sb.pushChar(query[qi])
+		qi = qi + 1
+	}
+	var n = os.sendto(fd, sb, sb.len(), server_ip, 53)
 	if n <= 0 {
 		os.close(fd)
 		return 0

@@ -1,0 +1,50 @@
+// ===================================================================
+// net_dns —— 域名解析（纯 PureG，不依赖 libc 的 getaddrinfo）
+//
+// 两个来源，dns.resolve 已经替你选好：
+//   1. os.getHostByName(host) —— Windows 走 ws2_32!gethostbyname
+//   2. 自己发 UDP DNS 查询   —— Linux 没有 libc，走这条路
+//
+// 返回的是「低字节在前」的 32 位整数，用 bytes.ip_str 转成点分十进制。
+// 解析失败返回 0。
+//
+// 编译运行：
+//   pg --target=x64 -I src -o net_dns.exe examples/net_dns.pg
+//   ./net_dns.exe
+// ===================================================================
+import net.dns
+import net.bytes
+
+fn void show(string host){
+	var ip = dns.resolve(host)
+	os.print(host)
+	os.print(" -> ")
+	if ip == 0 {
+		os.print("(解析失败)")
+	} else {
+		os.print(bytes.ip_str(ip))
+		os.print("   整数形式 ")
+		// 注意：os.printInt 会自己加换行，要同行输出用 .str()
+		os.print(ip.str())
+	}
+	os.print("\n")
+}
+
+fn void main(){
+	show("www.baidu.com")
+	show("www.cloudflare.com")
+	show("example.com")
+
+	// 已经是 IP 字面量时，parse_ip 可直接转换，不必走 DNS
+	var ip = bytes.parse_ip("124.237.177.164")
+	os.print("parse_ip(\"124.237.177.164\") = ")
+	os.print(bytes.ip_str(ip))
+	os.print("  ")
+	os.printInt(ip)
+	os.print("\n")
+
+	// 反向：整数 -> 点分
+	os.print("ip_str(84618607) = ")
+	os.print(bytes.ip_str(84618607))
+	os.print("\n")
+}

@@ -1,0 +1,92 @@
+// ===================================================================
+// net_http —— 明文 HTTP（TCP），不经过 TLS
+//
+// 用到的原语：
+//   os.socket()                      新建 TCP 套接字
+//   os.connect(fd, "1.2.3.4", 80)    IP 必须是字面量
+//   os.connectIP(fd, ip, 80)         ip 可以是运行期的值（DNS 结果）
+//   os.sendBytes(fd, sb, n)          发送字节缓冲
+//   os.poll(fd, ms)                  等可读，>0 就绪 / 0 超时 / <0 出错
+//   os.recv(fd)                      收一次，返回字节数（进内部缓冲）
+//   os.recvByte(i)                   读内部缓冲的第 i 字节
+//   os.recvbuf()                     内部缓冲的首地址（当作字符串用）
+//   os.close(fd)                     关闭
+//
+// 编译运行：
+//   pg --target=x64 -I src -o net_http.exe examples/net_http.pg
+//   ./net_http.exe
+// ===================================================================
+import net.dns
+import net.bytes
+
+fn int connect_host(string host, int port){
+	var ip = 0
+	var lit = bytes.parse_ip(host)
+	if lit > 0 { ip = lit }
+	if ip == 0 { ip = dns.resolve(host) }
+	if ip == 0 { return -1 }
+
+	var fd = os.socket()
+	if fd < 0 { return -1 }
+	if os.connectIP(fd, ip, port) != 0 {
+		os.close(fd)
+		return -1
+	}
+	return fd
+}
+
+fn void main(){
+	var host = "www.baidu.com"
+	var fd = connect_host(host, 80)
+	if fd < 0 {
+		os.print("连接失败\n")
+		return
+	}
+	os.print("已连接 ")
+	os.print(host)
+	os.print(":80\n")
+
+	// 构造请求：HTTP/1.0 让服务端回完就关，省得处理 chunked
+	var req = os.sb()
+	req.push("GET / HTTP/1.0\r\n")
+	req.push("Host: " + host + "\r\n")
+	req.push("User-Agent: pureg\r\n")
+	req.push("Connection: close\r\n")
+	req.push("\r\n")
+	os.sendBytes(fd, req, req.len())
+
+	// 等响应
+	var ready = os.poll(fd, 5000)
+	os.print("poll = ")
+	os.print(ready.str())
+	os.print("\n")
+	if ready <= 0 {
+		os.close(fd)
+		return
+	}
+
+	// 把收到的字节攒起来
+	var body = os.sb()
+	var total = 0
+	while true {
+		var n = os.recv(fd)
+		if n <= 0 { break }
+		var i = 0
+		while i < n {
+			body.pushChar(os.recvByte(i))
+			i = i + 1
+		}
+		total = total + n
+		if total > 4096 { break }
+	}
+	os.close(fd)
+
+	os.print("共收到 ")
+	os.print(total.str())
+	os.print(" 字节，前 400 字节：\n---\n")
+	var text = body.str()
+	var cut = text.len()
+	if cut > 400 { cut = 400 }
+	os.print(text.sub(0, cut))
+	os.print("\n---\n")
+}

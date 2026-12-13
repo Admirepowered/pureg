@@ -1,0 +1,99 @@
+// ===================================================================
+// net_https —— HTTPS（TLS 1.3 与 TLS 1.2 两条路径）
+//
+// 两个模块：
+//   net.tls    TLS 1.3，套件 TLS_AES_128_GCM_SHA256
+//   net.tls12  TLS 1.2，套件 ECDHE_RSA_AES128_GCM_SHA256
+//
+// 为什么两个都要：不同站点支持不同版本。
+//   支持 1.3 的用 net.tls（更简单、握手更快）；
+//   只开 1.2 的（例如 www.baidu.com）必须用 net.tls12。
+//
+// 接口一样：
+//   connect(host, port, random32)   握手，返回 bool
+//   http_get(host, path, maxlen)    在已建立的连接上发 GET，返回响应字符串
+//   last_error()                    失败原因
+//   close()                         关闭
+//
+// random32 是 32 字节「随机」缓冲。这里用 os.time() + os.rand() 凑，
+// 真实场景应换成密码学随机源。
+//
+// 注意：不做证书链校验，链路是加密的但不抗中间人。
+//
+// 编译运行：
+//   pg --target=x64 -I src -o net_https.exe examples/net_https.pg
+//   ./net_https.exe
+// ===================================================================
+import net.tls
+import net.tls12
+import net.bytes
+
+fn int[:] rand32(){
+	var r = bytes.new_bytes(32)
+	var t = os.time()
+	var i = 0
+	while i < 32 {
+		r[i] = (t + i * 31 + os.rand()) & 0xFF
+		i = i + 1
+	}
+	return r
+}
+
+// 用 TLS 1.3 取一个页面
+fn void via_tls13(string host, string path){
+	os.print("== TLS 1.3 ")
+	os.print(host)
+	os.print(path)
+	os.print(" ==\n")
+
+	if !tls.connect(host, 443, rand32()) {
+		os.print("  握手失败: ")
+		os.print(tls.last_error())
+		os.print("\n")
+		tls.close()
+		return
+	}
+	var resp = tls.http_get(host, path, 300)
+	show_head(resp)
+	tls.close()
+}
+
+// 用 TLS 1.2 取一个页面
+fn void via_tls12(string host, string path){
+	os.print("== TLS 1.2 ")
+	os.print(host)
+	os.print(path)
+	os.print(" ==\n")
+
+	if !tls12.connect(host, 443, rand32()) {
+		os.print("  握手失败: ")
+		os.print(tls12.last_error())
+		os.print("\n")
+		tls12.close()
+		return
+	}
+	var resp = tls12.http_get(host, path, 300)
+	show_head(resp)
+	tls12.close()
+}
+
+// 只打印前 300 字节（够看状态行和几个响应头）
+fn void show_head(string resp){
+	var n = resp.len()
+	if n == 0 {
+		os.print("  (空响应)\n\n")
+		return
+	}
+	var cut = n
+	if cut > 300 { cut = 300 }
+	os.print(resp.sub(0, cut))
+	os.print("\n")
+}
+
+fn void main(){
+	// 支持 TLS 1.3 的站点
+	via_tls13("www.cloudflare.com", "/")
+
+	// 只支持 TLS 1.2 的站点（百度）
+	via_tls12("www.baidu.com", "/")
+}
