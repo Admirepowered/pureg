@@ -87,6 +87,37 @@ public fn int get64(int[:] b, int off){
 	return (get32(b, off) << 32) | get32(b, off + 4)
 }
 
+// ---- 小端读写（Curve25519 / X.509 用小端）----
+
+public fn void put16le(int[:] b, int off, int v){
+	b[off] = v & 0xFF
+	b[off + 1] = (v >>> 8) & 0xFF
+}
+
+public fn int get16le(int[:] b, int off){
+	return b[off] | (b[off + 1] << 8)
+}
+
+public fn void put32le(int[:] b, int off, int v){
+	b[off] = v & 0xFF
+	b[off + 1] = (v >>> 8) & 0xFF
+	b[off + 2] = (v >>> 16) & 0xFF
+	b[off + 3] = (v >>> 24) & 0xFF
+}
+
+public fn int get32le(int[:] b, int off){
+	return b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)
+}
+
+public fn void put64le(int[:] b, int off, int v){
+	put32le(b, off, v & 0xFFFFFFFF)
+	put32le(b, off + 4, (v >>> 32) & 0xFFFFFFFF)
+}
+
+public fn int get64le(int[:] b, int off){
+	return (get32le(b, off) & 0xFFFFFFFF) | (get32le(b, off + 4) << 32)
+}
+
 // 3 字节整数（DER 长度、TLS 记录长度用）
 public fn void put24(int[:] b, int off, int v){
 	b[off] = (v >>> 16) & 0xFF
