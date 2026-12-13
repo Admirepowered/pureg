@@ -11,7 +11,7 @@
 #   GITHUB_REPOSITORY    默认 Admirepowered/pureg
 #
 # 验证内容：
-#   1. 自举 fixpoint：release == gen1 == gen2
+#   1. 自举到 fixpoint：反复自举直到连续两代哈希相同
 #   2. gen1 编出的小程序能运行，输出 9 / 123 / 7
 #   3. gen1 编出的 HTTP 客户端能访问 http://baidu.com
 #
@@ -46,28 +46,40 @@ chmod +x "$BIN_ABS"
 echo "== 校验和 =="
 sha256sum "$BIN_ABS"
 
-# ---------- 1. 自举 fixpoint ----------
+# ---------- 1. 自举到 fixpoint ----------
+#
+# Release 里的二进制可能是旧版本编译器：它编出的 gen1 与「新版自己编自己」
+# 的 gen2 必然不同，这不是错误。真正要验证的是「源码能达到自举不动点」，
+# 所以一直自举到连续两代哈希相同为止。
 echo
 echo "== 自举 fixpoint =="
 H0=$(sha256sum < "$BIN_ABS" | cut -d' ' -f1)
-
-"$BIN_ABS" --target=linux -o "$WORK/gen1.elf" main.pg
-chmod +x "$WORK/gen1.elf"
-"$WORK/gen1.elf" --target=linux -o "$WORK/gen2.elf" main.pg
-
-H1=$(sha256sum < "$WORK/gen1.elf" | cut -d' ' -f1)
-H2=$(sha256sum < "$WORK/gen2.elf" | cut -d' ' -f1)
-
 echo "  release : $H0  $(stat -c%s "$BIN_ABS")"
-echo "  gen1    : $H1  $(stat -c%s "$WORK/gen1.elf")"
-echo "  gen2    : $H2  $(stat -c%s "$WORK/gen2.elf")"
 
-if [ "$H1" != "$H2" ]; then
-  echo "::error::linux fixpoint 失败 (gen1 != gen2)"
-  exit 1
-fi
-if [ "$H0" != "$H1" ]; then
-  echo "::error::release 二进制未能复现自身"
+prev="$BIN_ABS"
+round=1
+converged=0
+while [ "$round" -le 8 ]; do
+  cur="$WORK/gen$round.elf"
+  "$prev" --target=linux -I src -o "$cur" main.pg
+  chmod +x "$cur"
+
+  hp=$(sha256sum < "$prev" | cut -d' ' -f1)
+  hc=$(sha256sum < "$cur"  | cut -d' ' -f1)
+  echo "  gen$round    : $hc  $(stat -c%s "$cur")"
+
+  if [ "$hp" = "$hc" ]; then
+    echo "  第 $round 轮收敛"
+    converged=1
+    break
+  fi
+
+  prev="$cur"
+  round=$((round + 1))
+done
+
+if [ "$converged" != "1" ]; then
+  echo "::error::linux 自举 8 轮仍未收敛"
   exit 1
 fi
 echo "  fixpoint OK"
@@ -75,7 +87,7 @@ echo "  fixpoint OK"
 # ---------- 2. 生成的 ELF 可执行 ----------
 echo
 echo "== 生成的 ELF 可执行 =="
-"$BIN_ABS" -o "$WORK/hello.elf" tests/lpi.pg
+"$BIN_ABS" --target=linux -I src -o "$WORK/hello.elf" tests/lpi.pg
 chmod +x "$WORK/hello.elf"
 GOT=$("$WORK/hello.elf" | tr '\n' ',' | sed 's/,$//')
 WANT='9,123,7'
@@ -89,7 +101,7 @@ echo "  OK"
 # ---------- 3. 网络 ----------
 echo
 echo "== 网络 http://baidu.com =="
-"$BIN_ABS" -o "$WORK/http.elf" tests/h4.pg
+"$BIN_ABS" --target=linux -I src -o "$WORK/http.elf" tests/h4.pg
 chmod +x "$WORK/http.elf"
 OUT=$(timeout 30 "$WORK/http.elf" 2>&1 || true)
 echo "$OUT" | head -8 | sed 's/^/  /'

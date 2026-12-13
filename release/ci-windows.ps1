@@ -11,7 +11,7 @@
 # 验证内容：
 #   1. 两个二进制各自 -h 能跑（最小冒烟）
 #   2. 分级冒烟：tiny / ints / arr 三级最小程序
-#   3. 自举 fixpoint：release == gen1 == gen2（x86 + x64）
+#   3. 自举到 fixpoint：反复自举直到连续两代哈希相同（x86 + x64）
 #   4. 生成的 PE 能运行，输出 9 / 123 / 7
 #   5. 生成的 HTTP 客户端能访问 http://baidu.com
 #
@@ -173,53 +173,52 @@ foreach ($t in @('x86', 'x64')) {
 }
 
 # --------------------------------------------------------------------
-# 3. 自举 fixpoint
+# 3. 自举到 fixpoint
 # --------------------------------------------------------------------
+#
+# Release 里的二进制可能是旧版编译器：它编出的 gen1 与「新版自己编自己」
+# 的 gen2 必然不同，这不是错误。真正要验证的是「源码能达到自举不动点」，
+# 所以一直自举到连续两代哈希相同为止。
 Write-Host ""
 Write-Host "== 自举 fixpoint ==" -ForegroundColor Cyan
 
 foreach ($t in @('x86', 'x64')) {
-    $exe  = if ($t -eq 'x86') { $x86 } else { $x64 }
-    $gen1 = Join-Path $work "gen1-$t.exe"
-    $gen2 = Join-Path $work "gen2-$t.exe"
-    Remove-Item $gen1, $gen2 -Force -ErrorAction SilentlyContinue
+    $exe = if ($t -eq 'x86') { $x86 } else { $x64 }
 
-    $r1 = Invoke-Captured -FilePath $exe `
-            -Arguments @("--target=$t", '-I', 'src', '-o', $gen1, 'main.pg') `
-            -Tag "gen1-$t"
-    Write-Host "  [$t gen1] exit=$($r1.ExitCode)"
-    if ($r1.Stdout) { Write-Host "    $($r1.Stdout.Trim())" }
-    if ($r1.Stderr) { Write-Host "    stderr: $($r1.Stderr.Trim())" }
+    $h0 = (Get-FileHash $exe -Algorithm SHA256).Hash
+    Write-Host "  [$t] release : $h0  $((Get-Item $exe).Length)"
 
-    if (-not (Test-Path $gen1)) {
-        Add-Failure "$t gen1 未生成 (exit=$($r1.ExitCode))"
-        continue
+    $prev = $exe
+    $round = 1
+    $converged = $false
+    while ($round -le 8) {
+        $cur = Join-Path $work "gen$round-$t.exe"
+        Remove-Item $cur -Force -ErrorAction SilentlyContinue
+
+        $r = Invoke-Captured -FilePath $prev `
+               -Arguments @("--target=$t", '-I', 'src', '-o', $cur, 'main.pg') `
+               -Tag "gen$round-$t"
+        if (-not (Test-Path $cur)) {
+            Add-Failure "$t gen$round 未生成 (exit=$($r.ExitCode))"
+            break
+        }
+
+        $hp = (Get-FileHash $prev -Algorithm SHA256).Hash
+        $hc = (Get-FileHash $cur  -Algorithm SHA256).Hash
+        Write-Host "  [$t] gen$round    : $hc  $((Get-Item $cur).Length)"
+
+        if ($hp -eq $hc) {
+            Write-Host "  第 $round 轮收敛" -ForegroundColor Green
+            $converged = $true
+            break
+        }
+
+        $prev = $cur
+        $round = $round + 1
     }
 
-    $r2 = Invoke-Captured -FilePath $gen1 `
-            -Arguments @("--target=$t", '-I', 'src', '-o', $gen2, 'main.pg') `
-            -Tag "gen2-$t"
-    Write-Host "  [$t gen2] exit=$($r2.ExitCode)"
-
-    if (-not (Test-Path $gen2)) {
-        Add-Failure "$t gen2 未生成 (exit=$($r2.ExitCode))"
-        continue
-    }
-
-    $h0 = (Get-FileHash $exe  -Algorithm SHA256).Hash
-    $h1 = (Get-FileHash $gen1 -Algorithm SHA256).Hash
-    $h2 = (Get-FileHash $gen2 -Algorithm SHA256).Hash
-
-    Write-Host "    release : $h0  $((Get-Item $exe).Length)"
-    Write-Host "    gen1    : $h1  $((Get-Item $gen1).Length)"
-    Write-Host "    gen2    : $h2  $((Get-Item $gen2).Length)"
-
-    if ($h1 -ne $h2) {
-        Add-Failure "$t fixpoint 失败 (gen1 != gen2)"
-    } elseif ($h0 -ne $h1) {
-        Add-Failure "$t release 二进制未能复现自身"
-    } else {
-        Write-Host "    $t fixpoint OK" -ForegroundColor Green
+    if (-not $converged) {
+        Add-Failure "$t 自举 8 轮仍未收敛"
     }
 }
 
