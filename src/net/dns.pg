@@ -1,0 +1,218 @@
+// ===================================================================
+// dns —— 纯 PureG 的 DNS 解析（A 记录）
+//
+// 两个来源：
+//   1. os.getHostByName(host) —— Windows 走 ws2_32!gethostbyname，
+//      成功直接拿到网络字节序的 IPv4。
+//   2. 自己发 DNS 查询 —— Linux 没有 libc，gethostByName 返回 0，
+//      于是用 UDP（socketU + sendto）向 1.1.1.1 / 8.8.8.8 发查询，
+//      自己解析应答报文。
+//
+// DNS 报文格式（RFC 1035）：
+//   头 12 字节：id(2) flags(2) qdcount(2) ancount(2) nscount(2) arcount(2)
+//   问题段：QNAME（标签序列，每段 长度+名字，结尾 0）+ QTYPE(2) + QCLASS(2)
+//   应答段：指针或完整 QNAME + TYPE(2) + CLASS(2) + TTL(4) + RDLEN(2) + RDATA
+//
+// 注意：纯 PG 实现只支持 x64 目标（需要 64 位整数做偏移）。
+// ===================================================================
+import bytes
+
+// ---- 公共 DNS 服务器 ----
+var DNS_SERVERS: int[:] = []
+var DNS_READY: bool = false
+
+fn void dns_init(){
+	if DNS_READY { return }
+	DNS_READY = true
+	DNS_SERVERS.push(bytes.parse_ip("1.1.1.1"))
+	DNS_SERVERS.push(bytes.parse_ip("8.8.8.8"))
+}
+
+// ---- QNAME 编码 ----
+// "www.baidu.com" -> 03 'w' 'w' 'w' 05 'b' 'a' 'i' 'd' 'u' 03 'c' 'o' 'm' 00
+public fn void qname(int[:] out, string host){
+	var i = 0
+	var start = 0
+	while i < host.len() {
+		if host.at(i) == 46 {
+			var seg = host.sub(start, i - start)
+			out.push(seg.len())
+			var j = 0
+			while j_lt(j, seg.len()) {
+				out.push(seg.at(j))
+				j = j + 1
+			}
+			start = i + 1
+		}
+		i = i + 1
+	}
+	// 最后一段
+	var seg2 = host.sub(start, host.len() - start)
+	out.push(seg2.len())
+	var k = 0
+	while j_lt(k, seg2.len()) {
+		out.push(seg2.at(k))
+		k = k + 1
+	}
+	out.push(0)
+}
+
+fn bool j_lt(int a, int n){
+	return a < n
+}
+
+// ---- 构造查询报文 ----
+public fn int[:] dns_query(string host){
+	var out: int[:] = []
+	// 头：id=0x1234, flags=0x0100 (RD=1), qd=1, an/ns/ar=0
+	out.push(0x12)
+	out.push(0x34)
+	out.push(0x01)
+	out.push(0x00)
+	out.push(0x00)
+	out.push(0x01)
+	out.push(0x00)
+	out.push(0x00)
+	out.push(0x00)
+	out.push(0x00)
+	out.push(0x00)
+	out.push(0x00)
+
+	qname(out, host)
+
+	// QTYPE = A(1), QCLASS = IN(1)
+	out.push(0x00)
+	out.push(0x01)
+	out.push(0x00)
+	out.push(0x01)
+	return out
+}
+
+// ---- 跳过问题段的 QNAME，返回下一个字段偏移 ----
+fn int skip_question(int[:] msg, int pos){
+	if pos >= msg.len() { return -1 }
+	var c = msg[pos]
+	if is_ptr(c) { return pos + 2 }
+	while pos < msg.len() {
+		var l = msg[pos]
+		if is_ptr(l) { return pos + 2 }
+		if l == 0 { return pos + 1 }
+		pos = pos + 1 + l
+	}
+	return -1
+}
+
+fn bool is_ptr(int c){
+	return (c & 0xC0) == 0xC0
+}
+
+// ---- 读一个名字，返回它占的字节数 ----
+// 指针按 2 字节算；标签序列按实际长度算。
+fn int read_name(int[:] msg, int pos){
+	if pos >= msg.len() { return -1 }
+	var c = msg[pos]
+	if is_ptr(c) { return 2 }
+	var start = pos
+	while pos < msg.len() {
+		var l = msg[pos]
+		if is_ptr(l) { return pos - start + 2 }
+		if l == 0 { return pos - start + 1 }
+		pos = pos + 1 + l
+	}
+	return pos - start
+}
+
+// ---- 解析应答，返回第一个 A 记录的网络字节序 IPv4，失败返回 0 ----
+public fn int dns_parse_answer(int[:] msg){
+	if msg.len() < 12 { return 0 }
+	var ancount = (msg[6] << 8) | msg[7]
+	if ancount == 0 { return 0 }
+
+	var pos = 12
+	pos = skip_question(msg, pos)
+	if pos < 0 { return 0 }
+
+	var i = 0
+	while i < ancount {
+		if pos >= msg.len() { break }
+		var nlen = read_name(msg, pos)
+		if nlen < 0 { return 0 }
+		pos = pos + nlen
+		if pos + 10 > msg.len() { break }
+		var rtype = (msg[pos] << 8) | msg[pos + 1]
+		var rclass = (msg[pos + 2] << 8) | msg[pos + 3]
+		var rdlen = (msg[pos + 8] << 8) | msg[pos + 9]
+		pos = pos + 10
+		if rtype == 1 && rclass == 1 {
+			if pos + 4 <= msg.len() {
+				// RDATA 的 4 字节就是网络字节序的 IPv4：
+				// msg[pos] 是第一个八位组。bytes 的约定是「低字节在前」
+				// （见 bytes.parse_ip / ip_str），所以第一个八位组放最低位。
+				return msg[pos] | (msg[pos + 1] << 8) | (msg[pos + 2] << 16) | (msg[pos + 3] << 24)
+			}
+			break
+		}
+		pos = pos + rdlen
+		i = i + 1
+	}
+	return 0
+}
+
+// ---- 向单个服务器发一次查询 ----
+fn int try_server(int server_ip, int[:] query){
+	var fd = os.socketU()
+	if fd < 0 { return 0 }
+
+	var n = os.sendto(fd, query, query.len(), server_ip, 53)
+	if n <= 0 {
+		os.close(fd)
+		return 0
+	}
+
+	var ready = os.poll(fd, 3000)
+	if ready <= 0 {
+		os.close(fd)
+		return 0
+	}
+
+	var rn = os.recv(fd)
+	if rn <= 0 {
+		os.close(fd)
+		return 0
+	}
+
+	var buf: int[:] = []
+	var k = 0
+	while k_lt(k, rn) {
+		buf.push(os.recvByte(k))
+		k = k + 1
+	}
+	os.close(fd)
+
+	return dns_parse_answer(buf)
+}
+
+fn bool k_lt(int a, int n){
+	return a < n
+}
+
+// ---- 公开入口 ----
+// resolve(host) -> 网络字节序的 IPv4，失败返回 0
+public fn int resolve(string host){
+	// 1. 先试系统解析（Windows 有效；Linux 返回 0）
+	var ip = os.getHostByName(host)
+	if ip != 0 { return ip }
+
+	// 2. 自己发 DNS 查询
+	dns_init()
+	if DNS_SERVERS.len() == 0 { return 0 }
+
+	var q = dns_query(host)
+	var i = 0
+	while i < DNS_SERVERS.len() {
+		var r = try_server(DNS_SERVERS[i], q)
+		if r != 0 { return r }
+		i = i + 1
+	}
+	return 0
+}
