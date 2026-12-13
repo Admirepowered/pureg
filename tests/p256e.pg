@@ -1,0 +1,17 @@
+import net.p256
+import net.bytes
+fn void main(){
+	var a = bytes.unhex("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433")
+	var b = bytes.unhex("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534")
+	var pa = p256.pubkey(a)
+	var pb = p256.pubkey(b)
+	var s1 = p256.ecdh(a, pb)
+	var s2 = p256.ecdh(b, pa)
+	os.print("A(pubB) = ")
+	os.print(bytes.hex(s1, 0, 32))
+	os.print("\nB(pubA) = ")
+	os.print(bytes.hex(s2, 0, 32))
+	os.print("\n一致: ")
+	if bytes.hex(s1,0,32) == bytes.hex(s2,0,32) { os.print("OK") } else { os.print("FAIL") }
+	os.print("\n")
+}

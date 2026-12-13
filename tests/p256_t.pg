@@ -1,0 +1,18 @@
+import net.p256
+import net.bytes
+fn void one(string h, string want){
+	var k = bytes.unhex(h)
+	os.print(h)
+	os.print("\n  长度 ")
+	os.printInt(k.len())
+	os.print("  ")
+	var got = bytes.hex(p256.pubkey(k), 0, 65)
+	if got == want { os.print("OK") } else { os.print("FAIL\n  实际 " + got + "\n  期望 " + want) }
+	os.print("\n")
+}
+fn void main(){
+	one("0000000000000000000000000000000000000000000000001234567890abcdef",
+		"049fad84aeae08bbef7f010014d82cef6a09de2b0cf871b5ce0c4f1d13a59a593407cb45769f1070e2c2470fe5b1bfe63133c0b0cdc64ea4bf3791a8ec2a07fd4f")
+	one("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433",
+		"04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3")
+}

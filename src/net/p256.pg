@@ -1,0 +1,619 @@
+// ===================================================================
+// p256 —— NIST P-256 (secp256r1) ECDH
+//
+// 只实现 ECDH 需要的部分：标量乘 + 共享密钥（x 坐标）。
+//
+// 域表示：8 个 32 位 limb（limb[0] 最低）。
+//   p = 2^256 - 2^224 + 2^192 + 2^96 - 1
+//   约减利用 2^256 ≡ 2^224 - 2^192 - 2^96 + 1 (mod p)，
+//   指数都是 32 的倍数，所以是「整字移位」，实现简单。
+//
+// 乘法：8x8 字乘出 16 字，再按上式折回。
+//   每个中间量 a[i]*b[j] + acc + carry ≤ 2^64 - 1，作为无符号 64 位
+//   不会溢出（PureG 的 int 是 64 位，加减乘按位模式回绕，
+//   用 >>> 与掩码取字即可）。
+//
+// 点运算：Jacobian 坐标，最后一次性求逆转仿射。
+// ===================================================================
+import bytes
+
+var W: int = 0xFFFFFFFF          // 32 位掩码
+var P_A: int = -3                 // 曲线参数 a
+
+// p 的 8 个 32 位 limb
+var P: int[:] = [
+	0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000,
+	0x00000000, 0x00000000, 0x00000001, 0xFFFFFFFF
+]
+
+fn void make8(int[:] a){
+	var i = 0
+	while i < 8 { a.push(0)  i = i + 1 }
+}
+
+fn void make16(int[:] a){
+	var i = 0
+	while i < 16 { a.push(0)  i = i + 1 }
+}
+
+fn int[:] clone8(int[:] a){
+	var r: int[:] = []
+	make8(r)
+	var i = 0
+	while i < 8 { r[i] = a[i]  i = i + 1 }
+	return r
+}
+
+fn void copy8(int[:] dst, int[:] src){
+	var i = 0
+	while i < 8 { dst[i] = src[i]  i = i + 1 }
+}
+
+// ===================================================================
+// 域运算（8 个 32 位 limb，值 < p）
+// ===================================================================
+
+// out = a + b，然后条件减 p
+// out = a + b mod p
+//
+// a, b < p < 2^256，所以 a+b < 2^257，用 9 个 limb 装中间结果。
+// 不能直接「溢出就减 p」：溢出时丢掉的是 2^256，而 2^256 mod p ≠ 0。
+// 用 9 limb 保存完整和，再条件减一次 p（a+b < 2p，减一次就够）。
+public fn void f_add(int[:] a, int[:] b, int[:] out){
+	var r: int[:] = []
+	var i = 0
+	while i < 9 { r.push(0)  i = i + 1 }
+	var c = 0
+	i = 0
+	while i < 9 {
+		var av = 0
+		var bv = 0
+		if i < 8 { av = a[i]  bv = b[i] }
+		var t = av + bv + c
+		r[i] = t & W
+		c = (t >>> 32) & W
+		i = i + 1
+	}
+	// r < 2p，减一次 p 即可
+	if ge9(r) { sub9(r) }
+	i = 0
+	while i < 8 { out[i] = r[i]  i = i + 1 }
+}
+
+// out = a - b，借位加 p
+public fn void f_sub(int[:] a, int[:] b, int[:] out){
+	var br = 0
+	var i = 0
+	while i < 8 {
+		var t = a[i] - b[i] - br
+		if t < 0 {
+			t = t + 0x100000000
+			br = 1
+		} else {
+			br = 0
+		}
+		out[i] = t & W
+		i = i + 1
+	}
+	if br > 0 { add_p(out) }
+}
+
+fn void add_p(int[:] a){
+	var c = 0
+	var i = 0
+	while i < 8 {
+		var t = a[i] + P[i] + c
+		a[i] = t & W
+		c = (t >>> 32) & W
+		i = i + 1
+	}
+}
+fn void sub_p(int[:] a){
+	var br = 0
+	var i = 0
+	while i < 8 {
+		var t = a[i] - P[i] - br
+		if t < 0 {
+			t = t + 0x100000000
+			br = 1
+		} else {
+			br = 0
+		}
+		a[i] = t & W
+		i = i + 1
+	}
+}
+
+// a >= p ?
+fn bool ge_pc(int[:] a){
+	var i = 7
+	while i >= 0 {
+		if a[i] > P[i] { return true }
+		if a[i] < P[i] { return false }
+		i = i - 1
+	}
+	return true
+}
+
+// 16 字（512 位）-> 8 字（mod p）
+//
+// 用逐位长除法：从高到低把 512 位一位位移进余数，
+// 每次移完若余数 >= p 就减一次。
+// 比 NIST 的特殊形式约减慢，但实现简单、不会算错。
+// 余数用 9 个 32 位 limb（288 位），保证 r*2+1 不溢出。
+fn void reduce16(int[:] c, int[:] out){
+	var r: int[:] = []
+	var i = 0
+	while i < 9 { r.push(0)  i = i + 1 }
+
+	var bit = 511
+	while bit >= 0 {
+		// 取 c 的第 bit 位
+		var wi = bit >>> 5
+		var bv = (c[wi] >>> (bit & 31)) & 1
+		// r = (r << 1) | bv
+		var carry = bv
+		i = 0
+		while i < 9 {
+			var t = (r[i] << 1) | carry
+			carry = (t >>> 32) & W
+			r[i] = t & W
+			i = i + 1
+		}
+		// r >= p ? 减
+		if ge9(r) { sub9(r) }
+		bit = bit - 1
+	}
+
+	i = 0
+	while i < 8 { out[i] = r[i]  i = i + 1 }
+}
+
+// 9 limb 比较 r >= p
+fn bool ge9(int[:] r){
+	// r[8] 若 > 0 一定 >= p
+	if r[8] > 0 { return true }
+	var i = 7
+	while i >= 0 {
+		if r[i] > P[i] { return true }
+		if r[i] < P[i] { return false }
+		i = i - 1
+	}
+	return true
+}
+
+fn void sub9(int[:] r){
+	var br = 0
+	var i = 0
+	while i < 9 {
+		var pv = 0
+		if i < 8 { pv = P[i] }
+		var t = r[i] - pv - br
+		if t < 0 {
+			t = t + 0x100000000
+			br = 1
+		} else {
+			br = 0
+		}
+		r[i] = t & W
+		i = i + 1
+	}
+}
+
+// out = a * b mod p
+// out = a * b mod p
+public fn void f_mul(int[:] a, int[:] b, int[:] out){
+	var c: int[:] = []
+	var i = 0
+	while i < 17 { c.push(0)  i = i + 1 }
+	i = 0
+	while i < 8 {
+		var carry = 0
+		var j = 0
+		while j < 8 {
+			var t = c[i + j] + (a[i] * b[j]) + carry
+			c[i + j] = t & W
+			carry = (t >>> 32) & W
+			j = j + 1
+		}
+		// 把本行进位加到 c[i+8] 并向上传播（不能只加不传，会丢位）
+		var k = i + 8
+		var add = carry
+		while add > 0 && k < 17 {
+			var t2 = c[k] + add
+			c[k] = t2 & W
+			add = (t2 >>> 32) & W
+			k = k + 1
+		}
+		i = i + 1
+	}
+	reduce16(c, out)
+}
+
+// out = a^e mod p（e 是 8 字大端？这里用字节数组，小端位序）
+fn void f_pow(int[:] a, int[:] e8, int[:] out){
+	var r: int[:] = []
+	make8(r)
+	r[0] = 1
+	var base: int[:] = []
+	make8(base)
+	copy8(base, a)
+	var bitpos = 255
+	while bitpos >= 0 {
+		var bi = bitpos >>> 3
+		var bv = (e8[bi] >>> (bitpos & 7)) & 1
+		// r = r^2
+		var t: int[:] = []
+		make8(t)
+		f_mul(r, r, t)
+		copy8(r, t)
+		if bv == 1 {
+			var t2: int[:] = []
+			make8(t2)
+			f_mul(r, base, t2)
+			copy8(r, t2)
+		}
+		bitpos = bitpos - 1
+	}
+	copy8(out, r)
+}
+
+// p - 2（求逆指数），小端字节
+var INV_EXP: int[:] = []
+
+fn void build_inv_exp(){
+	if INV_EXP.len() == 32 { return }
+	// p-2 = 2^256 - 2^224 + 2^192 + 2^96 - 3
+	// 直接写死(Z 顺序小端)
+	var e: int[:] = [
+		0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000,
+		0x00000000, 0x00000000, 0x00000001, 0xFFFFFFFF
+	]
+	var i = 0
+	while i < 8 {
+		INV_EXP.push(e[i] & 0xFF)
+		INV_EXP.push((e[i] >>> 8) & 0xFF)
+		INV_EXP.push((e[i] >>> 16) & 0xFF)
+		INV_EXP.push((e[i] >>> 24) & 0xFF)
+		i = i + 1
+	}
+}
+
+public fn void f_inv(int[:] a, int[:] out){
+	build_inv_exp()
+	f_pow(a, INV_EXP, out)
+}
+
+// ===================================================================
+// 点运算（Jacobian）
+//   (X, Y, Z) 表示仿射 (X/Z^2, Y/Z^3)
+// ===================================================================
+var BX: int[:] = []
+var BY: int[:] = []
+
+fn void build_base(){
+	if BX.len() == 8 { return }
+	// 基点 G 的 x, y（P-256 标准值，小端 32 位 limb）
+	var gx: int[:] = [
+		0xD898C296, 0xF4A13945, 0x2DEB33A0, 0x77037D81,
+		0x63A440F2, 0xF8BCE6E5, 0xE12C4247, 0x6B17D1F2
+	]
+	var gy: int[:] = [
+		0x37BF51F5, 0xCBB64068, 0x6B315ECE, 0x2BCE3357,
+		0x7C0F9E16, 0x8EE7EB4A, 0xFE1A7F9B, 0x4FE342E2
+	]
+	var i = 0
+	while i < 8 { BX.push(gx[i])  BY.push(gy[i])  i = i + 1 }
+}
+
+// Jacobian 倍点（Guide to ECC, Algorithm 3.21，a = -3）
+//   XX = X1^2
+//   YY = Y1^2
+//   YYYY = YY^2
+//   ZZ = Z1^2
+//   S = 2*((X1+YY)^2 - XX - YYYY)
+//   M = 3*XX + a*ZZ^2 = 3*XX - 3*ZZ^2      ← a = -3 时必须带上 -3*Z^4
+//   T = M^2 - 2*S
+//   X3 = T
+//   Y3 = M*(S-T) - 8*YYYY
+//   Z3 = (Y1+Z1)^2 - YY - ZZ
+fn void jdouble(int[:] X, int[:] Y, int[:] Z, int[:] oX, int[:] oY, int[:] oZ){
+	var XX: int[:] = []  var YY: int[:] = []  var YYYY: int[:] = []
+	var ZZ: int[:] = []  var ZZZZ: int[:] = []
+	var S: int[:] = []   var M: int[:] = []   var T: int[:] = []
+	make8(XX) make8(YY) make8(YYYY) make8(ZZ) make8(ZZZZ)
+	make8(S) make8(M) make8(T)
+	var t: int[:] = []
+	make8(t)
+
+	f_mul(X, X, XX)
+	f_mul(Y, Y, YY)
+	f_mul(YY, YY, YYYY)
+	f_mul(Z, Z, ZZ)
+	f_mul(ZZ, ZZ, ZZZZ)
+
+	// S = 2*((X+YY)^2 - XX - YYYY)
+	f_add(X, YY, t)
+	f_mul(t, t, S)
+	f_sub(S, XX, S)
+	f_sub(S, YYYY, S)
+	f_add(S, S, S)
+
+	// M = 3*XX - 3*ZZZZ
+	f_add(XX, XX, M)
+	f_add(M, XX, M)
+	f_add(ZZZZ, ZZZZ, t)
+	f_add(t, ZZZZ, t)          // 3*ZZZZ
+	f_sub(M, t, M)
+
+	// T = M^2 - 2*S
+	f_mul(M, M, T)
+	f_add(S, S, t)
+	f_sub(T, t, oX)
+
+	// Y3 = M*(S-T) - 8*YYYY
+	f_sub(S, oX, t)
+	f_mul(M, t, oY)
+	var y2: int[:] = []  var y4: int[:] = []  var y8: int[:] = []
+	make8(y2) make8(y4) make8(y8)
+	f_add(YYYY, YYYY, y2)
+	f_add(y2, y2, y4)
+	f_add(y4, y4, y8)
+	f_sub(oY, y8, oY)
+
+	// Z3 = (Y+Z)^2 - YY - ZZ
+	f_add(Y, Z, t)
+	f_mul(t, t, oZ)
+	f_sub(oZ, YY, oZ)
+	f_sub(oZ, ZZ, oZ)
+}
+
+// Jacobian 加点（add-2007-bl）
+//   Z1Z1 = Z1^2 ; Z2Z2 = Z2^2
+//   U1 = X1*Z2Z2 ; U2 = X2*Z1Z1
+//   S1 = Y1*Z2*Z2Z2 ; S2 = Y2*Z1*Z1Z1
+//   H = U2-U1 ; I = (2H)^2 ; J = H*I ; r = 2*(S2-S1) ; V = U1*I
+//   X3 = r^2 - J - 2V
+//   Y3 = r*(V-X3) - 2*S1*J
+//   Z3 = ((Z1+Z2)^2 - Z1Z1 - Z2Z2)*H
+fn void jadd(int[:] X1, int[:] Y1, int[:] Z1, int[:] X2, int[:] Y2, int[:] Z2,
+             int[:] oX, int[:] oY, int[:] oZ){
+	var Z1Z1: int[:] = []  var Z2Z2: int[:] = []
+	var U1: int[:] = []    var U2: int[:] = []
+	var S1: int[:] = []    var S2: int[:] = []
+	var H: int[:] = []     var I: int[:] = []   var J: int[:] = []
+	var r: int[:] = []     var V: int[:] = []
+	make8(Z1Z1) make8(Z2Z2) make8(U1) make8(U2) make8(S1) make8(S2)
+	make8(H) make8(I) make8(J) make8(r) make8(V)
+	var t: int[:] = []
+	make8(t)
+
+	f_mul(Z1, Z1, Z1Z1)
+	f_mul(Z2, Z2, Z2Z2)
+	f_mul(X1, Z2Z2, U1)
+	f_mul(X2, Z1Z1, U2)
+	f_mul(Y1, Z2, S1)
+	f_mul(S1, Z2Z2, S1)
+	f_mul(Y2, Z1, S2)
+	f_mul(S2, Z1Z1, S2)
+
+	f_sub(U2, U1, H)
+	f_sub(S2, S1, r)
+
+	// 同一点：走倍点
+	if is_zero(H) {
+		if is_zero(r) {
+			jdouble(X1, Y1, Z1, oX, oY, oZ)
+			return
+		}
+		// 互逆：无穷远（Z=0）
+		oX[0] = 0  oY[0] = 1  oZ[0] = 0
+		return
+	}
+
+	// I = (2H)^2
+	f_add(H, H, t)
+	f_mul(t, t, I)
+	// J = H*I
+	f_mul(H, I, J)
+	// r = 2*(S2-S1)
+	f_add(r, r, r)
+	// V = U1*I
+	f_mul(U1, I, V)
+
+	// X3 = r^2 - J - 2V
+	f_mul(r, r, oX)
+	f_sub(oX, J, oX)
+	f_add(V, V, t)
+	f_sub(oX, t, oX)
+
+	// Y3 = r*(V-X3) - 2*S1*J
+	f_sub(V, oX, t)
+	f_mul(r, t, oY)
+	f_mul(S1, J, t)
+	f_add(t, t, t)
+	f_sub(oY, t, oY)
+
+	// Z3 = ((Z1+Z2)^2 - Z1Z1 - Z2Z2)*H
+	f_add(Z1, Z2, t)
+	f_mul(t, t, oZ)
+	f_sub(oZ, Z1Z1, oZ)
+	f_sub(oZ, Z2Z2, oZ)
+	f_mul(oZ, H, oZ)
+}
+
+fn bool is_zero(int[:] a){
+	var i = 0
+	while i < 8 {
+		if a[i] != 0 { return false }
+		i = i + 1
+	}
+	return true
+}
+
+// 模幂以外的通用标量乘：k * G（k 是 32 字节小端）
+// 返回仿射 (x, y)
+public fn void scalar_mul_base(int[:] k, int[:] ox, int[:] oy){
+	build_base()
+	// 累加器：无穷远
+	var accX: int[:] = []  var accY: int[:] = []  var accZ: int[:] = []
+	make8(accX) make8(accY) make8(accZ)
+	accY[0] = 1
+	accZ[0] = 0
+	var has = false
+
+	// 基点的 Jacobian 表示
+	var gX: int[:] = []  var gY: int[:] = []  var gZ: int[:] = []
+	make8(gX) make8(gY) make8(gZ)
+	copy8(gX, BX)
+	copy8(gY, BY)
+	gZ[0] = 1
+
+	var bit = 255
+	while bit >= 0 {
+		// acc = acc*2
+		if has {
+			var nX: int[:] = []  var nY: int[:] = []  var nZ: int[:] = []
+			make8(nX) make8(nY) make8(nZ)
+			jdouble(accX, accY, accZ, nX, nY, nZ)
+			copy8(accX, nX)  copy8(accY, nY)  copy8(accZ, nZ)
+		}
+		// P-256 的私钥按大端字节给出：bit 255 是 k[0] 的最高位
+		var bi = 31 - (bit >>> 3)
+		var bv = (k[bi] >>> (bit & 7)) & 1
+		if bv == 1 {
+			if !has {
+				copy8(accX, gX)  copy8(accY, gY)  copy8(accZ, gZ)
+				has = true
+			} else {
+				var nX: int[:] = []  var nY: int[:] = []  var nZ: int[:] = []
+				make8(nX) make8(nY) make8(nZ)
+				jadd(accX, accY, accZ, gX, gY, gZ, nX, nY, nZ)
+				copy8(accX, nX)  copy8(accY, nY)  copy8(accZ, nZ)
+			}
+		}
+		bit = bit - 1
+	}
+
+	// 转仿射：x = X/Z^2, y = Y/Z^3
+	var zi: int[:] = []
+	make8(zi)
+	f_inv(accZ, zi)
+	var zi2: int[:] = []
+	make8(zi2)
+	f_mul(zi, zi, zi2)
+	f_mul(accX, zi2, ox)
+	var zi3: int[:] = []
+	make8(zi3)
+	f_mul(zi2, zi, zi3)
+	f_mul(accY, zi3, oy)
+}
+
+// ===================================================================
+// 字节 <-> limb（大端 32 字节，P-256 用大端）
+// ===================================================================
+public fn void from_bytes(int[:] b, int[:] out){
+	var i = 0
+	while i < 8 { out[i] = 0  i = i + 1 }
+	// b 是大端 32 字节
+	i = 0
+	while i < 32 {
+		var word = 7 - (i >>> 2)
+		var sh = (3 - (i & 3)) * 8
+		out[word] = out[word] | (b[i] << sh)
+		i = i + 1
+	}
+}
+
+public fn void to_bytes(int[:] a, int[:] out){
+	var i = 0
+	while i < 32 {
+		var word = 7 - (i >>> 2)
+		var sh = (3 - (i & 3)) * 8
+		out.push((a[word] >>> sh) & 0xFF)
+		i = i + 1
+	}
+}
+
+// ===================================================================
+// ECDH：priv(32 字节大端) × peer_pub(未压缩 65 字节) -> 共享 x(32 字节)
+// ===================================================================
+public fn int[:] ecdh(int[:] priv, int[:] peer){
+	if peer.len() != 65 { return bytes.new_bytes(0) }
+	if peer[0] != 4 { return bytes.new_bytes(0) }
+
+	var px: int[:] = []  var py: int[:] = []
+	make8(px) make8(py)
+	from_bytes(bytes.slice(peer, 1, 32), px)
+	from_bytes(bytes.slice(peer, 33, 32), py)
+
+	// 标量乘：priv * peer
+	var k = bytes.new_bytes(0)
+	bytes.push_bytes(k, priv, 0, 32)
+
+	// 用 Jacobian 累加
+	var accX: int[:] = []  var accY: int[:] = []  var accZ: int[:] = []
+	make8(accX) make8(accY) make8(accZ)
+	accY[0] = 1
+	var has = false
+
+	var qX: int[:] = []  var qY: int[:] = []  var qZ: int[:] = []
+	make8(qX) make8(qY) make8(qZ)
+	copy8(qX, px)
+	copy8(qY, py)
+	qZ[0] = 1
+
+	var bit = 255
+	while bit >= 0 {
+		if has {
+			var nX: int[:] = []  var nY: int[:] = []  var nZ: int[:] = []
+			make8(nX) make8(nY) make8(nZ)
+			jdouble(accX, accY, accZ, nX, nY, nZ)
+			copy8(accX, nX)  copy8(accY, nY)  copy8(accZ, nZ)
+		}
+		var bi = 31 - (bit >>> 3)
+		var bv = (k[bi] >>> (bit & 7)) & 1
+		if bv == 1 {
+			if !has {
+				copy8(accX, qX)  copy8(accY, qY)  copy8(accZ, qZ)
+				has = true
+			} else {
+				var nX: int[:] = []  var nY: int[:] = []  var nZ: int[:] = []
+				make8(nX) make8(nY) make8(nZ)
+				jadd(accX, accY, accZ, qX, qY, qZ, nX, nY, nZ)
+				copy8(accX, nX)  copy8(accY, nY)  copy8(accZ, nZ)
+			}
+		}
+		bit = bit - 1
+	}
+
+	var zi: int[:] = []
+	make8(zi)
+	f_inv(accZ, zi)
+	var zi2: int[:] = []
+	make8(zi2)
+	f_mul(zi, zi, zi2)
+	var ax: int[:] = []
+	make8(ax)
+	f_mul(accX, zi2, ax)
+
+	var out: int[:] = []
+	to_bytes(ax, out)
+	return out
+}
+
+// 由私钥算公钥（未压缩 65 字节）
+public fn int[:] pubkey(int[:] priv){
+	var x: int[:] = []  var y: int[:] = []
+	make8(x) make8(y)
+	scalar_mul_base(priv, x, y)
+	var out: int[:] = []
+	out.push(4)
+	var xb: int[:] = []
+	to_bytes(x, xb)
+	bytes.push_bytes(out, xb, 0, 32)
+	var yb: int[:] = []
+	to_bytes(y, yb)
+	bytes.push_bytes(out, yb, 0, 32)
+	return out
+}
