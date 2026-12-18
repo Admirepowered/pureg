@@ -182,6 +182,7 @@ foreach ($t in @('x86', 'x64')) {
 Write-Host ""
 Write-Host "== 自举 fixpoint ==" -ForegroundColor Cyan
 
+$script:conv = @{}
 foreach ($t in @('x86', 'x64')) {
     $exe = if ($t -eq 'x86') { $x86 } else { $x64 }
 
@@ -210,6 +211,7 @@ foreach ($t in @('x86', 'x64')) {
         if ($hp -eq $hc) {
             Write-Host "  第 $round 轮收敛" -ForegroundColor Green
             $converged = $true
+            $script:conv[$t] = $cur
             break
         }
 
@@ -221,6 +223,11 @@ foreach ($t in @('x86', 'x64')) {
         Add-Failure "$t 自举 8 轮仍未收敛"
     }
 }
+
+# 收敛出来的编译器才是「当前源码」的编译器：后面的功能检查都用它，
+# 不要用下载的旧 Release 二进制（旧版本可能还不认识新语法）。
+if ($script:conv.ContainsKey('x64')) { $x64 = $script:conv['x64'] }
+if ($script:conv.ContainsKey('x86')) { $x86 = $script:conv['x86'] }
 
 # --------------------------------------------------------------------
 # 4. 生成的 PE 可执行
@@ -251,6 +258,30 @@ foreach ($t in @('x86', 'x64')) {
         Add-Failure "$t 生成的 PE 输出不符（期望 9,123,7，实际 '$got'）"
     } else {
         Write-Host "    OK" -ForegroundColor Green
+    }
+}
+
+# --------------------------------------------------------------------
+# 4.5 内联汇编 asm{}
+# --------------------------------------------------------------------
+Write-Host ""
+Write-Host "== 内联汇编 asm{} ==" -ForegroundColor Cyan
+
+$asmExe = Join-Path $work "asm-x64.exe"
+Remove-Item $asmExe -Force -ErrorAction SilentlyContinue
+$ra1 = Invoke-Captured -FilePath $x64 `
+         -Arguments @('--target=x64', '-I', 'src', '-o', $asmExe, 'tests/asm_t.pg') `
+         -Tag 'asm-build'
+if (-not (Test-Path $asmExe)) {
+    Add-Failure "asm_t 编译失败 (exit=$($ra1.ExitCode))"
+} else {
+    $ra2 = Invoke-Captured -FilePath $asmExe -Arguments @() -Tag 'asm-run'
+    Write-Host "  exit=$($ra2.ExitCode)"
+    if ($ra2.Stdout) { Write-Host "  $($ra2.Stdout.Trim())" }
+    if ($ra2.ExitCode -eq 0 -and ($ra2.Stdout -match 'before') -and ($ra2.Stdout -match 'after')) {
+        Write-Host "  OK" -ForegroundColor Green
+    } else {
+        Add-Failure "asm_t 输出不符"
     }
 }
 

@@ -83,11 +83,15 @@ if [ "$converged" != "1" ]; then
   exit 1
 fi
 echo "  fixpoint OK"
+# 收敛出来的编译器才是「当前源码」的编译器：后面的功能检查都用它，
+# 不要用下载的旧 Release 二进制（旧版本可能还不认识某些新语法）。
+NEW_BIN="$cur"
+echo "  用收敛后的编译器: $NEW_BIN ($(sha256sum < "$NEW_BIN" | cut -d' ' -f1))"
 
 # ---------- 2. 生成的 ELF 可执行 ----------
 echo
 echo "== 生成的 ELF 可执行 =="
-"$BIN_ABS" --target=linux -I src -o "$WORK/hello.elf" tests/lpi.pg
+"$NEW_BIN" --target=linux -I src -o "$WORK/hello.elf" tests/lpi.pg
 chmod +x "$WORK/hello.elf"
 GOT=$("$WORK/hello.elf" | tr '\n' ',' | sed 's/,$//')
 WANT='9,123,7'
@@ -101,7 +105,7 @@ echo "  OK"
 # ---------- 2.5 .pgs 汇编器 ----------
 echo
 echo "== .pgs 汇编器 =="
-"$BIN_ABS" --target=linux -I src -o "$WORK/pasm_t.elf" tests/pasm_t.pg
+"$NEW_BIN" --target=linux -I src -o "$WORK/pasm_t.elf" tests/pasm_t.pg
 chmod +x "$WORK/pasm_t.elf"
 POUT=$("$WORK/pasm_t.elf" || true)
 echo "  $POUT"
@@ -109,7 +113,7 @@ if ! echo "$POUT" | grep -q 'fails=0'; then
   echo "::error::pasm 自检失败"
   exit 1
 fi
-"$BIN_ABS" src/plat/none/boot-none.pgs --base=0x101000 -o "$WORK/boot.bin"
+"$NEW_BIN" src/plat/none/boot-none.pgs --base=0x101000 -o "$WORK/boot.bin"
 BSZ=$(stat -c%s "$WORK/boot.bin")
 echo "  boot-none.pgs -> $BSZ 字节"
 if [ "$BSZ" -lt 200 ]; then
@@ -121,7 +125,7 @@ echo "  OK"
 # ---------- 2.6 内联汇编 asm{} ----------
 echo
 echo "== 内联汇编 asm{} =="
-"$BIN_ABS" --target=linux -I src -o "$WORK/asm_t.elf" tests/asm_t.pg
+"$NEW_BIN" --target=linux -I src -o "$WORK/asm_t.elf" tests/asm_t.pg
 chmod +x "$WORK/asm_t.elf"
 AOUT=$("$WORK/asm_t.elf" || true)
 echo "$AOUT" | sed 's/^/  /'
@@ -134,7 +138,7 @@ echo "  OK"
 # ---------- 3. 网络 ----------
 echo
 echo "== 网络 http://baidu.com =="
-"$BIN_ABS" --target=linux -I src -o "$WORK/http.elf" tests/h4.pg
+"$NEW_BIN" --target=linux -I src -o "$WORK/http.elf" tests/h4.pg
 chmod +x "$WORK/http.elf"
 OUT=$(timeout 30 "$WORK/http.elf" 2>&1 || true)
 echo "$OUT" | head -8 | sed 's/^/  /'
