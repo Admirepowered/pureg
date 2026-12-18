@@ -18,7 +18,8 @@
 
 import arch.asm
 import arch.elf
-import plat.none.boot
+import arch.pasm
+import plat.none.bootsrc
 
 // 裸机模式（--target=none）：入口不读栈上的 argc/argv，ELF 用 PVH 引导。
 var LBARE: bool = false
@@ -2192,7 +2193,14 @@ fn int build_common(string entry, string out_path){
 	}
 
 	if LBARE {
-		var out = elf.elf_build_none(img, boot.boot_code(), boot.BOOT_VADDR, boot.BOOT_ENTRY,
+		// 用 PureG 自己的汇编器（pasm）汇编 boot-none.pgs，
+		// 不再依赖外部 as/ld，也不再依赖内嵌的字节数组。
+		var bc = pasm.assemble(bootsrc.boot_asm(), bootsrc.BOOT_VADDR, 32)
+		if pasm.last_error().len() > 0 {
+			os.eprint("pasm: " + pasm.last_error())
+			os.exit(1)
+		}
+		var out = elf.elf_build_none(img, bc, bootsrc.BOOT_VADDR, bootsrc.BOOT_ENTRY,
 			elf.ELF_BASE + img.entry_rva)
 		os.writeBytes(out_path, out)
 		return out.len()

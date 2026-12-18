@@ -21,16 +21,19 @@
 
 import core.emit
 import plat.linux.emit_linux
+import arch.pasm
 
 fn void usage(){
 	os.eprint("pg <-> PureG compiler (x86-32, no external toolchain)")
 	os.eprint("usage: pg [options] [source]")
-	os.eprint("  source   省略时在当前目录查找 main.pg；也可传目录")
+	os.eprint("  source   省略时在当前目录查找 main.pg；也可传目录；或 .pgs 汇编文件")
 	os.eprint("  -o NAME  输出文件名（默认同名 .exe）")
 	os.eprint("  -I DIR   追加 import 搜索目录")
 	os.eprint("  --target=x86|x64   PE32 / PE32+")
 	os.eprint("  --target=linux     ELF64 (Linux x86-64)")
 	os.eprint("  --target=none      裸机 ELF64（PVH 引导，串口输出，QEMU 可跑）")
+	os.eprint("  --base=ADDR       .pgs 汇编时的代码基址（默认 0）")
+	os.eprint("  --bits=32|64      .pgs 汇编默认宽度（默认 32，可用 .bits 覆盖）")
 	os.eprint("  -h       显示帮助")
 	os.exit(1)
 }
@@ -38,6 +41,46 @@ fn void usage(){
 fn bool ends_with(string s, string suf){
 	if s.len() < suf.len() { return false }
 	return s.sub(s.len() - suf.len(), s.len()) == suf
+}
+
+fn bool starts_with(string s, string p){
+	if s.len() < p.len() { return false }
+	return s.sub(0, p.len()) == p
+}
+
+// 解析 --base= / --bits= 的数字（十进制或 0x）
+fn int parse_num_arg(string s){
+	if s.len() > 2 && (starts_with(s, "0x") || starts_with(s, "0X")) {
+		var v = 0
+		var i = 2
+		while i < s.len() {
+			var c = s.at(i)
+			var d = 0
+			if c >= 48 && c <= 57 { d = c - 48 }
+			else if c >= 97 && c <= 102 { d = c - 97 + 10 }
+			else if c >= 65 && c <= 70 { d = c - 65 + 10 }
+			else { os.eprint("pg: 非法数字: " + s)  os.exit(1) }
+			v = v * 16 + d
+			i = i + 1
+		}
+		return v
+	}
+	var v2 = 0
+	var j = 0
+	while j < s.len() {
+		var c2 = s.at(j)
+		if c2 < 48 || c2 > 57 { os.eprint("pg: 非法数字: " + s)  os.exit(1) }
+		v2 = v2 * 10 + (c2 - 48)
+		j = j + 1
+	}
+	return v2
+}
+
+fn string default_output_pgs(string entry){
+	if ends_with(entry, ".pgs") {
+		return entry.sub(0, entry.len() - 4) + ".bin"
+	}
+	return entry + ".bin"
 }
 
 // 找到入口源文件：参数是文件则直接用；是目录则找其中的 main.pg
@@ -87,6 +130,8 @@ fn void main(){
 	var mode = self_mode()
 	var want_linux = false
 	var want_none = false
+	var asm_base = 0
+	var asm_bits = 32
 	var i = 1
 	while i < argc {
 		var a = os.arg(i)
@@ -112,6 +157,10 @@ fn void main(){
 		} else if a == "--target=none" || a == "--target=none-elf" {
 			want_none = true
 			want_linux = false
+		} else if starts_with(a, "--base=") {
+			asm_base = parse_num_arg(a.sub(7, a.len()))
+		} else if starts_with(a, "--bits=") {
+			asm_bits = parse_num_arg(a.sub(7, a.len()))
 		} else if a == "-h" || a == "--help" {
 			usage()
 		} else if src.len() == 0 {
@@ -120,6 +169,24 @@ fn void main(){
 			usage()
 		}
 		i = i + 1
+	}
+
+	// .pgs 汇编源：直接汇编成扁平机器码
+	if ends_with(src, ".pgs") {
+		if !os.exists(src) {
+			os.eprint("pg: 找不到汇编源 " + src)
+			os.exit(1)
+		}
+		if out_path.len() == 0 { out_path = default_output_pgs(src) }
+		var text = os.readFile(src)
+		var bc = pasm.assemble(text, asm_base, asm_bits)
+		if pasm.last_error().len() > 0 {
+			os.eprint("pg: " + pasm.last_error())
+			os.exit(1)
+		}
+		os.writeBytes(out_path, bc)
+		os.print("pg: " + src + " -> " + out_path + "  (pgs, " + bc.len().str() + " bytes)")
+		return
 	}
 
 	var entry = resolve_entry(src)

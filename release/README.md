@@ -161,15 +161,13 @@ tests/                        测试用例
 release/                      发布说明与自举脚本
 ```
 
-## 从 C bootstrap 重建（可选）
+## C 引导链
 
-仓库保留了最初的 C 版 bootstrap（`src/boot/pg0.c`），用于在没有任何 PureG
-二进制、也无法下载 Release 时从零重建：
+最初的 C 引导链（`src/boot/pg0.c`、`runtime/pg_runtime.h`）已删除，
+只保留在 git 历史里。现在所有构建都从上一版 Release 的二进制自举：
 
-```bash
-gcc -O2 -std=c99 -I runtime src/boot/pg0.c -o pgc0.exe
-pgc0.exe -o gen1.c main.pg
-gcc -O2 -std=c99 -I runtime gen1.c -o pureg-x86.exe
-```
+    pwsh tools/win/build.ps1 -Boot <上一版编译器>
+    bash tools/linux/build.sh --boot <上一版编译器>
 
-之后即可用 `pureg-x86.exe` 产出的原生二进制接替 C 版，后续全部走自举。
+或者直接跑 CI（release/ci-linux.sh / release/ci-windows.ps1）——
+它们从 Release 下载引导二进制并循环到 fixpoint。

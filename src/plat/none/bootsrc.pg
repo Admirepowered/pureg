@@ -1,0 +1,14 @@
+// ===================================================================
+// plat/none/bootsrc.pg —— 内嵌的引导代码源码（自动生成，勿手改）
+//
+// 来源：src/plat/none/boot-none.pgs（.pgs 汇编源）
+// 生成：python3 tools/linux/gen-bootsrc.py
+// 由 arch/pasm.pg 在编译 --target=none 时汇编成机器码。
+// ===================================================================
+
+var BOOT_VADDR: int = 0x101000
+var BOOT_ENTRY: int = 0x101000
+
+public fn string boot_asm(){
+	return "; ===================================================================\n; boot-none.pgs —— 裸机目标（--target=none）的引导代码\n;\n; 由 arch/pasm.pg 汇编，加载在 0x101000。32 位保护模式入口：\n;   1. 清页表区 0x110000..0x114000\n;   2. 建 PML4 -> PDPT -> 512 个 2MB 页，恒等映射前 1GB\n;   3. 写 GDT（64 位代码段 0x08 / 数据段 0x10），lgdt\n;   4. 置 CR4.PAE、EFER.LME、CR3、CR0.PG|PE\n;   5. far jmp 到 64 位代码，设段寄存器、栈 0x300000\n;   6. 初始化 COM1（115200 8N1）\n;   7. 从 0x400000 读 8 字节入口地址并跳转\n; ===================================================================\n.bits 32\n_start:\n    cli\n    cld\n    mov esp, 0x300000\n    ; 清零页表区 0x110000..0x114000\n    mov edi, 0x110000\n    xor eax, eax\n    mov ecx, 0x1000\n    rep stosd\n    ; PML4[0] = PDPT | P|RW\n    mov dword [0x110000], 0x111003\n    ; PDPT[0] = PD | P|RW\n    mov dword [0x111000], 0x112003\n    ; PD: 512 个 2MB 页，恒等映射前 1GB\n    mov edi, 0x112000\n    mov eax, 0\n    mov ecx, 512\npage_loop:\n    mov edx, eax\n    or edx, 0x83\n    mov [edi], edx\n    mov dword [edi+4], 0\n    add eax, 0x200000\n    add edi, 8\n    dec ecx\n    jnz page_loop\n    ; GDT @0x113000：0=null，0x08=64 位代码段，0x10=64 位数据段\n    mov dword [0x113000], 0\n    mov dword [0x113004], 0\n    mov dword [0x113008], 0x0000FFFF\n    mov dword [0x11300C], 0x00AF9A00\n    mov dword [0x113010], 0x0000FFFF\n    mov dword [0x113014], 0x00CF9200\n    mov word [0x113800], 0x17\n    mov dword [0x113802], 0x113000\n    lgdt [0x113800]\n    mov eax, cr4\n    or eax, 0x20\n    mov cr4, eax\n    mov ecx, 0xC0000080\n    rdmsr\n    or eax, 0x100\n    wrmsr\n    mov eax, 0x110000\n    mov cr3, eax\n    mov eax, cr0\n    or eax, 0x80000001\n    mov cr0, eax\n    jmp 0x08:long_mode\n\n.bits 64\nlong_mode:\n    mov ax, 0x10\n    mov ds, ax\n    mov es, ax\n    mov ss, ax\n    mov fs, ax\n    mov gs, ax\n    mov esp, 0x300000\n    ; COM1 初始化：115200 8N1\n    mov dx, 0x3F9\n    xor al, al\n    out dx, al\n    mov dx, 0x3FB\n    mov al, 0x80\n    out dx, al\n    mov dx, 0x3F8\n    mov al, 0x01\n    out dx, al\n    mov dx, 0x3F9\n    xor al, al\n    out dx, al\n    mov dx, 0x3FB\n    mov al, 0x03\n    out dx, al\n    mov dx, 0x3FA\n    mov al, 0xC7\n    out dx, al\n    mov dx, 0x3FC\n    mov al, 0x0B\n    out dx, al\n    ; 程序段头 8 字节是真实入口地址\n    mov rax, 0x400000\n    mov rax, [rax]\n    jmp rax\n"
+}

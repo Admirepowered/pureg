@@ -1,166 +1,103 @@
 #!/usr/bin/env bash
 #
-# 从源码构建三个平台的发布二进制，并验证自举 fixpoint。
+# 从源码自举构建三个平台的发布二进制，并验证 fixpoint。
+#
+# 不再有 C 引导链：引导编译器来自已有产物或 GitHub Release。
 #
 # 用法：
 #   ./release/build-release.sh              # 输出到 dist/
 #   OUT=out ./release/build-release.sh      # 自定义输出目录
+#   BOOT=path/to/pureg-linux.elf ./release/build-release.sh
 #
-# 前置：
-#   - gcc
-#   - 一个可用的 C bootstrap 起点：
-#       Windows：build/pg2.exe（由 build.ps1 产出）
-#       Linux  ：脚本会用 src/boot/pg0.c 现场重建（见下）
+# 引导编译器来源（按顺序）：
+#   1. 环境变量 BOOT
+#   2. build/pg-linux.elf
+#   3. 从 Release 下载（RELEASE_TAG，默认 v0.1.6）
 #
 # 流程：
-#   1. 准备 boot（完整自举编译器的本机可执行）
-#      - 若 build/pg2 或 build/pg2.exe 已存在，直接用
-#      - 否则从 src/boot/pg0.c 起，经 pgc.pg → main.pg 走完 C bootstrap
-#   2. boot 自举一轮得到第二代（C bootstrap 产物是第一代，
-#      x64 / linux 的尺寸与纯自举产物有差异）
-#   3. 第二代产三端发布二进制
-#   4. linux 端做 fixpoint 验证
-#   5. 输出 SHA256SUMS
+#   1. 引导编译器自举到 fixpoint（linux 目标，连续两代哈希相同）
+#   2. 用收敛后的编译器产出三端二进制
+#   3. 输出 SHA256SUMS
 
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 OUT="${OUT:-dist}"
+TAG="${RELEASE_TAG:-v0.1.6}"
+REPO="${GITHUB_REPOSITORY:-Admirepowered/pureg}"
 mkdir -p "$OUT" build
 
 # --------------------------------------------------------------------
-# 1. 准备 boot
+# 1. 找引导编译器
 # --------------------------------------------------------------------
-echo "== 准备 bootstrap 编译器 =="
-
-# 找到本机能真正执行的 pg2。
-# 注意：不能只靠「能跑 -h」判断 —— PE 文件在 Linux 上 exec 失败，
-# 但 shell 返回的退出码可能被误读。这里用文件格式判断。
-BOOT=""
-HOST_OS="$(uname -s)"
-for cand in build/pg2 build/pg2.exe; do
-    [ -f "$cand" ] || continue
-
-    if command -v file >/dev/null 2>&1; then
-        fmt="$(file -b "$cand" 2>/dev/null || echo unknown)"
-    else
-        fmt="unknown"
-    fi
-
-    case "$HOST_OS" in
-        MINGW*|MSYS*|CYGWIN*)
-            # Windows：要 PE
-            case "$fmt" in
-                *PE32*) BOOT="$cand"; break ;;
-                unknown) BOOT="$cand"; break ;;
-            esac
-            ;;
-        *)
-            # Linux：要 ELF
-            case "$fmt" in
-                *ELF*) BOOT="$cand"; break ;;
-            esac
-            ;;
-    esac
-done
-
+BOOT="${BOOT:-}"
+if [ -z "$BOOT" ] && [ -f build/pg-linux.elf ]; then
+    BOOT=build/pg-linux.elf
+fi
 if [ -z "$BOOT" ]; then
-    echo "  未找到可用的 pg2，从 src/boot/pg0.c 重建整条链"
-    if [ ! -f src/boot/pg0.c ]; then
-        echo "::error::缺少 src/boot/pg0.c，无法重建" >&2
-        exit 1
+    echo "== 下载引导编译器 $TAG =="
+    mkdir -p build/boot
+    if [ -x "$(command -v gh || true)" ]; then
+        gh release download "$TAG" --repo "$REPO" --pattern 'pureg-linux.elf' --dir build/boot --clobber
+    else
+        curl -fsSL -o build/boot/pureg-linux.elf \
+            "https://github.com/$REPO/releases/download/$TAG/pureg-linux.elf"
     fi
-
-    gcc -O2 -std=c99 -I runtime src/boot/pg0.c -o build/pg0
-    ./build/pg0 -o build/pg1.c -I src src/core/pgc.pg
-    gcc -O2 -std=c99 -I runtime build/pg1.c -o build/pg1
-    ./build/pg1 -o build/pg2.c -I src main.pg
-    gcc -O2 -std=c99 -I runtime build/pg2.c -o build/pg2
-    BOOT=build/pg2
+    BOOT=build/boot/pureg-linux.elf
 fi
-echo "  使用 $BOOT"
+[ -f "$BOOT" ] || { echo "找不到引导编译器: $BOOT" >&2; exit 1; }
+chmod +x "$BOOT"
+echo "  引导编译器: $BOOT  $(sha256sum < "$BOOT" | cut -d' ' -f1)"
 
 # --------------------------------------------------------------------
-# 2. 自举一轮，拿到第二代
+# 2. 自举到 fixpoint
 # --------------------------------------------------------------------
 echo
-echo "== 自举收敛 =="
-"$BOOT" --target=x86 -I src -o build/stage1-x86.exe main.pg
-"$BOOT" --target=x64 -I src -o build/stage1-x64.exe main.pg
-"$BOOT" -I src -o build/stage1-linux.elf main_linux.pg
-chmod +x build/stage1-linux.elf
-echo "  stage1 就绪"
-
-# --------------------------------------------------------------------
-# 3. 产三端发布二进制
-# --------------------------------------------------------------------
-# 说明：
-#   stage1-*.exe 是 PE，只有 Windows 能执行。
-#   在 Linux 上无法用它继续自举，所以 Windows 产物只能停在 stage1
-#   （stage1 已是 PureG 自己产的，功能完整）。
-#   在 Windows 上则能再走一代，得到与纯自举一致的产物。
-#
-#   linux 端无论在哪个 host 都能继续用 ELF 自举，所以总能拿到第二代。
-case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) HOST=windows ;;
-    *)                    HOST=linux   ;;
-esac
-echo
-echo "== 生成三端二进制（host=$HOST）=="
-
-if [ "$HOST" = "windows" ]; then
-    ./build/stage1-x86.exe --target=x86 -I src -o "$OUT/pureg-x86.exe" main.pg
-    ./build/stage1-x64.exe --target=x64 -I src -o "$OUT/pureg-x64.exe" main.pg
-else
-    cp build/stage1-x86.exe "$OUT/pureg-x86.exe"
-    cp build/stage1-x64.exe "$OUT/pureg-x64.exe"
-fi
-
-OUT_ABS="$(cd "$OUT" && pwd)"
-./build/stage1-linux.elf -o "$OUT_ABS/pureg-linux.elf" main_linux.pg
-
-for f in pureg-x86.exe pureg-x64.exe pureg-linux.elf; do
-    if [ ! -f "$OUT/$f" ]; then
-        echo "::error::$f 未生成" >&2
-        exit 1
+echo "== 自举到 fixpoint =="
+prev="$BOOT"
+round=1
+converged=0
+while [ "$round" -le 8 ]; do
+    cur="build/rel-gen$round.elf"
+    "$prev" --target=linux -I src -o "$cur" main.pg
+    chmod +x "$cur"
+    hp=$(sha256sum < "$prev" | cut -d' ' -f1)
+    hc=$(sha256sum < "$cur"  | cut -d' ' -f1)
+    echo "  round $round: $(stat -c%s "$prev") -> $(stat -c%s "$cur")  ${hp:0:16} -> ${hc:0:16}"
+    if [ "$hp" = "$hc" ]; then
+        cp "$cur" build/pg-linux.elf
+        chmod +x build/pg-linux.elf
+        converged=1
+        echo "  第 $round 轮收敛"
+        break
     fi
-    printf '  %-20s %8s bytes\n' "$f" "$(stat -c%s "$OUT/$f")"
+    prev="$cur"
+    round=$((round + 1))
 done
+[ "$converged" = "1" ] || { echo "自举 8 轮仍未收敛" >&2; exit 1; }
+
+# --------------------------------------------------------------------
+# 3. 产出三端二进制
+# --------------------------------------------------------------------
+echo
+echo "== 生成三端二进制 =="
+./build/pg-linux.elf --target=linux -I src -o "$OUT/pureg-linux.elf" main.pg
+./build/pg-linux.elf --target=x86   -I src -o "$OUT/pureg-x86.exe"   main.pg
+./build/pg-linux.elf --target=x64   -I src -o "$OUT/pureg-x64.exe"   main.pg
 chmod +x "$OUT/pureg-linux.elf"
 
-# --------------------------------------------------------------------
-# 4. linux 端 fixpoint
-# --------------------------------------------------------------------
-echo
-echo "== linux 端 fixpoint =="
-"$OUT/pureg-linux.elf" -o build/rel-gen1.elf main_linux.pg
-chmod +x build/rel-gen1.elf
-./build/rel-gen1.elf -o build/rel-gen2.elf main_linux.pg
-
-H0=$(sha256sum < "$OUT/pureg-linux.elf" | cut -d' ' -f1)
-H1=$(sha256sum < build/rel-gen1.elf   | cut -d' ' -f1)
-H2=$(sha256sum < build/rel-gen2.elf   | cut -d' ' -f1)
-echo "  release : $H0"
-echo "  gen1    : $H1"
-echo "  gen2    : $H2"
-
-if [ "$H1" != "$H2" ]; then
-    echo "::error::linux fixpoint 失败 (gen1 != gen2)" >&2
-    exit 1
-fi
-if [ "$H0" != "$H1" ]; then
-    echo "::warning::linux release 与 gen1 不同（host 非 Windows 时可能出现，属正常收敛）"
-fi
-echo "  OK"
+for f in pureg-x86.exe pureg-x64.exe pureg-linux.elf; do
+    [ -f "$OUT/$f" ] || { echo "缺少 $OUT/$f" >&2; exit 1; }
+    printf '  %-20s %8s bytes\n' "$f" "$(stat -c%s "$OUT/$f")"
+done
 
 # --------------------------------------------------------------------
-# 5. 校验和
+# 4. 校验和
 # --------------------------------------------------------------------
 echo
 echo "== SHA256 =="
-( cd "$OUT" && sha256sum pureg-x86.exe pureg-x64.exe pureg-linux.elf \
-    | tee SHA256SUMS )
+( cd "$OUT" && sha256sum pureg-x86.exe pureg-x64.exe pureg-linux.elf | tee SHA256SUMS )
 
 echo
 echo "产物目录: $OUT"

@@ -7,14 +7,14 @@
 
 ## 项目是什么
 
-PureG 是一门小型静态类型语言。它有两条独立的编译链：
+PureG 是一门小型静态类型语言。只有一条编译链：**纯自举**。引导编译器来自上一版 Release 的二进制，反复自举到 fixpoint；C 引导链（`src/boot/pg0.c`、`runtime/pg_runtime.h`）已删除，只在 git 历史里。
 
 | 链 | 输入 | 输出 | 依赖外部工具链？ |
 |---|---|---|---|
-| **Phase A** 自举 | `src/core/pgc.pg` | C 源码 | 需要 gcc（编译 C） |
-| **Phase B** 原生 | 任意 `.pg` | Windows PE32/PE32+、Linux ELF64 | **不需要**，纯手写机器码 |
+| 自举 | 任意 `.pg` | Windows PE32/PE32+、Linux ELF64、裸机 ELF64 | **不需要**，纯手写机器码 |
+| 汇编 | `.pgs` | 扁平机器码（`arch/pasm.pg` 文本汇编器） | **不需要** |
 
-Phase B 是项目的核心价值：`pg.exe` 自己拼 x86 指令、PE/ELF 头和运行时，不依赖 CRT。网络与密码学库目前要求 64 位目标。
+`pg.exe` 自己拼 x86 指令、PE/ELF 头和运行时，不依赖 CRT。网络与密码学库目前要求 64 位目标。
 
 ---
 
@@ -22,14 +22,16 @@ Phase B 是项目的核心价值：`pg.exe` 自己拼 x86 指令、PE/ELF 头和
 
 ```
 main.pg                 ★ 编译器入口（驱动 + 前端 + 目标选择）
-src/core/pgc.pg         PureG 前端：词法/语法/类型检查/C 后端
+src/core/pgc.pg         PureG 前端：词法/语法/类型检查
 src/core/emit.pg        Windows PE32/PE32+ 原生后端
 src/arch/asm.pg         x86/x64 指令编码器
 src/arch/pe.pg          PE 文件布局与导入表
-src/arch/elf.pg         ELF64 打包器
+src/arch/elf.pg         ELF64 打包器（含裸机 PVH 引导版）
+src/arch/pasm.pg        .pgs 文本汇编器
 src/plat/win/rt.pg      Windows 无 libc 运行时与网络原语
 src/plat/linux/lrt.pg   Linux syscall 运行时、TCP/UDP/poll
-src/plat/linux/emit_linux.pg  Linux 原生代码生成
+src/plat/linux/emit_linux.pg  Linux / none 原生代码生成
+src/plat/none/          裸机目标：boot-none.pgs + bootsrc.pg
 src/net/                 字节工具、SHA、HMAC/PRF、AES-GCM（x64-only）
 src/boot/pg0.c          C 写的第一代编译器
 runtime/pg_runtime.h    Phase A 各 stage 共用的 C 运行时
@@ -55,18 +57,17 @@ pwsh build.ps1 -Test      # 完整构建 + fixpoint + 测试
 
 | 产物 | 说明 |
 |---|---|
-| `build/pg0.exe` / `pg1` / `pg2` | Phase A C 引导链 |
-| `build/fix-x86.exe` | 原生 PE32 编译器 |
-| `build/fix-x64.exe` | 原生 PE32+ 编译器 |
-| `build/linux-fix.elf` | 原生 ELF64 编译器（WSL 中运行） |
+| `build/pg-x86.exe` | 原生 PE32 编译器 |
+| `build/pg-x64.exe` / `build/pg.exe` | 原生 PE32+ 编译器 |
+| `build/pg-linux.elf` | 原生 ELF64 编译器（WSL/Linux 中运行） |
 
-`pg2.c == pg3.c`（SHA256）以及三端自托管与 C 链字节一致，是当前验收条件。
+三端各自自举到 fixpoint（连续两代 SHA256 相同）是验收条件。
 
 ---
 
 ## 关键设计约束（改动前必读）
 
-### 1. Phase A 必须输出逐字节确定的 C
+### 1. 编译器输出必须逐字节确定（fixpoint 的前提）
 
 模块按 import 的后序 DFS、函数按声明顺序、无哈希遍历、无时间戳。
 任何非确定性都会让 fixpoint 失败。
@@ -269,7 +270,7 @@ PE32 x86 仍可编译语言与编译器回归，但网络/TLS/crypto 测试由 r
 
 以下全部满足即视为闭环完成：
 
-1. `pwsh build.ps1` 全部 OK（Phase A fixpoint + Phase B）
+1. `pwsh build.ps1 -Test` 全部 OK（自举 fixpoint + 回归）
 2. `pg.exe -I src -o self.exe src/pg.pg` 成功
 3. `self.exe` 编译 `src/pg.pg` 得到 `self2.exe`
 4. **`self.exe` 与 `self2.exe` 的 SHA256 完全相同**

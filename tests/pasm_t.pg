@@ -1,0 +1,48 @@
+// pasm 自检：字节精确 + boot-none.pgs 能汇编
+import arch.pasm
+
+fn void main(){
+	var fails = 0
+	// cli; ret; mov eax, 0x1234  ->  FA C3 B8 34 12 00 00
+	var a = pasm.assemble("cli\nret\nmov eax, 0x1234\n", 0, 32)
+	if pasm.last_error().len() > 0 {
+		os.print("ERR: ")
+		os.print(pasm.last_error())
+		os.print("\n")
+		os.exit(1)
+	}
+	var want: int[:] = []
+	want.push(0xFA)  want.push(0xC3)  want.push(0xB8)
+	want.push(0x34)  want.push(0x12)  want.push(0)  want.push(0)
+	if a.len() != want.len() {
+		os.print("FAIL len\n")
+		fails = fails + 1
+	} else {
+		var i = 0
+		while i < want.len() {
+			if a[i] != want[i] {
+				os.print("FAIL byte ")
+				os.printInt(i)
+				fails = fails + 1
+			}
+			i = i + 1
+		}
+	}
+	// 前向跳转：jmp label; label: ret  ->  E9 00 00 00 00 C3
+	var b = pasm.assemble("jmp done\ndone:\nret\n", 0, 32)
+	if b.len() != 6 || b[0] != 0xE9 || b[1] != 0 || b[5] != 0xC3 {
+		os.print("FAIL jmp\n")
+		fails = fails + 1
+	}
+	// 裸机引导源
+	var boot = pasm.assemble(os.readFile("src/plat/none/boot-none.pgs"), 0x101000, 32)
+	if pasm.last_error().len() > 0 || boot.len() == 0 {
+		os.print("FAIL boot-none.pgs: ")
+		os.print(pasm.last_error())
+		os.print("\n")
+		fails = fails + 1
+	}
+	os.print("pasm_t: fails=")
+	os.printInt(fails)
+	os.exit(fails)
+}

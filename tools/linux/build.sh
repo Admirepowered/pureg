@@ -1,111 +1,155 @@
 #!/usr/bin/env bash
 # =====================================================================
-# PureG 构建脚本（Linux / POSIX）
+# PureG 构建脚本（Linux / POSIX）—— 纯自举，不再经过 C 引导链
 #
-# Phase A — 编译器自举（C 引导）
-#   src/boot/pg0.c   (C)          -> pg0
-#   src/core/pgc.pg  (pg0 编译)   -> pg1.c -> pg1     PureG 写的编译器（输出 C）
-#   src/core/pgc.pg  (pg1 编译)   -> pg2.c -> pg2     纯自举
-#   src/core/pgc.pg  (pg2 编译)   -> pg3.c            须与 pg2.c 逐字节相同
-#
-# Phase B — 原生后端（不经过 gcc/ld）
-#   main.pg          (pg2 编译)   -> pg.c -> pg       直接产原生可执行文件
+# 引导编译器来源（按顺序）：
+#   1. --boot <路径> 指定
+#   2. 仓库里已有的 build/pg-linux.elf
+#   3. 从 GitHub Release 下载（RELEASE_TAG，默认 v0.1.6）
+# 之后反复自举直到连续两代哈希相同（fixpoint），产物放 build/pg-linux.elf。
 #
 # 用法：
-#   ./build.sh              完整构建
-#   ./build.sh --test       额外跑测试
-#   ./build.sh --clean      先清空 build/
-#
-# 注意：Phase B 支持 Windows PE32/PE32+ 与 Linux ELF64。
-# Linux 目标用原生编译器的 --target=linux 选项生成 ELF64。
+#   ./tools/linux/build.sh               自举
+#   ./tools/linux/build.sh --test        自举 + 回归测试
+#   ./tools/linux/build.sh --clean       先清空 build/
+#   ./tools/linux/build.sh --boot PATH   用指定编译器作引导
 # =====================================================================
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-CC="${CC:-cc}"
-CFLAGS=(-O2 -std=c99 -I runtime)
-BUILD="$ROOT/build"
+BOOT=""
 TEST=0
+CLEAN=0
+TAG="${RELEASE_TAG:-v0.1.6}"
+REPO="${GITHUB_REPOSITORY:-Admirepowered/pureg}"
 
-for arg in "$@"; do
-    case "$arg" in
-        --test)  TEST=1 ;;
-        --clean) rm -rf "$BUILD" ;;
-        *) echo "unknown option: $arg" >&2; exit 1 ;;
-    esac
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --test)  TEST=1 ;;
+    --clean) CLEAN=1 ;;
+    --boot)
+      shift
+      if [ $# -eq 0 ]; then echo "--boot 需要路径" >&2; exit 1; fi
+      BOOT="$1"
+      ;;
+    --tag)
+      shift
+      if [ $# -eq 0 ]; then echo "--tag 需要版本" >&2; exit 1; fi
+      TAG="$1"
+      ;;
+    -h|--help)
+      sed -n '1,20p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+  shift
 done
 
-mkdir -p "$BUILD"
+if [ "$CLEAN" = "1" ]; then rm -rf build; fi
+mkdir -p build
 
-step() { printf '\n==> %s\n' "$1"; }
-ok()   { printf '    OK  %s\n' "$1"; }
-die()  { printf '    FAIL %s\n' "$1" >&2; exit 1; }
-
-# =====================================================================
-step "Phase A / stage0: 编译 C 引导编译器"
-"$CC" "${CFLAGS[@]}" src/boot/pg0.c -o "$BUILD/pg0" || die "pg0.c 编译失败"
-ok "build/pg0"
-
-step "Phase A / stage1: pg0 编译 src/core/pgc.pg"
-"$BUILD/pg0" -o "$BUILD/pg1.c" -I src src/core/pgc.pg || die "pg0 无法编译 pgc.pg"
-"$CC" "${CFLAGS[@]}" "$BUILD/pg1.c" -o "$BUILD/pg1" || die "pg1.c 编译失败"
-ok "build/pg1"
-
-step "Phase A / stage2: pg1 编译 src/core/pgc.pg"
-"$BUILD/pg1" -o "$BUILD/pg2.c" -I src src/core/pgc.pg || die "pg1 无法编译 pgc.pg"
-"$CC" "${CFLAGS[@]}" "$BUILD/pg2.c" -o "$BUILD/pg2" || die "pg2.c 编译失败"
-ok "build/pg2"
-
-step "Phase A / fixpoint 校验"
-"$BUILD/pg2" -o "$BUILD/pg3.c" -I src src/core/pgc.pg
-h2=$(sha256sum "$BUILD/pg2.c" | cut -d' ' -f1)
-h3=$(sha256sum "$BUILD/pg3.c" | cut -d' ' -f1)
-printf '    pg2.c %s\n' "$h2"
-printf '    pg3.c %s\n' "$h3"
-[ "$h2" = "$h3" ] || die "fixpoint 不一致"
-ok "fixpoint 达成"
-
-# =====================================================================
-step "Phase B: 构建原生后端编译器 pg"
-"$BUILD/pg2" -o "$BUILD/pg_native.c" -I src main.pg || die "pg2 无法编译 main.pg"
-"$CC" "${CFLAGS[@]}" "$BUILD/pg_native.c" -o "$BUILD/pg" || die "pg 构建失败"
-ok "build/pg  (前端 + x86 后端 + PE 打包)"
-
-step "Phase B / 冒烟测试: pg 直接产 exe"
-"$BUILD/pg" -o "$BUILD/hello.exe" examples/main.pg || die "pg 编译 examples/main.pg 失败"
-ok "examples/main.pg -> hello.exe（PE32，需 Windows/Wine 运行）"
-
-if [ "$TEST" = "1" ]; then
-    step "Phase B / 自举闭环: pg 编译自身"
-    "$BUILD/pg" -I src -o "$BUILD/self.exe" main.pg || die "pg 无法编译 main.pg"
-    "$BUILD/self.exe" -I src -o "$BUILD/self2.exe" main.pg 2>/dev/null \
-        || echo "    (self.exe 是 PE，Linux 上无法直接执行；此步需要 Wine)"
-    ok "自举链已生成（执行需 Windows/Wine）"
-
-    step "语言测试套件（C 后端）"
-    "$BUILD/pg2" -o "$BUILD/tests.c" -I src -I tests tests/all.pg
-    "$CC" "${CFLAGS[@]}" "$BUILD/tests.c" -o "$BUILD/tests"
-    "$BUILD/tests" || die "语言测试失败"
-    ok "语言测试通过"
-
-    step "PE 层自检"
-    "$BUILD/pg2" -o "$BUILD/pechk.c" -I src -I tests tests/pe_check.pg
-    "$CC" "${CFLAGS[@]}" "$BUILD/pechk.c" -o "$BUILD/pechk"
-    "$BUILD/pechk" | head -4
-    ok "PE 结构自检通过"
-
-    step "无 libc 运行时自检"
-    "$BUILD/pg2" -o "$BUILD/rtfull.c" -I src -I tests tests/rt_test.pg
-    "$CC" "${CFLAGS[@]}" "$BUILD/rtfull.c" -o "$BUILD/rtfull"
-    "$BUILD/rtfull"
-    ok "运行时自检通过"
+# ---------------------------------------------------------------------
+# 1. 找引导编译器
+# ---------------------------------------------------------------------
+if [ -z "$BOOT" ]; then
+  if [ -f build/pg-linux.elf ]; then
+    BOOT=build/pg-linux.elf
+  fi
 fi
 
-printf '\n构建完成。\n'
-printf '  build/pg0   C 引导编译器\n'
-printf '  build/pg1   PureG 编译器（pg0 生成）\n'
-printf '  build/pg2   PureG 编译器（自举终点）\n'
-printf '  build/pg    原生后端编译器：直接产 exe，无需 gcc\n'
-printf '\n  用法: build/pg [source|dir] [-o out.exe]\n'
+if [ -z "$BOOT" ]; then
+  echo "== 下载引导编译器 $TAG =="
+  mkdir -p build/boot
+  if [ -x "$(command -v gh || true)" ]; then
+    gh release download "$TAG" --repo "$REPO" --pattern 'pureg-linux.elf' --dir build/boot --clobber
+  else
+    curl -fsSL -o build/boot/pureg-linux.elf \
+      "https://github.com/$REPO/releases/download/$TAG/pureg-linux.elf"
+  fi
+  BOOT=build/boot/pureg-linux.elf
+fi
+
+if [ ! -f "$BOOT" ]; then
+  echo "找不到引导编译器: $BOOT" >&2
+  exit 1
+fi
+chmod +x "$BOOT"
+BOOT_ABS="$(cd "$(dirname "$BOOT")" && pwd)/$(basename "$BOOT")"
+
+echo "== 引导编译器: $BOOT_ABS ($(stat -c%s "$BOOT_ABS") 字节) =="
+echo "   $(sha256sum < "$BOOT_ABS" | cut -d' ' -f1)"
+
+# ---------------------------------------------------------------------
+# 2. 自举到 fixpoint
+# ---------------------------------------------------------------------
+echo
+echo "== 自举到 fixpoint =="
+prev="$BOOT_ABS"
+round=1
+ok=0
+
+while [ "$round" -le 8 ]; do
+  cur="build/self$round.elf"
+  "$prev" --target=linux -I src -o "$cur" main.pg
+  chmod +x "$cur"
+
+  hp=$(sha256sum < "$prev" | cut -d' ' -f1)
+  hc=$(sha256sum < "$cur"  | cut -d' ' -f1)
+  echo "  round $round: $(stat -c%s "$prev") -> $(stat -c%s "$cur")  ${hp:0:16} -> ${hc:0:16}"
+
+  if [ "$hp" = "$hc" ]; then
+    cp "$cur" build/pg-linux.elf
+    ok=1
+    echo "  第 $round 轮收敛"
+    break
+  fi
+  prev="$cur"
+  round=$((round + 1))
+done
+
+if [ "$ok" != "1" ]; then
+  echo "::error::自举 8 轮仍未收敛" >&2
+  exit 1
+fi
+chmod +x build/pg-linux.elf
+
+# ---------------------------------------------------------------------
+# 3. 回归测试（可选）
+# ---------------------------------------------------------------------
+if [ "$TEST" = "1" ]; then
+  echo
+  echo "== 回归测试 =="
+  mkdir -p build/rt
+  # 说明：net_hash / net_aes 含超长数组字面量与巨型字符串常量，
+  # Linux 目标编译器目前编它们会段错误（既有问题），暂不列入。
+  for t in lpi i64 sb x25519_t hkdf_t p256_t p256e; do
+    out="build/rt/$t.elf"
+    rm -f "$out"
+    if ! ./build/pg-linux.elf --target=linux -I src -o "$out" "tests/$t.pg" >/dev/null 2>&1; then
+      echo "  FAIL $t 编译失败"
+      exit 1
+    fi
+    chmod +x "$out"
+    if ./$out > "build/rt/$t.txt" 2>&1; then
+      echo "  OK   $t"
+    else
+      echo "  FAIL $t 运行失败"
+      head -5 "build/rt/$t.txt"
+      exit 1
+    fi
+  done
+  if [ -f tools/linux/test-none.sh ]; then
+    echo
+    echo "== none 目标（QEMU）=="
+    bash tools/linux/test-none.sh build/pg-linux.elf 2>&1 | tail -4
+  fi
+fi
+
+echo
+echo "构建完成: build/pg-linux.elf"

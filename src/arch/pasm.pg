@@ -1,0 +1,1037 @@
+// ===================================================================
+// arch/pasm.pg —— PureG 文本汇编器（.pgs 源文件）
+//
+// 语法：Intel 风格，一行一条指令/伪指令，分号 ; 或 # 起注释。
+//
+//   伪指令：
+//     .bits 32 | 64          切换指令宽度（默认由调用方给）
+//     .byte a,b,...          逐字节
+//     .word  a,b,...         16 位小端
+//     .long  a,b,...         32 位小端
+//     .quad  a,b,...         64 位小端（低 32 位 + 0）
+//     .ascii "..."           原始字节
+//     .asciz "..."           同上 + 结尾 0
+//     .align N               用 0 对齐到 N 字节
+//     .equ NAME, value       常量符号
+//   标签：name:
+//
+//   指令（32/64 位通用子集）：
+//     cli cld hlt nop ret
+//     rep stosd / stosd
+//     rdmsr wrmsr
+//     in al, dx        out dx, al
+//     lgdt [mem]
+//     mov r, imm / r/m, imm / r, r/m / r/m, r / sreg, r16 / r, cr / cr, r
+//     xor / or / add / sub / and / cmp / test （r, r 或 r, imm）
+//     inc / dec / shl / shr
+//     jmp label / jmp reg / jmp sel:label / jcc label（没有短跳，全部 rel32）
+//
+// 内存操作数：[reg]  [reg+disp]  [disp]（绝对地址；32 位是 disp32，
+// 64 位用 SIB 绝对形式）。操作数前可加尺寸前缀 dword/word/qword/byte。
+//
+// 实现是单遍发射 + 事后 fixup（所有跳转都是 rel32，尺寸固定），
+// 这样不需要两遍扫描。
+// ===================================================================
+
+// ---- 状态 ----
+var PASM_OUT: int[:] = []
+var PASM_BASE: int = 0
+var PASM_BITS: int = 32
+var PASM_ERR: string = ""
+var PASM_LINE: int = 0
+var PASM_LABELS: string[:] = []
+var PASM_LADDR: int[:] = []
+var PASM_FIX_OFF: int[:] = []
+var PASM_FIX_NAME: string[:] = []
+var PASM_FIX_KIND: int[:] = []
+var PASM_NUMOK: bool = false
+var PASM_IMOK: bool = false
+var PASM_RSZ: int = 0
+var PASM_MBASE: int = -1
+var PASM_MDISP: int = 0
+var PASM_MOK: bool = false
+
+fn void pasm_err(string m){
+	if PASM_ERR.len() == 0 {
+		PASM_ERR = "line " + PASM_LINE.str() + ": " + m
+	}
+}
+
+// ---- 输出 ----
+fn void e1(int v){ PASM_OUT.push(v & 0xFF) }
+fn void e2(int v){
+	e1(v & 0xFF)
+	e1((v >>> 8) & 0xFF)
+}
+fn void e4(int v){
+	e1(v & 0xFF)
+	e1((v >>> 8) & 0xFF)
+	e1((v >>> 16) & 0xFF)
+	e1((v >>> 24) & 0xFF)
+}
+
+// ---- 字符串工具 ----
+fn string pasm_trim(string s){
+	var a = 0
+	var b = s.len()
+	while a < b && (s.at(a) == 32 || s.at(a) == 9) { a = a + 1 }
+	while b > a && (s.at(b - 1) == 32 || s.at(b - 1) == 9) { b = b - 1 }
+	return s.sub(a, b)
+}
+
+fn string pasm_lower(string s){
+	var sb = os.sb()
+	var i = 0
+	while i < s.len() {
+		var c = s.at(i)
+		if c >= 65 && c <= 90 { c = c + 32 }
+		sb.pushChar(c)
+		i = i + 1
+	}
+	return sb.str()
+}
+
+fn bool pasm_starts(string s, string p){
+	if s.len() < p.len() { return false }
+	return s.sub(0, p.len()) == p
+}
+
+fn int pasm_hexval(int c){
+	if c >= 48 && c <= 57 { return c - 48 }
+	if c >= 97 && c <= 102 { return c - 97 + 10 }
+	if c >= 65 && c <= 70 { return c - 65 + 10 }
+	return -1
+}
+
+// 解析数字（十进制或 0x 十六进制，可带负号），成功置 PASM_NUMOK
+fn int pasm_num(string s){
+	PASM_NUMOK = false
+	var t = pasm_trim(s)
+	if t.len() == 0 { return 0 }
+	var i = 0
+	var neg = false
+	if t.at(0) == 45 {
+		neg = true
+		i = 1
+	}
+	if i + 1 < t.len() && t.at(i) == 48 && (t.at(i + 1) == 120 || t.at(i + 1) == 88) {
+		i = i + 2
+		var v = 0
+		while i < t.len() {
+			var h = pasm_hexval(t.at(i))
+			if h < 0 { return 0 }
+			v = v * 16 + h
+			i = i + 1
+		}
+		if i == 2 { return 0 }
+		PASM_NUMOK = true
+		if neg { return -v }
+		return v
+	}
+	var v2 = 0
+	while i < t.len() {
+		var c = t.at(i)
+		if c < 48 || c > 57 { return 0 }
+		v2 = v2 * 10 + (c - 48)
+		i = i + 1
+	}
+	if i == 0 { return 0 }
+	PASM_NUMOK = true
+	if neg { return -v2 }
+	return v2
+}
+
+// 用逗号切操作数
+fn string[:] pasm_split(string s){
+	var res: string[:] = []
+	var cur = ""
+	var i = 0
+	while i < s.len() {
+		var c = s.at(i)
+		if c == 44 {
+			res.push(pasm_trim(cur))
+			cur = ""
+		} else {
+			cur = cur + s.sub(i, i + 1)
+		}
+		i = i + 1
+	}
+	if pasm_trim(cur).len() > 0 { res.push(pasm_trim(cur)) }
+	return res
+}
+
+// ---- 寄存器表 ----
+fn void pasm_set_rsz(int sz){ PASM_RSZ = sz }
+
+// 返回寄存器号 0..15，不是寄存器返回 -1；尺寸写入 PASM_RSZ
+fn int pasm_reg_id(string s){
+	PASM_RSZ = 0
+	var t = pasm_lower(pasm_trim(s))
+	if t == "al" { PASM_RSZ = 1  return 0 }
+	if t == "cl" { PASM_RSZ = 1  return 1 }
+	if t == "dl" { PASM_RSZ = 1  return 2 }
+	if t == "bl" { PASM_RSZ = 1  return 3 }
+	if t == "ax" { PASM_RSZ = 2  return 0 }
+	if t == "cx" { PASM_RSZ = 2  return 1 }
+	if t == "dx" { PASM_RSZ = 2  return 2 }
+	if t == "bx" { PASM_RSZ = 2  return 3 }
+	if t == "sp" { PASM_RSZ = 2  return 4 }
+	if t == "bp" { PASM_RSZ = 2  return 5 }
+	if t == "si" { PASM_RSZ = 2  return 6 }
+	if t == "di" { PASM_RSZ = 2  return 7 }
+	if t == "eax" { PASM_RSZ = 4  return 0 }
+	if t == "ecx" { PASM_RSZ = 4  return 1 }
+	if t == "edx" { PASM_RSZ = 4  return 2 }
+	if t == "ebx" { PASM_RSZ = 4  return 3 }
+	if t == "esp" { PASM_RSZ = 4  return 4 }
+	if t == "ebp" { PASM_RSZ = 4  return 5 }
+	if t == "esi" { PASM_RSZ = 4  return 6 }
+	if t == "edi" { PASM_RSZ = 4  return 7 }
+	if t == "rax" { PASM_RSZ = 8  return 0 }
+	if t == "rcx" { PASM_RSZ = 8  return 1 }
+	if t == "rdx" { PASM_RSZ = 8  return 2 }
+	if t == "rbx" { PASM_RSZ = 8  return 3 }
+	if t == "rsp" { PASM_RSZ = 8  return 4 }
+	if t == "rbp" { PASM_RSZ = 8  return 5 }
+	if t == "rsi" { PASM_RSZ = 8  return 6 }
+	if t == "rdi" { PASM_RSZ = 8  return 7 }
+	// r8..r15 / r8d / r8w / r8b
+	if t.len() >= 2 && t.at(0) == 114 {
+		var i = 1
+		var v = 0
+		while i < t.len() {
+			var c = t.at(i)
+			if c >= 48 && c <= 57 {
+				v = v * 10 + (c - 48)
+				i = i + 1
+			} else {
+				break
+			}
+		}
+		if i > 1 && v >= 8 && v <= 15 {
+			if i == t.len() { PASM_RSZ = 8  return v }
+			if i == t.len() - 1 {
+				var u = t.at(i)
+				if u == 100 { PASM_RSZ = 4  return v }
+				if u == 119 { PASM_RSZ = 2  return v }
+				if u == 98 { PASM_RSZ = 1  return v }
+			}
+		}
+	}
+	return -1
+}
+
+var PASM_CUR_SZ: int = 0
+
+fn int pasm_reg_id_sz(string s){
+	var r = pasm_reg_id(s)
+	PASM_CUR_SZ = PASM_RSZ
+	return r
+}
+
+fn int pasm_sreg(string s){
+	var t = pasm_lower(pasm_trim(s))
+	if t == "es" { return 0 }
+	if t == "cs" { return 1 }
+	if t == "ss" { return 2 }
+	if t == "ds" { return 3 }
+	if t == "fs" { return 4 }
+	if t == "gs" { return 5 }
+	return -1
+}
+
+fn int pasm_creg(string s){
+	var t = pasm_lower(pasm_trim(s))
+	if t.len() < 3 { return -1 }
+	if t.at(0) != 99 || t.at(1) != 114 { return -1 }
+	var v = pasm_num(t.sub(2, t.len()))
+	if !PASM_NUMOK { return -1 }
+	if v < 0 || v > 15 { return -1 }
+	return v
+}
+
+// ---- 内存操作数解析 ----
+fn void pasm_mem(string op){
+	PASM_MOK = false
+	var t = pasm_trim(op)
+	if t.len() < 2 { return }
+	if t.at(0) != 91 { return }
+	if t.at(t.len() - 1) != 93 { return }
+	var inner = pasm_trim(t.sub(1, t.len() - 1))
+	if inner.len() == 0 { return }
+	var v = pasm_num(inner)
+	if PASM_NUMOK {
+		PASM_MBASE = -1
+		PASM_MDISP = v
+		PASM_MOK = true
+		return
+	}
+	var i = 0
+	var sign = 0
+	var cut = -1
+	while i < inner.len() {
+		var c = inner.at(i)
+		if c == 43 { sign = 1  cut = i  break }
+		if c == 45 { sign = -1  cut = i  break }
+		i = i + 1
+	}
+	var regpart = inner
+	var disppart = ""
+	if cut >= 0 {
+		regpart = pasm_trim(inner.sub(0, cut))
+		disppart = pasm_trim(inner.sub(cut + 1, inner.len()))
+	}
+	var rid = pasm_reg_id(regpart)
+	if rid < 0 { return }
+	var rid_sz = PASM_RSZ
+	var d = 0
+	if cut >= 0 {
+		var dv = pasm_num(disppart)
+		if !PASM_NUMOK { return }
+		if sign < 0 { dv = -dv }
+		d = dv
+	}
+	if rid_sz == 8 && PASM_BITS == 32 { return }
+	PASM_MBASE = rid
+	PASM_MDISP = d
+	PASM_MOK = true
+}
+
+// ---- 编码辅助 ----
+fn void pasm_rex(int w, int r, int b){
+	var rex = 0x40
+	if w > 0 { rex = rex | 8 }
+	if r > 0 { rex = rex | 4 }
+	if b > 0 { rex = rex | 1 }
+	if rex != 0x40 { e1(rex) }
+}
+
+// ModRM + 位移（REX 调用方已经发过；reg 只用低 3 位）
+fn void pasm_memtail(int reg, int base, int disp){
+	if base < 0 {
+		if PASM_BITS == 32 {
+			e1(((reg & 7) << 3) | 5)
+			e4(disp)
+		} else {
+			e1(((reg & 7) << 3) | 4)
+			e1(0x25)
+			e4(disp)
+		}
+		return
+	}
+	var b = base & 7
+	if disp == 0 && b != 5 {
+		if b == 4 {
+			e1(((reg & 7) << 3) | 4)
+			e1(0x24)
+		} else {
+			e1(((reg & 7) << 3) | b)
+		}
+		return
+	}
+	if disp >= -128 && disp <= 127 {
+		if b == 4 {
+			e1(0x40 | ((reg & 7) << 3) | 4)
+			e1(0x24)
+			e1(disp & 0xFF)
+		} else {
+			e1(0x40 | ((reg & 7) << 3) | b)
+			e1(disp & 0xFF)
+		}
+		return
+	}
+	if b == 4 {
+		e1(0x80 | ((reg & 7) << 3) | 4)
+		e1(0x24)
+		e4(disp)
+	} else {
+		e1(0x80 | ((reg & 7) << 3) | b)
+		e4(disp)
+	}
+}
+
+// 标签 / fixup
+fn int pasm_label_find(string name){
+	var i = 0
+	while i < PASM_LABELS.len() {
+		if PASM_LABELS[i] == name { return i }
+		i = i + 1
+	}
+	return -1
+}
+
+fn void pasm_label_add(string name, int addr){
+	if pasm_label_find(name) >= 0 {
+		pasm_err("标签重复: " + name)
+		return
+	}
+	PASM_LABELS.push(name)
+	PASM_LADDR.push(addr)
+}
+
+// kind: 1=rel32  2=abs32
+fn void pasm_fix(int kind, string name){
+	PASM_FIX_OFF.push(PASM_OUT.len())
+	PASM_FIX_NAME.push(name)
+	PASM_FIX_KIND.push(kind)
+	e4(0)
+}
+
+fn void pasm_patch(int off, int v){
+	PASM_OUT[off] = v & 0xFF
+	PASM_OUT[off + 1] = (v >>> 8) & 0xFF
+	PASM_OUT[off + 2] = (v >>> 16) & 0xFF
+	PASM_OUT[off + 3] = (v >>> 24) & 0xFF
+}
+
+fn void pasm_resolve(){
+	var i = 0
+	while i < PASM_FIX_OFF.len() {
+		var off = PASM_FIX_OFF[i]
+		var name = PASM_FIX_NAME[i]
+		var kind = PASM_FIX_KIND[i]
+		var li = pasm_label_find(name)
+		var addr = 0
+		var have = false
+		if li >= 0 {
+			addr = PASM_LADDR[li]
+			have = true
+		} else {
+			var v = pasm_num(name)
+			if PASM_NUMOK {
+				addr = v
+				have = true
+			}
+		}
+		if !have {
+			pasm_err("未定义符号: " + name)
+			i = i + 1
+			continue
+		}
+		if kind == 1 {
+			var rel = addr - (PASM_BASE + off + 4)
+			pasm_patch(off, rel)
+		} else {
+			pasm_patch(off, addr)
+		}
+		i = i + 1
+	}
+}
+
+// 立即数 / 符号：数字直接返回；符号返回 0 并记 fixup（预算好位置再调）
+fn int pasm_imm_emit(string s){
+	var v = pasm_num(s)
+	if PASM_NUMOK {
+		PASM_IMOK = true
+		return v
+	}
+	PASM_IMOK = false
+	return 0
+}
+
+fn bool pasm_is_sym(string s){
+	var t = pasm_trim(s)
+	if t.len() == 0 { return false }
+	var c = t.at(0)
+	if c >= 48 && c <= 57 { return false }
+	if c == 45 { return false }
+	var i = 0
+	while i < t.len() {
+		var u = t.at(i)
+		var ok = (u >= 48 && u <= 57) || (u >= 65 && u <= 90) ||
+			(u >= 97 && u <= 122) || u == 95
+		if !ok { return false }
+		i = i + 1
+	}
+	return true
+}
+
+// 操作数解析出寄存器号（不是寄存器返回 -1）；尺寸放 PASM_RSZ
+fn int pasm_first_reg(string op){
+	return pasm_reg_id_sz(op)
+}
+
+// ---- 指令实现 ----
+
+// 双操作数算术：81 /ext id（reg, imm）
+fn void pasm_alu_imm(int ext, string ops){
+	var parts = pasm_split(ops)
+	if parts.len() != 2 {
+		pasm_err("需要两个操作数")
+		return
+	}
+	var rid = pasm_reg_id_sz(parts[0])
+	if rid < 0 {
+		pasm_err("第一个操作数必须是寄存器")
+		return
+	}
+	var sz = PASM_CUR_SZ
+	var v = pasm_imm_emit(parts[1])
+	var is_sym = false
+	if !PASM_IMOK && pasm_is_sym(parts[1]) { is_sym = true }
+	pasm_rex(sz == 8, 0, rid >= 8)
+	if sz == 2 { e1(0x66) }
+	e1(0x81)
+	e1(0xC0 | ((ext & 7) << 3) | (rid & 7))
+	if is_sym {
+		pasm_fix(2, pasm_trim(parts[1]))
+		return
+	}
+	if sz == 2 { e2(v)  return }
+	e4(v)
+}
+
+// 双寄存器：op /r（reg = src，rm = dst）
+fn void pasm_alu_rr(int opc, string ops, int bigw){
+	var parts = pasm_split(ops)
+	if parts.len() != 2 {
+		pasm_err("需要两个操作数")
+		return
+	}
+	var d = pasm_reg_id_sz(parts[0])
+	var dsz = PASM_CUR_SZ
+	var s = pasm_reg_id_sz(parts[1])
+	if d < 0 || s < 0 {
+		pasm_err("两个操作数都必须是寄存器")
+		return
+	}
+	if dsz != PASM_CUR_SZ {
+		pasm_err("寄存器尺寸不一致")
+		return
+	}
+	pasm_rex(dsz == 8, s >= 8, d >= 8)
+	if dsz == 2 { e1(0x66) }
+	e1(opc)
+	e1(0xC0 | ((s & 7) << 3) | (d & 7))
+}
+
+// 单寄存器操作：FF /ext 或 C1 /ext ib
+fn void pasm_un_reg(int opc, int ext, string op){
+	var rid = pasm_reg_id_sz(op)
+	if rid < 0 {
+		pasm_err("操作数必须是寄存器")
+		return
+	}
+	var sz = PASM_CUR_SZ
+	pasm_rex(sz == 8, 0, rid >= 8)
+	if sz == 2 { e1(0x66) }
+	e1(opc)
+	e1(0xC0 | ((ext & 7) << 3) | (rid & 7))
+}
+
+fn void pasm_shift(string ops, int ext){
+	var parts = pasm_split(ops)
+	if parts.len() != 2 {
+		pasm_err("shl/shr 需要两个操作数")
+		return
+	}
+	var rid = pasm_reg_id_sz(parts[0])
+	if rid < 0 {
+		pasm_err("需要寄存器")
+		return
+	}
+	var sz = PASM_CUR_SZ
+	var v = pasm_num(parts[1])
+	if !PASM_NUMOK {
+		pasm_err("移位量必须是数字")
+		return
+	}
+	pasm_rex(sz == 8, 0, rid >= 8)
+	if sz == 2 { e1(0x66) }
+	e1(0xC1)
+	e1(0xC0 | ((ext & 7) << 3) | (rid & 7))
+	e1(v & 0xFF)
+}
+
+fn void pasm_jcc(string cc, string label){
+	var parts = pasm_split(label)
+	var t = pasm_trim(label)
+	if pasm_str_is_reg(t) {
+		pasm_err("jcc 只支持标签/数字目标")
+		return
+	}
+	// 0F 8x rel32
+	e1(0x0F)
+	if cc == "jz" || cc == "je" { e1(0x84) }
+	else if cc == "jnz" || cc == "jne" { e1(0x85) }
+	else if cc == "jl" { e1(0x8C) }
+	else if cc == "jge" { e1(0x8D) }
+	else if cc == "ja" { e1(0x87) }
+	else if cc == "jb" { e1(0x82) }
+	else if cc == "jbe" { e1(0x86) }
+	else if cc == "jae" { e1(0x83) }
+	else { pasm_err("不支持的 jcc: " + cc)  return }
+	pasm_fix(1, t)
+}
+
+fn bool pasm_str_is_reg(string s){
+	return pasm_reg_id(s) >= 0
+}
+
+// jmp：label / reg / sel:label
+fn void pasm_jmp(string ops){
+	var t = pasm_trim(ops)
+	// far jmp：sel:target
+	var colon = -1
+	var i = 0
+	while i < t.len() {
+		if t.at(i) == 58 { colon = i  break }
+		i = i + 1
+	}
+	if colon > 0 && pasm_is_sym(t.sub(0, colon)) == false && PASM_BITS == 32 {
+		var sel = pasm_num(t.sub(0, colon))
+		if !PASM_NUMOK {
+			pasm_err("far jmp 选择子必须是数字")
+			return
+		}
+		var target = pasm_trim(t.sub(colon + 1, t.len()))
+		e1(0xEA)
+		pasm_fix(2, target)
+		e2(sel)
+		return
+	}
+	var rid = pasm_reg_id_sz(t)
+	if rid >= 0 {
+		pasm_rex(0, 0, rid >= 8)
+		e1(0xFF)
+		e1(0xC0 | (4 << 3) | (rid & 7))
+		return
+	}
+	e1(0xE9)
+	pasm_fix(1, t)
+}
+
+fn void pasm_lgdt(string ops){
+	var t = pasm_trim(ops)
+	pasm_mem(t)
+	if !PASM_MOK {
+		pasm_err("lgdt 需要内存操作数")
+		return
+	}
+	pasm_rex(0, 0, PASM_MBASE >= 8)
+	e1(0x0F)
+	e1(0x01)
+	pasm_memtail(2, PASM_MBASE, PASM_MDISP)
+}
+
+// mov：核心
+fn void pasm_mov(string ops){
+	var parts = pasm_split(ops)
+	if parts.len() != 2 {
+		pasm_err("mov 需要两个操作数")
+		return
+	}
+	var dst = parts[0]
+	var src = parts[1]
+	var osz = 0
+	// 尺寸前缀
+	var dlt = pasm_lower(dst)
+	if pasm_starts(dlt, "dword ") { osz = 4  dst = pasm_trim(dst.sub(6, dst.len())) }
+	else if pasm_starts(dlt, "word ") { osz = 2  dst = pasm_trim(dst.sub(5, dst.len())) }
+	else if pasm_starts(dlt, "qword ") { osz = 8  dst = pasm_trim(dst.sub(6, dst.len())) }
+	else if pasm_starts(dlt, "byte ") { osz = 1  dst = pasm_trim(dst.sub(5, dst.len())) }
+	var slt = pasm_lower(src)
+	if pasm_starts(slt, "dword ") { if osz == 0 { osz = 4 }  src = pasm_trim(src.sub(6, src.len())) }
+	else if pasm_starts(slt, "word ") { if osz == 0 { osz = 2 }  src = pasm_trim(src.sub(5, src.len())) }
+	else if pasm_starts(slt, "qword ") { if osz == 0 { osz = 8 }  src = pasm_trim(src.sub(6, src.len())) }
+	else if pasm_starts(slt, "byte ") { if osz == 0 { osz = 1 }  src = pasm_trim(src.sub(5, src.len())) }
+
+	// 1) mov sreg, r16
+	var sg = pasm_sreg(dst)
+	if sg >= 0 {
+		var rid = pasm_reg_id(src)
+		if rid < 0 { pasm_err("mov sreg 需要寄存器源")  return }
+		pasm_rex(0, 0, rid >= 8)
+		e1(0x8E)
+		e1(0xC0 | ((sg & 7) << 3) | (rid & 7))
+		return
+	}
+	// 2) mov cr, r  /  mov r, cr
+	var cr = pasm_creg(dst)
+	if cr >= 0 {
+		var rid = pasm_reg_id(src)
+		if rid < 0 { pasm_err("需要寄存器")  return }
+		e1(0x0F)
+		e1(0x22)
+		e1(0xC0 | ((cr & 7) << 3) | (rid & 7))
+		return
+	}
+	var cr2 = pasm_creg(src)
+	if cr2 >= 0 {
+		var rid2 = pasm_reg_id(dst)
+		if rid2 < 0 { pasm_err("需要寄存器")  return }
+		e1(0x0F)
+		e1(0x20)
+		e1(0xC0 | ((cr2 & 7) << 3) | (rid2 & 7))
+		return
+	}
+
+	// 3) 目标是否内存
+	pasm_mem(dst)
+	if PASM_MOK {
+		var mbase = PASM_MBASE
+		var mdisp = PASM_MDISP
+		var srid = pasm_reg_id_sz(src)
+		if srid >= 0 {
+			// mov [mem], r
+			var ssz = PASM_CUR_SZ
+			pasm_rex(ssz == 8, srid >= 8, mbase >= 8)
+			if ssz == 2 { e1(0x66) }
+			e1(0x89)
+			pasm_memtail(srid, mbase, mdisp)
+			return
+		}
+		// mov [mem], imm
+		var sz = osz
+		if sz == 0 { sz = 4 }
+		var v = pasm_imm_emit(src)
+		var is_sym = false
+		if !PASM_IMOK && pasm_is_sym(src) { is_sym = true }
+		pasm_rex(sz == 8, 0, mbase >= 8)
+		if sz == 2 { e1(0x66) }
+		if sz == 1 { e1(0xC6) } else { e1(0xC7) }
+		pasm_memtail(0, mbase, mdisp)
+		if is_sym {
+			pasm_fix(2, pasm_trim(src))
+			return
+		}
+		if sz == 1 { e1(v & 0xFF)  return }
+		if sz == 2 { e2(v)  return }
+		e4(v)
+		return
+	}
+
+	// 4) 源是内存
+	pasm_mem(src)
+	if PASM_MOK {
+		var mbase2 = PASM_MBASE
+		var mdisp2 = PASM_MDISP
+		var drid = pasm_reg_id_sz(dst)
+		if drid < 0 { pasm_err("mov 目标需要寄存器")  return }
+		var dsz = PASM_CUR_SZ
+		pasm_rex(dsz == 8, drid >= 8, mbase2 >= 8)
+		if dsz == 2 { e1(0x66) }
+		e1(0x8B)
+		pasm_memtail(drid, mbase2, mdisp2)
+		return
+	}
+
+	// 5) 目标寄存器
+	var dr = pasm_reg_id_sz(dst)
+	if dr < 0 {
+		pasm_err("无法识别的 mov 目标: " + dst)
+		return
+	}
+	var dsz2 = PASM_CUR_SZ
+	if osz != 0 { dsz2 = osz }
+	var sr = pasm_reg_id_sz(src)
+	if sr >= 0 {
+		// mov r, r
+		var ssz2 = PASM_CUR_SZ
+		pasm_rex(dsz2 == 8, sr >= 8, dr >= 8)
+		if dsz2 == 2 { e1(0x66) }
+		e1(0x89)
+		e1(0xC0 | ((sr & 7) << 3) | (dr & 7))
+		return
+	}
+	// mov r, imm
+	var v2 = pasm_imm_emit(src)
+	var is_sym2 = false
+	if !PASM_IMOK && pasm_is_sym(src) { is_sym2 = true }
+	if is_sym2 {
+		// 32/64 位用 B8+rd id（relocation 32 位绝对地址）
+		pasm_rex(0, 0, dr >= 8)
+		e1(0xB8 + (dr & 7))
+		pasm_fix(2, pasm_trim(src))
+		return
+	}
+	if dsz2 == 1 {
+		pasm_rex(0, 0, dr >= 8)
+		e1(0xB0 + (dr & 7))
+		e1(v2 & 0xFF)
+		return
+	}
+	if dsz2 == 2 {
+		pasm_rex(0, 0, dr >= 8)
+		e1(0x66)
+		e1(0xB8 + (dr & 7))
+		e2(v2)
+		return
+	}
+	if dsz2 == 4 {
+		pasm_rex(0, 0, dr >= 8)
+		e1(0xB8 + (dr & 7))
+		e4(v2)
+		return
+	}
+	// 64 位：值能用 32 位有符号表示 → REX.W C7 /0 id
+	pasm_rex(1, 0, dr >= 8)
+	e1(0xC7)
+	e1(0xC0 | (dr & 7))
+	e4(v2)
+}
+
+// 入口：按助记符分派
+fn void pasm_inst(string mn, string ops){
+	if mn == "cli" { e1(0xFA)  return }
+	if mn == "cld" { e1(0xFC)  return }
+	if mn == "hlt" { e1(0xF4)  return }
+	if mn == "nop" { e1(0x90)  return }
+	if mn == "ret" { e1(0xC3)  return }
+	if mn == "stosd" { e1(0xAB)  return }
+	if mn == "rdmsr" { e1(0x0F)  e1(0x32)  return }
+	if mn == "wrmsr" { e1(0x0F)  e1(0x30)  return }
+	if mn == "in" {
+		// in al, dx  -> EC
+		var p1 = pasm_split(ops)
+		if p1.len() != 2 { pasm_err("in 需要两个操作数")  return }
+		if pasm_lower(pasm_trim(p1[0])) != "al" || pasm_lower(pasm_trim(p1[1])) != "dx" {
+			pasm_err("只支持 in al, dx")
+			return
+		}
+		e1(0xEC)
+		return
+	}
+	if mn == "out" {
+		var p2 = pasm_split(ops)
+		if p2.len() != 2 { pasm_err("out 需要两个操作数")  return }
+		if pasm_lower(pasm_trim(p2[0])) != "dx" || pasm_lower(pasm_trim(p2[1])) != "al" {
+			pasm_err("只支持 out dx, al")
+			return
+		}
+		e1(0xEE)
+		return
+	}
+	if mn == "mov" { pasm_mov(ops)  return }
+	if mn == "xor" { pasm_alu_rr(0x31, ops, 0)  return }
+	if mn == "add" {
+		// add r, r → 01 /r；add r, imm → 81 /0 id
+		var p3 = pasm_split(ops)
+		if p3.len() == 2 && pasm_reg_id(p3[1]) >= 0 {
+			pasm_alu_rr(0x01, ops, 0)
+			return
+		}
+		pasm_alu_imm(0, ops)
+		return
+	}
+	if mn == "sub" {
+		var p3b = pasm_split(ops)
+		if p3b.len() == 2 && pasm_reg_id(p3b[1]) >= 0 {
+			pasm_alu_rr(0x29, ops, 0)
+			return
+		}
+		pasm_alu_imm(5, ops)
+		return
+	}
+	if mn == "or" { pasm_alu_imm(1, ops)  return }
+	if mn == "and" { pasm_alu_imm(4, ops)  return }
+	if mn == "cmp" { pasm_alu_imm(7, ops)  return }
+	if mn == "test" { pasm_alu_rr(0x85, ops, 0)  return }
+	if mn == "dec" { pasm_un_reg(0xFF, 1, ops)  return }
+	if mn == "inc" { pasm_un_reg(0xFF, 0, ops)  return }
+	if mn == "shl" { pasm_shift(ops, 4)  return }
+	if mn == "shr" { pasm_shift(ops, 5)  return }
+	if mn == "lgdt" { pasm_lgdt(ops)  return }
+	if mn == "jmp" { pasm_jmp(ops)  return }
+	if mn == "jz" || mn == "je" || mn == "jnz" || mn == "jne" ||
+		mn == "jl" || mn == "jge" || mn == "ja" || mn == "jb" ||
+		mn == "jbe" || mn == "jae" {
+		pasm_jcc(mn, ops)
+		return
+	}
+	pasm_err("未知指令: " + mn)
+}
+
+// ---- 伪指令 ----
+fn void pasm_do_byte_list(string rest, int kb){
+	var parts = pasm_split(rest)
+	var i = 0
+	while i < parts.len() {
+		var v = pasm_num(parts[i])
+		if !PASM_NUMOK { pasm_err("伪指令需要数字")  return }
+		if kb == 1 { e1(v) }
+		else if kb == 2 { e2(v) }
+		else if kb == 4 { e4(v) }
+		else if kb == 8 {
+			e4(v)
+			e4(0)
+		}
+		i = i + 1
+	}
+}
+
+fn void pasm_do_ascii(string rest, bool z){
+	var t = pasm_trim(rest)
+	if t.len() < 2 { pasm_err("ascii 需要字符串")  return }
+	if t.at(0) != 34 { pasm_err("ascii 需要双引号")  return }
+	var i = 1
+	while i < t.len() && t.at(i) != 34 {
+		var c = t.at(i)
+		if c == 92 && i + 1 < t.len() {
+			var n = t.at(i + 1)
+			if n == 110 { e1(10)  i = i + 2  continue }
+			if n == 116 { e1(9)  i = i + 2  continue }
+			if n == 114 { e1(13)  i = i + 2  continue }
+			if n == 48 { e1(0)  i = i + 2  continue }
+			if n == 92 { e1(92)  i = i + 2  continue }
+			if n == 34 { e1(34)  i = i + 2  continue }
+			e1(n)
+			i = i + 2
+			continue
+		}
+		e1(c)
+		i = i + 1
+	}
+	if z { e1(0) }
+}
+
+fn void pasm_directive(string code){
+	var t = pasm_trim(code)
+	var i = 1
+	while i < t.len() && t.at(i) != 32 && t.at(i) != 9 { i = i + 1 }
+	var name = pasm_lower(t.sub(0, i))
+	var rest = pasm_trim(t.sub(i, t.len()))
+	if name == ".bits" {
+		var v = pasm_num(rest)
+		if !PASM_NUMOK || (v != 32 && v != 64) { pasm_err(".bits 需要 32 或 64")  return }
+		PASM_BITS = v
+		return
+	}
+	if name == ".byte" || name == ".db" { pasm_do_byte_list(rest, 1)  return }
+	if name == ".word" || name == ".dw" { pasm_do_byte_list(rest, 2)  return }
+	if name == ".long" || name == ".dd" { pasm_do_byte_list(rest, 4)  return }
+	if name == ".quad" || name == ".dq" { pasm_do_byte_list(rest, 8)  return }
+	if name == ".ascii" { pasm_do_ascii(rest, false)  return }
+	if name == ".asciz" { pasm_do_ascii(rest, true)  return }
+	if name == ".align" {
+		var v = pasm_num(rest)
+		if !PASM_NUMOK || v <= 0 { pasm_err(".align 需要正数")  return }
+		while (PASM_BASE + PASM_OUT.len()) % v != 0 { e1(0) }
+		return
+	}
+	if name == ".equ" {
+		var p = pasm_split(rest)
+		if p.len() != 2 { pasm_err(".equ 需要 名字, 值")  return }
+		var v2 = pasm_num(p[1])
+		if !PASM_NUMOK { pasm_err(".equ 值必须是数字")  return }
+		pasm_label_add(p[0], v2)
+		return
+	}
+	pasm_err("未知伪指令: " + name)
+}
+
+// ---- 行处理 ----
+fn string pasm_strip_comment(string line){
+	var quoted = false
+	var i = 0
+	while i < line.len() {
+		var c = line.at(i)
+		if c == 34 { quoted = !quoted }
+		if !quoted && (c == 59 || c == 35) {
+			return line.sub(0, i)
+		}
+		i = i + 1
+	}
+	return line
+}
+
+fn void pasm_process(string raw){
+	PASM_LINE = PASM_LINE + 1
+	var code = pasm_trim(pasm_strip_comment(raw))
+	if code.len() == 0 { return }
+	// 标签
+	var colon = -1
+	var i = 0
+	while i < code.len() {
+		var c = code.at(i)
+		if c == 58 { colon = i  break }
+		if c == 32 || c == 9 || c == 91 || c == 93 { break }
+		i = i + 1
+	}
+	if colon > 0 {
+		var name = pasm_trim(code.sub(0, colon))
+		pasm_label_add(name, PASM_BASE + PASM_OUT.len())
+		code = pasm_trim(code.sub(colon + 1, code.len()))
+		if code.len() == 0 { return }
+	}
+	if code.at(0) == 46 {
+		pasm_directive(code)
+		return
+	}
+	var sp = 0
+	while sp < code.len() && code.at(sp) != 32 && code.at(sp) != 9 { sp = sp + 1 }
+	var mn = pasm_lower(code.sub(0, sp))
+	var ops = pasm_trim(code.sub(sp, code.len()))
+	if mn == "rep" {
+		if pasm_lower(ops) == "stosd" {
+			e1(0xF3)
+			e1(0xAB)
+			return
+		}
+		pasm_err("只支持 rep stosd")
+		return
+	}
+	pasm_inst(mn, ops)
+}
+
+fn string[:] pasm_lines(string src){
+	var res: string[:] = []
+	var cur = ""
+	var i = 0
+	while i < src.len() {
+		var c = src.at(i)
+		if c == 10 {
+			res.push(cur)
+			cur = ""
+		} else if c != 13 {
+			cur = cur + src.sub(i, i + 1)
+		}
+		i = i + 1
+	}
+	if cur.len() > 0 { res.push(cur) }
+	return res
+}
+
+// 公开入口：汇编 src，base 是代码加载地址（用于标签与相对跳转计算）
+public fn int[:] assemble(string src, int base, int bits){
+	PASM_OUT = bytes_new0()
+	PASM_BASE = base
+	PASM_BITS = bits
+	PASM_ERR = ""
+	PASM_LINE = 0
+	PASM_LABELS = strlist_new()
+	PASM_LADDR = intlist_new()
+	PASM_FIX_OFF = intlist_new()
+	PASM_FIX_NAME = strlist_new()
+	PASM_FIX_KIND = intlist_new()
+	var ls = pasm_lines(src)
+	var i = 0
+	while i < ls.len() {
+		pasm_process(ls[i])
+		if PASM_ERR.len() > 0 { return bytes_new0() }
+		i = i + 1
+	}
+	pasm_resolve()
+	return PASM_OUT
+}
+
+public fn string last_error(){
+	return PASM_ERR
+}
+
+// 空数组/空列表的构造：不能写 "x = []" 再整体赋值，
+// 会触发编译器把空数组字面量编成 NULL。
+fn int[:] bytes_new0(){
+	var a: int[:] = []
+	return a
+}
+
+fn string[:] strlist_new(){
+	var a: string[:] = []
+	return a
+}
+
+fn int[:] intlist_new(){
+	var a: int[:] = []
+	return a
+}

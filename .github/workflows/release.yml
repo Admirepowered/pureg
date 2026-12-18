@@ -2,22 +2,16 @@ name: release
 
 # 打 tag 时自动构建三端二进制并上传到 Release。
 #
-# 引导方式：优先用「上一个 Release 的二进制」自举，不再从 pg0.c 起。
+# 引导方式：用「上一个 Release 的二进制」自举（纯自举，已无 C 引导链）。
 #
-#   1. 从 $BOOTSTRAP_TAG（默认 v0.1.3）下载三端二进制
+#   1. 从 $BOOTSTRAP_TAG（默认 v0.1.6）下载三端二进制
 #   2. 用它编当前源码，得 gen1
 #   3. gen1 再编自己（Linux 端在 ubuntu job 做），得 gen2
 #   4. 断言 gen1 == gen2 —— 这就是 fixpoint，说明源码能被自己复现
 #   5. 把 gen2 作为本次发布产物上传
 #
-# 为什么可以跳过 C bootstrap：
-#   pg0.c 那条链（pg0 → pg1 → pg2 → s2）的唯一作用是「从零」造出
-#   第一个编译器。一旦有了能跑的二进制，后续版本只需要它自举。
-#   实测两条路径收敛到同一个 fixpoint：
-#     从 pg0.c 起  →  8873C2BA(x86) / 5F031917(x64) / 15E33288(linux)
-#     从 v0.1.3 起 →  8873C2BA(x86) / 5F031917(x64) / 15E33288(linux)
-#
-# 回退：BOOTSTRAP_TAG 指向的 Release 不可用时，从 pg0.c 重建（慢但兜底）。
+# 说明：C 引导链（src/boot/pg0.c、runtime/pg_runtime.h）已删除，
+# 现在所有构建都从上一版 Release 的二进制自举。
 
 on:
   push:
@@ -37,7 +31,7 @@ permissions:
 
 env:
   RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-  BOOTSTRAP_TAG: ${{ github.event.inputs.bootstrap_tag || 'v0.1.3' }}
+  BOOTSTRAP_TAG: ${{ github.event.inputs.bootstrap_tag || 'v0.1.6' }}
 
 jobs:
   # ------------------------------------------------------------------

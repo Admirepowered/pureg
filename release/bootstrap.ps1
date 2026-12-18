@@ -1,10 +1,15 @@
 # 自举构建脚本（Windows）
 #
-# 用 release 里的二进制从源码重建编译器，并验证 fixpoint。
-# 不依赖 gcc —— 除了最初的 C bootstrap，后续全部走自举。
+# 用 release/ 里的二进制从源码重建编译器，并验证 fixpoint。
+# 不再依赖 C 引导链。
 #
 # 用法：
 #   pwsh release/bootstrap.ps1
+#   pwsh release/bootstrap.ps1 -Boot path\to\pureg-x64.exe
+
+param(
+    [string]$Boot = ''
+)
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
@@ -14,33 +19,47 @@ New-Item -ItemType Directory -Path $out -Force | Out-Null
 
 function Test-Fixpoint($name, $compiler, $target, $entry) {
     Write-Host "=== ${name} ===" -ForegroundColor Cyan
-    $g1 = "$out/$name-gen1.exe"
-    $g2 = "$out/$name-gen2.exe"
-    Remove-Item $g1, $g2 -Force -ErrorAction SilentlyContinue
+    $prev = $compiler
+    $round = 1
+    $converged = $false
+    while ($round -le 8) {
+        $cur = "$out/$name-gen$round.exe"
+        Remove-Item $cur -Force -ErrorAction SilentlyContinue
+        & $prev "--target=$target" -I src -o $cur $entry
+        if (-not (Test-Path $cur)) { throw "${name}: gen$round build failed" }
 
-    & $compiler "--target=$target" -I src -o $g1 $entry
-    if (-not (Test-Path $g1)) { throw "${name}: gen1 build failed" }
-    & $g1 "--target=$target" -I src -o $g2 $entry
-    if (-not (Test-Path $g2)) { throw "${name}: gen2 build failed" }
+        $hp = (Get-FileHash $prev -Algorithm SHA256).Hash
+        $hc = (Get-FileHash $cur  -Algorithm SHA256).Hash
+        $sp = (Get-Item $prev).Length
+        $sc = (Get-Item $cur).Length
+        Write-Host "  round $round : $sp -> $sc  $($hp.Substring(0,16)) -> $($hc.Substring(0,16))"
 
-    $h1 = (Get-FileHash $g1 -Algorithm SHA256).Hash
-    $h2 = (Get-FileHash $g2 -Algorithm SHA256).Hash
-    $s1 = (Get-Item $g1).Length
-
-    if ($h1 -eq $h2) {
-        Write-Host "  fixpoint OK  ($s1 bytes, SHA256 $($h1.Substring(0,16)))" -ForegroundColor Green
-        return $true
-    } else {
+        if ($hp -eq $hc) {
+            $converged = $true
+            Write-Host "  fixpoint OK  ($sc bytes, SHA256 $($hc.Substring(0,16)))" -ForegroundColor Green
+            break
+        }
+        $prev = $cur
+        $round = $round + 1
+    }
+    if (-not $converged) {
         Write-Host "  fixpoint FAILED" -ForegroundColor Red
-        Write-Host "    gen1 $($h1.Substring(0,16)) $s1"
-        Write-Host "    gen2 $($h2.Substring(0,16)) $((Get-Item $g2).Length)"
         return $false
     }
+    return $true
 }
 
+$boot64 = if ($Boot) { $Boot } else { 'release/pureg-x64.exe' }
+$boot32 = if ($Boot) { $Boot } else { 'release/pureg-x86.exe' }
+if (-not (Test-Path $boot64)) { throw "找不到引导编译器: $boot64（可用 -Boot 指定）" }
+
 $ok = $true
-$ok = (Test-Fixpoint "x86" "release/pureg-x86.exe" "x86" "main.pg") -and $ok
-$ok = (Test-Fixpoint "x64" "release/pureg-x64.exe" "x64" "main.pg") -and $ok
+$ok = (Test-Fixpoint "x64" $boot64 "x64" "main.pg") -and $ok
+if (Test-Path $boot32) {
+    $ok = (Test-Fixpoint "x86" $boot32 "x86" "main.pg") -and $ok
+} else {
+    $ok = (Test-Fixpoint "x86" $boot64 "x86" "main.pg") -and $ok
+}
 
 if ($ok) {
     Write-Host ""

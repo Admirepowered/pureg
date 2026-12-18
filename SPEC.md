@@ -1,6 +1,6 @@
 # PureG 语言规范 v1.0
 
-PureG 是一门静态类型、C 风格语法的小型系统语言。设计目标是能由约束明确的 C 引导编译器编译，并能编译自身。
+PureG 是一门静态类型、C 风格语法的小型系统语言。设计目标是纯自举：用上一版编译器编译自身，不依赖 C 引导链，并能编译自身。
 
 ---
 
@@ -81,14 +81,12 @@ return expr
 ## 5. 编译器项目结构与密码学库
 
 ```text
-src/boot/pg0.c       C 引导编译器
-src/core/pgc.pg      PureG 前端与 C 后端
-src/core/emit.pg     Windows 原生后端
-src/arch/             指令、PE、ELF 编码器
-src/plat/win/         Windows 运行时
-src/plat/linux/       Linux ELF 运行时
-src/net/               bytes、SHA-256/384/512、HMAC-SHA256/TLS PRF、AES-128-GCM
-runtime/pg_runtime.h  C 运行时
+src/core/pgc.pg       PureG 前端（词法/语法/类型检查）
+src/core/emit.pg      Windows 原生后端
+src/plat/linux/       Linux / 裸机（none）原生后端与运行时
+src/plat/none/        裸机引导源（boot-none.pgs）与内嵌模块
+src/arch/             指令、PE、ELF 编码器、文本汇编器 pasm（.pgs）
+src/net/              bytes、SHA-256/384/512、HMAC-SHA256/TLS PRF、AES-128-GCM
 ```
 
 `src/net/bytes.pg` 提供字节数组、大小端读写、切片、拼接、比较和 hex 工具。
@@ -99,4 +97,4 @@ AES-128 遵循 FIPS 197；GCM 遵循 NIST SP 800-38D。上述密码学模块当�
 
 ## 6. 自举验收
 
-Phase A 的 `pg2.c` 与 `pg3.c` 必须字节一致；原生 x86、x64、Linux 三端分别达到 fixpoint，且与对应 C 引导链输出一致。网络冒烟与密码学向量测试见 `tests/netprim.pg`、`tests/net_hash.pg`、`tests/net_aes.pg`。
+引导编译器来自上一版 Release 的二进制（不再有 C 引导链）；x86、x64、Linux 三端分别自举到 fixpoint（连续两代哈希相同）。网络冒烟与密码学向量测试见 `tests/netprim.pg`、`tests/net_hash.pg`、`tests/net_aes.pg`。
