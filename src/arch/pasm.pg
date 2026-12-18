@@ -781,6 +781,8 @@ fn void pasm_inst(string mn, string ops){
 	if mn == "stosd" { e1(0xAB)  return }
 	if mn == "rdmsr" { e1(0x0F)  e1(0x32)  return }
 	if mn == "wrmsr" { e1(0x0F)  e1(0x30)  return }
+	if mn == "syscall" { e1(0x0F)  e1(0x05)  return }
+	if mn == "int3" { e1(0xCC)  return }
 	if mn == "in" {
 		// in al, dx  -> EC
 		var p1 = pasm_split(ops)

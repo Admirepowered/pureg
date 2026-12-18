@@ -128,7 +128,7 @@ if [ "$TEST" = "1" ]; then
   mkdir -p build/rt
   # 说明：net_hash / net_aes 含超长数组字面量与巨型字符串常量，
   # Linux 目标编译器目前编它们会段错误（既有问题），暂不列入。
-  for t in lpi i64 sb x25519_t hkdf_t p256_t p256e; do
+  for t in lpi asm_t i64 sb x25519_t hkdf_t p256_t p256e; do
     out="build/rt/$t.elf"
     rm -f "$out"
     if ! ./build/pg-linux.elf --target=linux -I src -o "$out" "tests/$t.pg" >/dev/null 2>&1; then

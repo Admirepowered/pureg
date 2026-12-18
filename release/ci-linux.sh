@@ -118,6 +118,19 @@ if [ "$BSZ" -lt 200 ]; then
 fi
 echo "  OK"
 
+# ---------- 2.6 内联汇编 asm{} ----------
+echo
+echo "== 内联汇编 asm{} =="
+"$BIN_ABS" --target=linux -I src -o "$WORK/asm_t.elf" tests/asm_t.pg
+chmod +x "$WORK/asm_t.elf"
+AOUT=$("$WORK/asm_t.elf" || true)
+echo "$AOUT" | sed 's/^/  /'
+if ! echo "$AOUT" | grep -q 'after'; then
+  echo "::error::内联汇编测试失败"
+  exit 1
+fi
+echo "  OK"
+
 # ---------- 3. 网络 ----------
 echo
 echo "== 网络 http://baidu.com =="

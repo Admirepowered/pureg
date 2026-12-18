@@ -1,0 +1,10 @@
+// 内联汇编：在 Linux 目标上用 syscall 直接 exit(42)
+fn void main(){
+	os.print("inline ok\n")
+	asm {
+		mov eax, 60
+		mov edi, 42
+		syscall
+	}
+	os.print("unreachable\n")
+}

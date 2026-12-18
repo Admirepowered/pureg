@@ -73,6 +73,19 @@ return expr
 表达式优先级从低到高：`||`、`&&`、比较、`+ -`、`* / %`、位运算与移位、一元运算、调用/字段/下标。
 `>>` 是算术右移，`>>>` 是逻辑右移。数组下标为 `a[i]`。
 
+内联汇编语句：
+
+```
+asm {
+    mov eax, 0x1234
+    nop
+}
+```
+
+花括号内是 `.pgs` 汇编语法（`src/arch/pasm.pg`），在生成到该语句时由编译器
+现场汇编并插入当前代码流。标签和相对跳转以当前代码地址为基址；
+寄存器/栈由程序员自行保证（编译器不会分析你的 asm 块）。
+
 字节缓冲方法：`b.push(x)`、`b.pushChar(x)`、`b.len()`、`b.at(i)`、`b.set(i, x)`、`b.str()`、`b.clear()`。
 `b.at` 越界返回 0，`b.set` 越界忽略；字节值写入低 8 位。
 
@@ -85,7 +98,7 @@ src/core/pgc.pg       PureG 前端（词法/语法/类型检查）
 src/core/emit.pg      Windows 原生后端
 src/plat/linux/       Linux / 裸机（none）原生后端与运行时
 src/plat/none/        裸机引导源（boot-none.pgs）与内嵌模块
-src/arch/             指令、PE、ELF 编码器、文本汇编器 pasm（.pgs）
+src/arch/             指令、PE、ELF 编码器、文本汇编器 pasm（.pgs，也用于 asm{} 内联汇编）
 src/net/              bytes、SHA-256/384/512、HMAC-SHA256/TLS PRF、AES-128-GCM
 ```
 

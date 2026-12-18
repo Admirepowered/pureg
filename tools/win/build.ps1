@@ -100,7 +100,7 @@ if ($Test) {
     Write-Host ""
     Write-Host "== 回归测试 =="
     New-Item -ItemType Directory -Path (Join-Path $Build 'rt') -Force | Out-Null
-    foreach ($t in @('lpi', 'i64', 'net_hash', 'net_aes', 'sb', 'x25519_t', 'hkdf_t', 'p256_t', 'p256e')) {
+    foreach ($t in @('lpi', 'asm_t', 'i64', 'net_hash', 'net_aes', 'sb', 'x25519_t', 'hkdf_t', 'p256_t', 'p256e')) {
         $out = Join-Path $Build "rt\$t.exe"
         Remove-Item $out -Force -ErrorAction SilentlyContinue
         & (Join-Path $Build 'pg-x64.exe') --target=x64 -I src -o $out "tests/$t.pg" | Out-Null

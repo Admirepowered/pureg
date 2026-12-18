@@ -1,0 +1,9 @@
+// 内联汇编最小测试：x64 PE / x64 ELF 通用（只做无害的寄存器写）
+fn void main(){
+	os.print("before\n")
+	asm {
+		mov eax, 0x1234
+		nop
+	}
+	os.print("after\n")
+}

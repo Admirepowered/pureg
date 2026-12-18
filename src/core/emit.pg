@@ -17,6 +17,7 @@ import arch.asm
 import arch.pe
 import plat.win.rt
 import arch.codegen
+import arch.pasm
 import pgc
 
 // 编译器自身的目标位数。改这里可切换工具链位数。
@@ -1035,6 +1036,22 @@ fn void gen_index(Ctx c, FnTable ft, pgc.Node e){
 // ------------------------------------------------------------------
 fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 	var a = c.a
+	// 内联汇编：用 PureG 汇编器在当前位置汇编，把字节追加到代码流
+	if s.kind == pgc.N_ASM {
+		var bits = 32
+		if a.mode == 64 { bits = 64 }
+		var bts = pasm.assemble(s.sval, a.base + a.buf.len(), bits)
+		if pasm.last_error().len() > 0 {
+			os.eprint("asm: " + pasm.last_error())
+			os.exit(1)
+		}
+		var bi = 0
+		while bi < bts.len() {
+			asm.b8(a, bts[bi])
+			bi = bi + 1
+		}
+		return
+	}
 	if s.kind == pgc.N_LET {
 		var off = codegen.slot_add(c.cur, s.sval, s.tname)
 		if pgc.nkids(s) > 0 {

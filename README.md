@@ -72,6 +72,20 @@ os.socketU / sendto
 
 `sb.at(i)`、`sb.set(i, byte)` 可读写单个字节。`src/net/bytes.pg` 的多字节编码使用大端序。
 
+### 内联汇编
+
+`.pg` 里可以嵌 `asm { ... }`，内容是 `.pgs` 汇编语法，编译到该语句时由
+`arch/pasm.pg` 现场汇编并插入机器码：
+
+```pureg
+fn void main(){
+    asm {
+        mov eax, 0x1234
+        nop
+    }
+}
+```
+
 x64/ELF64 保留完整 64 位 `int`；x86 目标按 32 位机器整数截断。完整语法见 [SPEC.md](SPEC.md)。
 
 ## 自举验收

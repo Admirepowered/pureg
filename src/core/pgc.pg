@@ -20,6 +20,7 @@ var TOK_FLOAT: int = 3
 var TOK_STR: int = 4
 var TOK_PUNCT: int = 5
 var TOK_KW: int = 6
+var TOK_ASM: int = 7      // 内联汇编块 asm { ... } 的原文
 
 var N_MODULE: int = 1
 var N_IMPORT: int = 2
@@ -49,6 +50,7 @@ var N_CALL: int = 25
 var N_INDEX: int = 26
 var N_FIELDACC: int = 27
 var N_ARRLIT: int = 28
+var N_ASM: int = 29       // 内联汇编语句，sval = 汇编原文
 
 // ------------------------------------------------------------------
 // 全局状态
@@ -323,6 +325,35 @@ fn void lex(string src){
 			var a = i
 			while i < n && is_alnum(src.at(i)) { i = i + 1 }
 			var w = src.sub(a, i)
+			// 内联汇编：asm { ... } —— 把花括号里的原文整体作为一个 token
+			if w == "asm" {
+				var j = i
+				while j < n && (src.at(j) == 32 || src.at(j) == 9 || src.at(j) == 10 || src.at(j) == 13) { j = j + 1 }
+				if j < n && src.at(j) == 123 {
+					var sb2 = os.sb()
+					var depth = 1
+					i = j + 1
+					var closed = false
+					while i < n {
+						var c2 = src.at(i)
+						if c2 == 123 { depth = depth + 1 }
+						if c2 == 125 {
+							depth = depth - 1
+							if depth == 0 {
+								i = i + 1
+								closed = true
+								break
+							}
+						}
+						if c2 == 10 { line = line + 1 }
+						sb2.pushChar(c2)
+						i = i + 1
+					}
+					if !closed { die_at(line, "unterminated asm block") }
+					tok_push(TOK_ASM, sb2.str(), line)
+					continue
+				}
+			}
 			if is_keyword(w) {
 				tok_push(TOK_KW, w, line)
 			} else {
@@ -878,6 +909,13 @@ fn Node parse_or(){
 fn Node parse_expr(){ return parse_or() }
 
 fn Node parse_stmt(){
+	if cur_kind() == TOK_ASM {
+		var asmN = mknode(N_ASM)
+		asmN.line = cur_line()
+		asmN.sval = cur_text()
+		tp = tp + 1
+		return asmN
+	}
 	if is_kw("let") || is_kw("var") {
 		var mut = 0
 		if is_kw("var") { mut = 1 }
@@ -1677,6 +1715,9 @@ fn void check_decl(Node n){
 }
 
 fn void check_stmt(Node s){
+	if s.kind == N_ASM {
+		return
+	}
 	if s.kind == N_LET {
 		check_decl(s)
 		return
@@ -2068,4 +2109,3 @@ fn void split_keys(){
 	}
 	if cur.len() > 0 { keylist.items.push(cur) }
 }
-

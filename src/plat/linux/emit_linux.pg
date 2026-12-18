@@ -1856,6 +1856,21 @@ fn void lgen_stmt(LCtx c, pgc.Node s){
 	var a = c.a
 	var k = pgc.node_kind(s)
 
+	// 内联汇编：用 PureG 汇编器在当前位置汇编，把字节追加到代码流
+	if k == pgc.N_ASM {
+		var base = a.base + a.buf.len()
+		var bts = pasm.assemble(s.sval, base, 64)
+		if pasm.last_error().len() > 0 {
+			os.eprint("asm: " + pasm.last_error())
+			os.exit(1)
+		}
+		var bi = 0
+		while bi < bts.len() {
+			asm.b8(a, bts[bi])
+			bi = bi + 1
+		}
+		return
+	}
 	if k == pgc.N_LET {
 		var nm = s.sval
 		var off = lslot_add(nm)
