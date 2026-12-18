@@ -42,6 +42,8 @@ struct RtImports {
 	public int get_sys_time
 	public int ws2_gethostbyname
 	public int ws2_poll
+	// UTF-8：把控制台输出代码页设为 65001
+	public int set_console_output_cp
 }
 
 // .data 布局（单位：字节）
@@ -137,6 +139,7 @@ fn RtImports rt_imports(PeImage p){
 	r.close_handle = pe.pe_import(p, "CloseHandle")
 	r.get_file_attributes = pe.pe_import(p, "GetFileAttributesA")
 	r.get_command_line = pe.pe_import(p, "GetCommandLineA")
+	r.set_console_output_cp = pe.pe_import(p, "SetConsoleOutputCP")
 	return r
 }
 
@@ -154,6 +157,14 @@ fn void rt_emit_init(Asm a, PeImage p, RtImports r){
 
 	asm.win_call(a, pe.pe_iat_addr(p, r.get_process_heap), 0)
 	asm.mov_ea_r(a, rt_slot(RT_HEAP), asm.RAX)
+
+	// 把控制台输出代码页设为 UTF-8 (65001)。
+	// 源码里的中文字符串是 UTF-8 字节，直接 WriteFile 到句柄；
+	// 但 Windows 控制台默认代码页是 936(GBK)，会把这些字节按 GBK 解释
+	// 显示成乱码。设为 65001 后控制台按 UTF-8 解码。
+	// 输出重定向到文件/管道时这不是控制台句柄，调用失败也无影响。
+	asm.win_arg_i(a, 65001)
+	asm.win_call(a, pe.pe_iat_addr(p, r.set_console_output_cp), 1)
 }
 
 // ------------------------------------------------------------------
