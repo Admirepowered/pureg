@@ -1,4 +1,8 @@
-# 0016 — 裸机目标（`--target=none`）
+'# 0016 — 裸机目标（`--target=none`）
+
+> 注：本轮（0017）起引导代码改为 `.pgs` 汇编源（`src/plat/none/boot-none.pgs`），
+> 由纯 PureG 汇编器 `arch/pasm.pg` 汇编；本文中的 `tools/linux/boot-none.S`、
+> `gen-boot.py` 与 `boot.pg` 字节表已删除，仅作历史记录。'
 
 **状态**：`--target=none` 可产出不依赖 OS 的 ELF64，QEMU 直接启动，
 串口输出正常。`tools/linux/test-none.sh` 跑通。
