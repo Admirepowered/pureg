@@ -12,7 +12,7 @@
 # 引导编译器来源（按顺序）：
 #   1. 环境变量 BOOT
 #   2. build/pg-linux.elf
-#   3. 从 Release 下载（RELEASE_TAG，默认 v0.1.6）
+#   3. 从 Release 下载（RELEASE_TAG，默认 v0.1.7）
 #
 # 流程：
 #   1. 引导编译器自举到 fixpoint（linux 目标，连续两代哈希相同）
@@ -24,7 +24,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 OUT="${OUT:-dist}"
-TAG="${RELEASE_TAG:-v0.1.6}"
+TAG="${RELEASE_TAG:-v0.1.7}"
 REPO="${GITHUB_REPOSITORY:-Admirepowered/pureg}"
 mkdir -p "$OUT" build
 

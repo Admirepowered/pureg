@@ -7,7 +7,7 @@
 #   ./release/ci-linux.sh dist/pureg-linux.elf   # 用指定二进制，跳过下载
 #
 # 环境变量：
-#   RELEASE_TAG          默认 v0.1.6
+#   RELEASE_TAG          默认 v0.1.7
 #   GITHUB_REPOSITORY    默认 Admirepowered/pureg
 #
 # 验证内容：
@@ -19,7 +19,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-TAG="${RELEASE_TAG:-v0.1.6}"
+TAG="${RELEASE_TAG:-v0.1.7}"
 REPO="${GITHUB_REPOSITORY:-Admirepowered/pureg}"
 BIN="${1:-}"
 
@@ -94,6 +94,26 @@ WANT='9,123,7'
 echo "  got : $GOT"
 if [ "$GOT" != "$WANT" ]; then
   echo "::error::生成的 ELF 输出不符（期望 $WANT）"
+  exit 1
+fi
+echo "  OK"
+
+# ---------- 2.5 .pgs 汇编器 ----------
+echo
+echo "== .pgs 汇编器 =="
+"$BIN_ABS" --target=linux -I src -o "$WORK/pasm_t.elf" tests/pasm_t.pg
+chmod +x "$WORK/pasm_t.elf"
+POUT=$("$WORK/pasm_t.elf" || true)
+echo "  $POUT"
+if ! echo "$POUT" | grep -q 'fails=0'; then
+  echo "::error::pasm 自检失败"
+  exit 1
+fi
+"$BIN_ABS" src/plat/none/boot-none.pgs --base=0x101000 -o "$WORK/boot.bin"
+BSZ=$(stat -c%s "$WORK/boot.bin")
+echo "  boot-none.pgs -> $BSZ 字节"
+if [ "$BSZ" -lt 200 ]; then
+  echo "::error::boot-none.pgs 汇编结果异常"
   exit 1
 fi
 echo "  OK"

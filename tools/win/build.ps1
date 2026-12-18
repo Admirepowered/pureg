@@ -4,7 +4,7 @@
 # 引导编译器来源（按顺序）：
 #   1. -Boot <路径> 指定
 #   2. 仓库里已有的 build/pg-x64.exe
-#   3. 从 GitHub Release 下载（-ReleaseTag，默认 v0.1.6）
+#   3. 从 GitHub Release 下载（-ReleaseTag，默认 v0.1.7）
 # 之后反复自举直到连续两代哈希相同（fixpoint），产物：
 #   build/pg-x64.exe  build/pg-x86.exe  build/pg.exe（= x64 副本）
 #
@@ -29,7 +29,7 @@ $Build = Join-Path $Root 'build'
 if ($Clean -and (Test-Path $Build)) { Remove-Item -Recurse -Force $Build }
 New-Item -ItemType Directory -Path $Build -Force | Out-Null
 
-$tag  = if ($ReleaseTag) { $ReleaseTag } elseif ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v0.1.6' }
+$tag  = if ($ReleaseTag) { $ReleaseTag } elseif ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v0.1.7' }
 $repo = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'Admirepowered/pureg' }
 
 # ---------------------------------------------------------------------
