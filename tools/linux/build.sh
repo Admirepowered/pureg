@@ -5,7 +5,7 @@
 # 引导编译器来源（按顺序）：
 #   1. --boot <路径> 指定
 #   2. 仓库里已有的 build/pg-linux.elf
-#   3. 从 GitHub Release 下载（RELEASE_TAG，默认 v0.1.7）
+#   3. 从 GitHub Release 下载（RELEASE_TAG，默认 v0.1.8）
 # 之后反复自举直到连续两代哈希相同（fixpoint），产物放 build/pg-linux.elf。
 #
 # 用法：
@@ -22,7 +22,7 @@ cd "$ROOT"
 BOOT=""
 TEST=0
 CLEAN=0
-TAG="${RELEASE_TAG:-v0.1.7}"
+TAG="${RELEASE_TAG:-v0.1.8}"
 REPO="${GITHUB_REPOSITORY:-Admirepowered/pureg}"
 
 while [ $# -gt 0 ]; do

@@ -4,7 +4,7 @@ name: release
 #
 # 引导方式：用「上一个 Release 的二进制」自举（纯自举，已无 C 引导链）。
 #
-#   1. 从 $BOOTSTRAP_TAG（默认 v0.1.7）下载三端二进制
+#   1. 从 $BOOTSTRAP_TAG（默认 v0.1.8）下载三端二进制
 #   2. 用它编当前源码，得 gen1
 #   3. gen1 再编自己（Linux 端在 ubuntu job 做），得 gen2
 #   4. 断言 gen1 == gen2 —— 这就是 fixpoint，说明源码能被自己复现
@@ -31,7 +31,7 @@ permissions:
 
 env:
   RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-  BOOTSTRAP_TAG: ${{ github.event.inputs.bootstrap_tag || 'v0.1.7' }}
+  BOOTSTRAP_TAG: ${{ github.event.inputs.bootstrap_tag || 'v0.1.8' }}
 
 jobs:
   # ------------------------------------------------------------------
