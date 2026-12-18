@@ -1,0 +1,16 @@
+// UTF-8 中文字符串：字节原样透传，len/at 按字节计。
+// Windows 控制台由运行时设为 65001，中文能正常显示。
+fn void main(){
+	os.print("你好，世界\n")
+	os.print("长度 = ")
+	os.print("你好".len().str())
+	os.print(" 字节\n")
+	var s = "你好"
+	var i = 0
+	while i < s.len() {
+		os.printInt(s.at(i))
+		os.printChar(32)
+		i = i + 1
+	}
+	os.print("\n")
+}
