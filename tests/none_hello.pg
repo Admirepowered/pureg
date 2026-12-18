@@ -1,0 +1,58 @@
+// ===================================================================
+// none_hello —— 裸机目标（--target=none）自检
+//
+// 不依赖 OS：输出走 COM1 串口，退出走 QEMU isa-debug-exit。
+// 覆盖：字符串打印、UTF-8、整数、全局变量、数组、循环、os.time。
+//
+// 编译：
+//   pg --target=none -I src -o none_hello.elf tests/none_hello.pg
+// 运行（QEMU）：
+//   qemu-system-x86_64 -kernel none_hello.elf -nographic -no-reboot \
+//     -device isa-debug-exit,iobase=0xf4,iosize=0x04
+// ===================================================================
+
+var G_COUNT: int = 42
+
+fn void main(){
+	os.print("hello from bare metal\n")
+	os.print("你好，世界\n")
+
+	os.print("G_COUNT = ")
+	os.printInt(G_COUNT)
+
+	// 整数运算
+	os.print("123 + 456 = ")
+	os.printInt(123 + 456)
+
+	// 数组与循环
+	var a: int[:] = []
+	var i = 0
+	while i < 5 {
+		a.push(i * 10)
+		i = i + 1
+	}
+	os.print("array len = ")
+	os.printInt(a.len())
+	os.print(" elems:")
+	i = 0
+	while i < a.len() {
+		os.printChar(32)
+		os.printInt(a[i])
+		i = i + 1
+	}
+	os.print("\n")
+
+	// 字符串拼接
+	var s = os.sb()
+	s.push("sb-")
+	s.push("ok")
+	os.print(s.str())
+	os.print("\n")
+
+	// 时间（rdtsc）
+	os.print("time = ")
+	os.printInt(os.time())
+
+	os.print("done\n")
+	os.exit(0)
+}

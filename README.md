@@ -30,6 +30,7 @@ src/boot/pg0.c -> pg1.c -> pg1 -> pg2.c -> pg2 -> pg3.c
 main.pg --target=x86   -> PE32
 main.pg --target=x64   -> PE32+
 main.pg --target=linux -> ELF64
+main.pg --target=none  -> 裸机 ELF64（QEMU PVH 引导，串口输出）
 ```
 
 ## 快速开始
@@ -42,6 +43,7 @@ build\pg.exe --target=x64 -o out.exe examples/main.pg
 ```bash
 ./tools/linux/build.sh --test
 build/pg --target=linux -o out.elf examples/main.pg
+./tools/linux/test-none.sh build/pg   # 裸机目标：编译 + QEMU 启动验证
 ```
 
 目标程序的运行时由后端直接发射；Windows 网络使用 Winsock/Bcrypt/kernel32，Linux 使用直接 syscall。

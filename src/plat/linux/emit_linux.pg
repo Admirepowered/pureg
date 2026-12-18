@@ -18,6 +18,10 @@
 
 import arch.asm
 import arch.elf
+import plat.none.boot
+
+// 裸机模式（--target=none）：入口不读栈上的 argc/argv，ELF 用 PVH 引导。
+var LBARE: bool = false
 import plat.linux.lrt
 import core.pgc
 import arch.codegen
@@ -2047,7 +2051,20 @@ fn void lgen_function(LCtx c, pgc.Node fnode, string mod){
 // ------------------------------------------------------------------
 // 构建
 // ------------------------------------------------------------------
-fn int linux_build(string entry, string out_path){
+public fn int linux_build(string entry, string out_path){
+	LBARE = false
+	lrt.lrt_set_bare(false)
+	return build_common(entry, out_path)
+}
+
+// 裸机目标（--target=none）：不依赖 OS，用 PVH 引导，串口输出。
+public fn int none_build(string entry, string out_path){
+	LBARE = true
+	lrt.lrt_set_bare(true)
+	return build_common(entry, out_path)
+}
+
+fn int build_common(string entry, string out_path){
 	pgc.compile_program(entry)
 
 	lpool_reset()
@@ -2174,6 +2191,12 @@ fn int linux_build(string entry, string out_path){
 		img.data.push(0)
 	}
 
+	if LBARE {
+		var out = elf.elf_build_none(img, boot.boot_code(), boot.BOOT_VADDR, boot.BOOT_ENTRY,
+			elf.ELF_BASE + img.entry_rva)
+		os.writeBytes(out_path, out)
+		return out.len()
+	}
 	var out = elf.elf_build(img)
 	os.writeBytes(out_path, out)
 	return out.len()
@@ -2226,11 +2249,18 @@ fn void lgen_entry(LCtx c){
 
 	// _start 时 rsp -> argc，rsp+8 -> argv[0]，...
 	// 存进 .data 供 os.argc / os.arg 使用。
-	asm.mov_rm(a, asm.RAX, asm.RSP, 0)
-	asm.mov_ea_r(a, lrt.lrt_slot(lrt.LRT_ARGC), asm.RAX)
-	asm.mov_rr(a, asm.RAX, asm.RSP)
-	asm.add_ri(a, asm.RAX, 8)
-	asm.mov_ea_r(a, lrt.lrt_slot(lrt.LRT_ARGV), asm.RAX)
+	if LBARE {
+		// 裸机没有 argc/argv：槽位写 0
+		asm.mov_ri(a, asm.RAX, 0)
+		asm.mov_ea_r(a, lrt.lrt_slot(lrt.LRT_ARGC), asm.RAX)
+		asm.mov_ea_r(a, lrt.lrt_slot(lrt.LRT_ARGV), asm.RAX)
+	} else {
+		asm.mov_rm(a, asm.RAX, asm.RSP, 0)
+		asm.mov_ea_r(a, lrt.lrt_slot(lrt.LRT_ARGC), asm.RAX)
+		asm.mov_rr(a, asm.RAX, asm.RSP)
+		asm.add_ri(a, asm.RAX, 8)
+		asm.mov_ea_r(a, lrt.lrt_slot(lrt.LRT_ARGV), asm.RAX)
+	}
 
 	// 建立栈帧：全局初始化与 main 调用前都会用到 [rbp-...] 局部槽。
 	// 全局量可能是很长的字符串拼接，4KB 不足以容纳其临时槽。

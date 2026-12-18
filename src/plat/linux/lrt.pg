@@ -16,6 +16,22 @@ import arch.elf
 // 运行时槽（.data 内偏移）
 var LRT_DATA_SIZE: int = 256
 
+// 裸机模式（--target=none）：
+//   true 时下面的 emit_* 全部改成不依赖 OS 的实现：
+//     write  -> COM1 串口 (0x3F8)
+//     exit   -> QEMU isa-debug-exit (0xF4) + hlt
+//     alloc  -> 固定地址 0x800000 起的 bump 分配器
+//     time / rand -> rdtsc
+//     网络 / 文件调用 -> 返回 -1（裸机没有这些）
+//   由 emit_linux.build_common 在代码生成前设置。
+var LRT_BARE: bool = false
+
+// 跨模块不能直接写别的模块的全局变量（会编成对空指针的写），
+// 所以用函数来设置。
+public fn void lrt_set_bare(bool v){
+	LRT_BARE = v
+}
+
 // syscall 号
 var SYS_WRITE: int = 1
 var SYS_EXIT: int = 60
@@ -54,6 +70,22 @@ fn void lrt_syscall(Asm a){
 //   in: rdi = code
 // ------------------------------------------------------------------
 fn void lrt_emit_exit(Asm a){
+	if LRT_BARE {
+		// 退出码放到 al，写到 QEMU isa-debug-exit 端口 0xF4。
+		// QEMU 的退出码 = (值 << 1) | 1，所以 exit(0) -> QEMU 返回 1。
+		asm.mov_rr(a, asm.RAX, asm.RDI)
+		asm.and_ri(a, asm.RAX, 0xFF)
+		asm.b8(a, 0x66)          // mov dx, 0x00F4
+		asm.b8(a, 0xBA)
+		asm.b8(a, 0xF4)
+		asm.b8(a, 0x00)
+		asm.b8(a, 0xEE)          // out dx, al
+		asm.b8(a, 0xFA)          // cli
+		asm.b8(a, 0xF4)          // hlt
+		asm.b8(a, 0xEB)          // jmp $
+		asm.b8(a, 0xFE)
+		return
+	}
 	asm.mov_ri(a, asm.RAX, SYS_EXIT)
 	asm.syscall(a)
 }
@@ -64,6 +96,40 @@ fn void lrt_emit_exit(Asm a){
 //   out: rax = 写入字节数
 // ------------------------------------------------------------------
 fn void lrt_emit_write(Asm a){
+	if LRT_BARE {
+		// 串口输出：rsi = buf, rdx = len（rdi 忽略）
+		// 每个字节先等 LSR bit5（THR 空），再 out 到 0x3F8。
+		asm.push_r(a, asm.RCX)
+		asm.push_r(a, asm.RDX)
+		asm.mov_rr(a, asm.RCX, asm.RDX)
+		var l_loop = asm.asm_label(a)
+		var l_wait = asm.asm_label(a)
+		var l_done = asm.asm_label(a)
+		asm.test_rr(a, asm.RCX, asm.RCX)
+		asm.jcc(a, asm.CC_E, l_done, 0)
+		asm.asm_bind(a, l_loop)
+		asm.asm_bind(a, l_wait)
+		asm.b8(a, 0x66)          // mov dx, 0x03FD
+		asm.b8(a, 0xBA)
+		asm.b8(a, 0xFD)
+		asm.b8(a, 0x03)
+		asm.b8(a, 0xEC)          // in al, dx
+		asm.test_ri8(a, asm.RAX, 0x20)
+		asm.jcc(a, asm.CC_E, l_wait, 0)
+		asm.movzx_mem(a, asm.RAX, asm.RSI)
+		asm.b8(a, 0x66)          // mov dx, 0x03F8
+		asm.b8(a, 0xBA)
+		asm.b8(a, 0xF8)
+		asm.b8(a, 0x03)
+		asm.b8(a, 0xEE)          // out dx, al
+		asm.inc_r(a, asm.RSI)
+		asm.dec_r(a, asm.RCX)
+		asm.jcc(a, asm.CC_NE, l_loop, 0)
+		asm.asm_bind(a, l_done)
+		asm.pop_r(a, asm.RDX)
+		asm.pop_r(a, asm.RCX)
+		return
+	}
 	asm.mov_ri(a, asm.RAX, SYS_WRITE)
 	asm.syscall(a)
 }
@@ -82,6 +148,27 @@ var LRT_HEAP: int = 8       // 堆游标槽（.data 内偏移 8）
 var LRT_HEAP_END: int = 16  // 堆结束槽（.data 内偏移 16）
 
 fn void lrt_emit_alloc(Asm a){
+	if LRT_BARE {
+		// 裸机：固定 0x800000 起的 bump 分配器，没有释放
+		asm.push_r(a, asm.RBX)
+		asm.push_r(a, asm.RSI)
+		asm.mov_rr(a, asm.RBX, asm.RAX)
+		var l_have = asm.asm_label(a)
+		asm.mov_r_ea(a, asm.RSI, lrt_slot(LRT_HEAP))
+		asm.test_rr(a, asm.RSI, asm.RSI)
+		asm.jcc(a, asm.CC_NE, l_have, 0)
+		asm.mov_ri(a, asm.RSI, 0x800000)
+		asm.mov_ea_r(a, lrt_slot(LRT_HEAP), asm.RSI)
+		asm.asm_bind(a, l_have)
+		asm.mov_rr(a, asm.RAX, asm.RSI)
+		asm.add_rr(a, asm.RSI, asm.RBX)
+		asm.add_ri(a, asm.RSI, 15)
+		asm.and_ri(a, asm.RSI, -16)
+		asm.mov_ea_r(a, lrt_slot(LRT_HEAP), asm.RSI)
+		asm.pop_r(a, asm.RSI)
+		asm.pop_r(a, asm.RBX)
+		return
+	}
 	// mmap 会用 rdi/rsi/rdx/r10/r8/r9 全部参数寄存器，
 	// 这些对调用方来说是「可能被破坏」的，但我们的代码生成
 	// 在调用点之后还会用 rdi/rcx 等做临时，所以全部压栈保护。
@@ -176,6 +263,10 @@ var LRT_RECVBUF_SIZE: int = 32768
 //   out: rax = fd（负数表示失败）
 // ------------------------------------------------------------------
 fn void lrt_emit_socket(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, -1)
+		return
+	}
 	asm.mov_ri(a, asm.RAX, SYS_SOCKET)
 	asm.mov_ri(a, asm.RDI, AF_INET)
 	asm.mov_ri(a, asm.RSI, SOCK_STREAM)
@@ -191,6 +282,10 @@ fn void lrt_emit_socket(Asm a){
 // 先把 sockaddr_in 写进 .data，再调 connect。
 // ------------------------------------------------------------------
 fn void lrt_emit_connect(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, -1)
+		return
+	}
 	var sa = lrt_slot(LRT_SOCKADDR)
 
 	asm.push_r(a, asm.RBX)
@@ -230,6 +325,10 @@ fn void lrt_emit_connect(Asm a){
 //   in: rdi = fd, rsi = buf, rdx = len
 // ------------------------------------------------------------------
 fn void lrt_emit_send(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, -1)
+		return
+	}
 	asm.mov_ri(a, asm.RAX, SYS_SENDTO)
 	asm.mov_ri(a, asm.R10, 0)
 	asm.mov_ri(a, asm.R8, 0)
@@ -243,6 +342,10 @@ fn void lrt_emit_send(Asm a){
 //   out: rax = 字节数
 // ------------------------------------------------------------------
 fn void lrt_emit_recv(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, 0)
+		return
+	}
 	asm.mov_ri(a, asm.RAX, SYS_RECVFROM)
 	asm.mov_ri(a, asm.R10, 0)
 	asm.mov_ri(a, asm.R8, 0)
@@ -254,6 +357,10 @@ fn void lrt_emit_recv(Asm a){
 // close(fd)
 // ------------------------------------------------------------------
 fn void lrt_emit_close(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, 0)
+		return
+	}
 	asm.mov_ri(a, asm.RAX, SYS_CLOSE)
 	asm.syscall(a)
 }
@@ -266,6 +373,10 @@ fn void lrt_emit_close(Asm a){
 //   in: rax = type（SOCK_STREAM / SOCK_DGRAM）
 //   out: rax = fd（负数表示失败）
 fn void lrt_emit_socket_type(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, -1)
+		return
+	}
 	asm.mov_rr(a, asm.RSI, asm.RAX)
 	asm.mov_ri(a, asm.RAX, SYS_SOCKET)
 	asm.mov_ri(a, asm.RDI, AF_INET)
@@ -277,6 +388,10 @@ fn void lrt_emit_socket_type(Asm a){
 //   in: rdi = fd, rsi = buf, rdx = len, rcx = ip（网络字节序）, r9 = port（网络字节序）
 //   out: rax = 写入字节数（负数表示失败）
 fn void lrt_emit_sendto(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, -1)
+		return
+	}
 	var sa = lrt_slot(LRT_SOCKADDR_UDP)
 
 	// rax / rbx / rcx / r9 都要用作临时，先把实参压栈
@@ -313,6 +428,16 @@ fn void lrt_emit_sendto(Asm a){
 // rand() -> [0, 2^31) 的密码学安全随机整数
 //   getrandom(buf, 8, 0)；内核太旧或被 seccomp 拦掉时退回 /dev/urandom
 fn void lrt_emit_rand(Asm a){
+	if LRT_BARE {
+		// 裸机上没有随机源，用 rdtsc 凑一下（不保证密码学安全）
+		asm.b8(a, 0x0F)          // rdtsc
+		asm.b8(a, 0x31)
+		asm.shl_ri(a, asm.RDX, 32)
+		asm.or_rr(a, asm.RAX, asm.RDX)
+		asm.xor_rr(a, asm.RAX, asm.RDX)
+		asm.and_ri(a, asm.RAX, 0x7FFFFFFF)
+		return
+	}
 	var ok = asm.asm_label(a)
 	var fail = asm.asm_label(a)
 	var done = asm.asm_label(a)
@@ -364,6 +489,15 @@ fn void lrt_emit_rand(Asm a){
 // time() -> Unix 秒
 //   time(0)：syscall 201，rdi = 0 表示不写回
 fn void lrt_emit_time(Asm a){
+	if LRT_BARE {
+		// 裸机：用 rdtsc >> 20 当粗略秒数
+		asm.b8(a, 0x0F)          // rdtsc
+		asm.b8(a, 0x31)
+		asm.shl_ri(a, asm.RDX, 32)
+		asm.or_rr(a, asm.RAX, asm.RDX)
+		asm.shr_ri(a, asm.RAX, 20)
+		return
+	}
 	asm.mov_ri(a, asm.RAX, SYS_TIME)
 	asm.mov_ri(a, asm.RDI, 0)
 	asm.syscall(a)
@@ -374,6 +508,10 @@ fn void lrt_emit_time(Asm a){
 //   out: rax = 就绪的 fd 个数（0 超时，负数出错）
 // pollfd { int fd; short events; short revents; }：events = POLLIN(1)
 fn void lrt_emit_poll(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, 0)
+		return
+	}
 	var pfd = lrt_slot(LRT_POLLFD)
 	asm.mov_ea_r(a, pfd, asm.RAX)                 // fd（高 4 字节为 0，随后被 events 覆盖）
 	asm.mov_rr(a, asm.R10, asm.RDX)               // 先把 timeout 挪开：rdx 稍后要复用
@@ -423,6 +561,10 @@ var SYS_FSTAT: int = 5
 
 // 打开文件（只读）: openat(AT_FDCWD, path, O_RDONLY) -> fd
 fn void lrt_emit_open_ro(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, -1)
+		return
+	}
 	asm.mov_ri(a, asm.RAX, SYS_OPENAT)
 	asm.mov_ri(a, asm.RDI, -100)      // AT_FDCWD
 	asm.mov_rr(a, asm.RSI, asm.RCX)   // path
@@ -433,12 +575,20 @@ fn void lrt_emit_open_ro(Asm a){
 
 // 读: read(fd, buf, len)
 fn void lrt_emit_read(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, 0)
+		return
+	}
 	asm.mov_ri(a, asm.RAX, SYS_READ)
 	asm.syscall(a)
 }
 
 // 写文件：openat(O_WRONLY|O_CREAT|O_TRUNC) -> write -> close
 fn void lrt_emit_write_file_open(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, -1)
+		return
+	}
 	asm.mov_ri(a, asm.RAX, SYS_OPENAT)
 	asm.mov_ri(a, asm.RDI, -100)
 	asm.mov_rr(a, asm.RSI, asm.RCX)   // path
