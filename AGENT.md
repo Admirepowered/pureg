@@ -14,7 +14,7 @@ PureG 是一门小型静态类型语言。只有一条编译链：**纯自举**�
 | 自举 | 任意 `.pg` | Windows PE32/PE32+、Linux ELF64、裸机 ELF64 | **不需要**，纯手写机器码 |
 | 汇编 | `.pgs` | 扁平机器码（`arch/pasm.pg` 文本汇编器） | **不需要** |
 
-`pg.exe` 自己拼 x86 指令、PE/ELF 头和运行时，不依赖 CRT。网络与密码学库目前要求 64 位目标。
+`pg.exe` 自己拼 x86 指令、PE/ELF 头和运行时，不依赖 CRT。网络与密码学库同时支持 x64、x86（PE32）与 Linux ELF64；编译器构建时会将 `main.pg` 与 `src/` 下全部源码无损内置，编译时使用内置模块无需 `-I src`，也不必显式 `import`。
 
 ---
 
@@ -22,7 +22,8 @@ PureG 是一门小型静态类型语言。只有一条编译链：**纯自举**�
 
 ```
 main.pg                 ★ 编译器入口（驱动 + 前端 + 目标选择）
-src/core/pgc.pg         PureG 前端：词法/语法/类型检查
+src/core/pgc.pg         PureG 前端：词法/语法/类型检查与内置模块自动加载
+src/core/embed.pg       构建时自动生成的内置源码库（main.pg + src/**）
 src/core/emit.pg        Windows PE32/PE32+ 原生后端
 src/arch/asm.pg         x86/x64 指令编码器
 src/arch/pe.pg          PE 文件布局与导入表
@@ -32,7 +33,7 @@ src/plat/win/rt.pg      Windows 无 libc 运行时与网络原语
 src/plat/linux/lrt.pg   Linux syscall 运行时、TCP/UDP/poll
 src/plat/linux/emit_linux.pg  Linux / none 原生代码生成
 src/plat/none/          裸机目标：boot-none.pgs + bootsrc.pg
-src/net/                 字节工具、SHA、HMAC/PRF、AES-GCM（x64-only）
+src/net/                 字节工具、SHA-256/384/512、HMAC/HKDF、AES-GCM、X25519、P-256、DNS、TLS 1.2/1.3（x86/x64/Linux 通用）
 src/boot/pg0.c          C 写的第一代编译器
 runtime/pg_runtime.h    Phase A 各 stage 共用的 C 运行时
 examples/                示例程序与模块
@@ -151,10 +152,9 @@ Windows 后端按 AST 估算槽位并保留余量；Linux 后端为复杂网络/
 
 按风险从高到低排列。**新增已知问题时必须在此登记。**
 
-### TD-6 网络与密码学库当前为 x64-only
+### TD-6 网络与密码学库 32 位兼容（已修复）
 
-`src/net` 的 SHA-512、AES-GCM、TLS PRF 和后续椭圆曲线/大整数实现依赖 64 位 `int`。
-PE32 x86 仍可编译语言与编译器回归，但网络/TLS/crypto 测试由 runner 明确跳过。
+原 `src/net` 与 Windows 网络原语仅支持 64 位目标；现已完成 x86-32 适配（见 [0019](AGENT/0019-x86-https-and-embed-src.md)），Windows x86 / x64 与 Linux 均可运行 SHA-256/384/512、AES-GCM、X25519、P-256 及 TLS 1.2/1.3 HTTPS。
 
 ### TD-0 结构体字段必须递归初始化（已修复，留档警示）
 
@@ -295,3 +295,4 @@ PE32 x86 仍可编译语言与编译器回归，但网络/TLS/crypto 测试由 r
 | [0011](AGENT/0011-fixed-stack-frame-overflow.md) | 本轮 | 栈帧固定 256 字节导致局部槽溢出 |
 | [0012](AGENT/0012-bootstrap-loop-complete.md) | 本轮 | **自举闭环完成** + sb 扩容丢字节（最后一个根因） |
 | [0013](AGENT/0013-native-network-crypto.md) | 本轮 | 三端原生目标、网络原语、SHA/HMAC/AES-GCM 基础与回归测试 |
+| [0019](AGENT/0019-x86-https-and-embed-src.md) | 本轮 | Windows x86 HTTPS 完善、构建时内置全部源码与内置模块免导入 |

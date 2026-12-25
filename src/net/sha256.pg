@@ -133,12 +133,13 @@ public fn int[:] sha256_n(int[:] m, int off, int n){
 			tail.push(0)
 		}
 		block(h, tail, 0)
-		tail = bytes.new_bytes(56)
+		tail = bytes.new_bytes(0)
 	}
-	while tail.len() < 56 {
+	while tail.len() < 64 {
 		tail.push(0)
 	}
-	bytes.put64(tail, 56, n * 8)
+	bytes.put32(tail, 56, (n >>> 29) & 0xFFFFFFFF)
+	bytes.put32(tail, 60, (n << 3) & 0xFFFFFFFF)
 	block(h, tail, 0)
 
 	var out = bytes.new_bytes(32)

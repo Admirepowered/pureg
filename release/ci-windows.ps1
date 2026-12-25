@@ -1,4 +1,4 @@
-# Windows PE 自举验证
+﻿# Windows PE 自举验证
 #
 # 用法：
 #   pwsh release/ci-windows.ps1
@@ -286,26 +286,79 @@ if (-not (Test-Path $asmExe)) {
 }
 
 # --------------------------------------------------------------------
-# 5. 网络
+# 4.6 独立目录无 -I / 无 import 内置源码（x86 + x64）
 # --------------------------------------------------------------------
 Write-Host ""
-Write-Host "== 网络 http://baidu.com ==" -ForegroundColor Cyan
+Write-Host "== 内置源码（无 -I src / 无 import）==" -ForegroundColor Cyan
 
-$httpExe = Join-Path $work "http-win.exe"
-Remove-Item $httpExe -Force -ErrorAction SilentlyContinue
-$rbh = Invoke-Captured -FilePath $x64 `
-         -Arguments @('--target=x64', '-I', 'src', '-o', $httpExe, 'tests/whttp.pg') `
-         -Tag 'http-build'
-if (-not (Test-Path $httpExe)) {
-    Add-Failure "HTTP 客户端编译失败 (exit=$($rbh.ExitCode))"
-} else {
-    $rrh = Invoke-Captured -FilePath $httpExe -Arguments @() -Tag 'http-run'
-    Write-Host "  exit=$($rrh.ExitCode)"
-    if ($rrh.Stdout) { $rrh.Stdout.Trim() -split "`r?`n" | Select-Object -First 8 | ForEach-Object { "    $_" } }
-    if ($rrh.Stdout -match 'HTTP/1.0 301') {
-        Write-Host "    OK" -ForegroundColor Green
+$isoDir = Join-Path $work 'iso'
+New-Item -ItemType Directory -Path $isoDir -Force | Out-Null
+$isoSrc = Join-Path $isoDir 'embed_t.pg'
+$embedCode = @'
+fn void main(){
+	var h = sha256.hex32(sha256.sha256_str("abc"))
+	var k = bytes.unhex("000102030405060708090a0b0c0d0e0f")
+	var ctx = gcm.prepare(k)
+	var ct = gcm.encrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), bytes.from_str("hi"))
+	var pt = gcm.decrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), ct)
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" {
+		os.print("EMBED_OK\n")
+		return
+	}
+	os.print("EMBED_FAIL\n")
+	os.exit(1)
+}
+'@
+Set-Content -Path $isoSrc -Value $embedCode -Encoding UTF8
+
+Push-Location $isoDir
+try {
+    foreach ($t in @('x86', 'x64')) {
+        $exe = if ($t -eq 'x86') { $x86 } else { $x64 }
+        $emOut = Join-Path $isoDir "embed-$t.exe"
+        Remove-Item $emOut -Force -ErrorAction SilentlyContinue
+        $re1 = Invoke-Captured -FilePath $exe -Arguments @("--target=$t", '-o', $emOut, $isoSrc) -Tag "embed-build-$t"
+        if (-not (Test-Path $emOut)) {
+            Add-Failure "$t 内置源码无 import 编译失败 (exit=$($re1.ExitCode))"
+            continue
+        }
+        $re2 = Invoke-Captured -FilePath $emOut -Arguments @() -Tag "embed-run-$t"
+        $eg = if ($re2.Stdout) { $re2.Stdout.Trim() } else { '' }
+        Write-Host "  [$t] exit=$($re2.ExitCode) got='$eg'"
+        if ($re2.ExitCode -eq 0 -and $eg -eq 'EMBED_OK') {
+            Write-Host "    OK" -ForegroundColor Green
+        } else {
+            Add-Failure "$t 内置源码运行结果不符 ('$eg')"
+        }
+    }
+} finally {
+    Pop-Location
+}
+
+# --------------------------------------------------------------------
+# 5. 网络（x64 + x86）
+# --------------------------------------------------------------------
+Write-Host ""
+Write-Host "== 网络 http://baidu.com（x64 + x86）==" -ForegroundColor Cyan
+
+foreach ($t in @('x64', 'x86')) {
+    $exe = if ($t -eq 'x86') { $x86 } else { $x64 }
+    $httpExe = Join-Path $work "http-win-$t.exe"
+    Remove-Item $httpExe -Force -ErrorAction SilentlyContinue
+    $rbh = Invoke-Captured -FilePath $exe `
+             -Arguments @("--target=$t", '-o', $httpExe, 'tests/whttp.pg') `
+             -Tag "http-build-$t"
+    if (-not (Test-Path $httpExe)) {
+        Add-Failure "$t HTTP 客户端编译失败 (exit=$($rbh.ExitCode))"
     } else {
-        Add-Failure "HTTP 未返回预期状态行"
+        $rrh = Invoke-Captured -FilePath $httpExe -Arguments @() -Tag "http-run-$t"
+        Write-Host "  [$t] exit=$($rrh.ExitCode)"
+        if ($rrh.Stdout) { $rrh.Stdout.Trim() -split "`r?`n" | Select-Object -First 4 | ForEach-Object { "    $_" } }
+        if ($rrh.Stdout -match 'HTTP/1.0 301') {
+            Write-Host "    OK" -ForegroundColor Green
+        } else {
+            Add-Failure "$t HTTP 未返回预期状态行"
+        }
     }
 }
 

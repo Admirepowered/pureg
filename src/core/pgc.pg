@@ -10,6 +10,8 @@
 // 词法/语法/类型检查/代码生成全部在同一个文件里，
 // 用 stage0 支持的最小子集写成。
 
+import embed
+
 // ------------------------------------------------------------------
 // 常量
 // ------------------------------------------------------------------
@@ -1449,7 +1451,7 @@ fn string check_expr(Node e, string hint){
 			e.csym = g
 			return e.tname
 		}
-		if e.sval == "os" || is_os_import(e.sval) {
+		if e.sval == "os" || is_os_import(e.sval) || has_mod(e.sval) {
 			e.tname = "module"
 			return e.tname
 		}
@@ -1859,51 +1861,188 @@ fn bool has_slash(string name){
 	return false
 }
 
+fn bool str_starts(string s, string p){
+	if s.len() < p.len() { return false }
+	return s.sub(0, p.len()).eq(p)
+}
+
+fn string dot_to_slash(string name){
+	var sb = os.sb()
+	var i = 0
+	while i < name.len() {
+		var c = name.at(i)
+		if c == 46 { sb.pushChar(47) } else { sb.pushChar(c) }
+		i = i + 1
+	}
+	sb.pushChar(0)
+	return sb.str()
+}
+
+fn bool strlist_has(StringList l, string s){
+	var i = 0
+	while i < l.items.len() {
+		if l.items[i].eq(s) { return true }
+		i = i + 1
+	}
+	return false
+}
+
+fn bool has_mod_loaded(string mod_name){
+	var i = 0
+	while i < loaded.items.len() {
+		if strip_ext(loaded.items[i]).eq(mod_name) { return true }
+		i = i + 1
+	}
+	return false
+}
+
+fn void collect_let_names(Node n, StringList locals){
+	if n.kind == N_LET {
+		if !strlist_has(locals, n.sval) {
+			locals.items.push(n.sval)
+		}
+	}
+	var i = 0
+	while i < nkids(n) {
+		collect_let_names(kid(n, i), locals)
+		i = i + 1
+	}
+}
+
+fn void scan_implicit_node(Node n, string self_mod, StringList mod_decls, StringList locals, StringList out){
+	if n.kind == N_FIELDACC {
+		if nkids(n) > 0 {
+			var b = kid(n, 0)
+			if b.kind == N_IDENT {
+				var id = b.sval
+				if !id.eq("os") {
+					if !id.eq(self_mod) {
+						if !strlist_has(locals, id) {
+							if !strlist_has(mod_decls, id) {
+								if !has_struct(id) {
+									if !strlist_has(out, id) {
+										if embed.mod_path(id).len() > 0 {
+											out.items.push(id)
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	var i = 0
+	while i < nkids(n) {
+		scan_implicit_node(kid(n, i), self_mod, mod_decls, locals, out)
+		i = i + 1
+	}
+}
+
+fn void collect_implicit_mods(Node m, string self_mod, StringList out){
+	var mod_decls = StringList.new()
+	var i = 0
+	while i < nkids(m) {
+		var d = kid(m, i)
+		if d.kind == N_GLOBAL || d.kind == N_STRUCT {
+			if !strlist_has(mod_decls, d.sval) {
+				mod_decls.items.push(d.sval)
+			}
+		}
+		i = i + 1
+	}
+	i = 0
+	while i < nkids(m) {
+		var d2 = kid(m, i)
+		if d2.kind == N_GLOBAL {
+			if nkids(d2) > 0 {
+				var empty_loc = StringList.new()
+				scan_implicit_node(kid(d2, 0), self_mod, mod_decls, empty_loc, out)
+			}
+		}
+		if d2.kind == N_FUNC {
+			var locals = StringList.new()
+			var p = 0
+			while p < nkids(d2) - 1 {
+				var pn = kid(d2, p).sval
+				if !strlist_has(locals, pn) { locals.items.push(pn) }
+				p = p + 1
+			}
+			var body = kid(d2, nkids(d2) - 1)
+			collect_let_names(body, locals)
+			scan_implicit_node(body, self_mod, mod_decls, locals, out)
+		}
+		i = i + 1
+	}
+}
+
 // import 查找顺序：
-//   1) 带路径的名字（a/b）：先按「项目根相对」找，即 a/b.pg
-//      这样根目录的 main.pg 写 `import src.suanshu` 直接命中 src/suanshu.pg
-//   2) 同级目录：发起 import 的文件所在目录下的 <name>.pg
-//   3) src/ 目录：标准库（asm/pe/rt/x86/emit/pgc 等），
-//      让 src/ 内的文件可以互相 `import asm`
-//   4) -I 追加的目录，按命令行顺序
+//   1) 若 from_file 来自内置源码（@embed/...），先在内置同级与内置库中查找
+//   2) 带路径的名字（a/b）：先按「项目根相对」找，即 a/b.pg
+//   3) 同级目录：发起 import 的文件所在目录下的 <name>.pg
+//   4) src/ 及其全部子目录（含 net / core / arch / plat 等）
+//   5) -I 追加的目录，按命令行顺序
+//   6) 编译器内置源码（core/embed.pg），无需 -I src 或本地 src/ 目录
 fn string resolve_import(string from_file, string name){
 	var cand = ""
-	// 1) 带路径 -> 项目根相对
-	if has_slash(name) {
-		cand = name + ".pg"
+	var slash = dot_to_slash(name)
+	var from_embed = str_starts(from_file, "@embed/")
+
+	// 1) 来自内置源码的 import 优先保持在内置源码空间中解析
+	if from_embed {
+		var rel = from_file.sub(7, from_file.len())
+		var same = dirname_of(rel) + "/" + slash + ".pg"
+		if embed.has_path(same) { return "@embed/" + same }
+		var ep0 = embed.resolve_path(slash)
+		if ep0.len() > 0 { return "@embed/" + ep0 }
+	}
+	// 2) 带路径 -> 项目根相对
+	if has_slash(slash) {
+		cand = slash + ".pg"
 		if os.exists(cand) { return cand }
 	}
-	// 2) 同级
-	cand = dirname_of(from_file) + "/" + name + ".pg"
-	if os.exists(cand) { return cand }
-	// 3) src/ 及其子目录兜底（裸名可以在任一子目录里）
-	cand = "src/" + name + ".pg"
+	// 3) 同级
+	if !from_embed {
+		cand = dirname_of(from_file) + "/" + slash + ".pg"
+		if os.exists(cand) { return cand }
+	}
+	// 4) src/ 及其子目录兜底（裸名可以在任一子目录里）
+	cand = "src/" + slash + ".pg"
 	if os.exists(cand) { return cand }
 	cand = "src/core/" + name + ".pg"
 	if os.exists(cand) { return cand }
 	cand = "src/arch/" + name + ".pg"
 	if os.exists(cand) { return cand }
+	cand = "src/arch/x64/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	cand = "src/arch/x86/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	cand = "src/net/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	cand = "src/plat/" + name + ".pg"
+	if os.exists(cand) { return cand }
 	cand = "src/plat/win/" + name + ".pg"
 	if os.exists(cand) { return cand }
 	cand = "src/plat/linux/" + name + ".pg"
 	if os.exists(cand) { return cand }
-	// 带点号的模块名（arch.asm / plat.win.rt）在换成 / 之后也能命中
-	var slash = ""
-	var di = 0
-	while di < name.len() {
-		if name.at(di) == 46 { slash = slash + "/" } else { slash = slash + name.sub(di, di + 1) }
-		di = di + 1
-	}
-	cand = "src/" + slash + ".pg"
+	cand = "src/plat/none/" + name + ".pg"
 	if os.exists(cand) { return cand }
-	// 4) -I
+	// 5) -I
 	var i = 0
 	while i < include_dirs.items.len() {
-		cand = include_dirs.items[i] + "/" + name + ".pg"
+		cand = include_dirs.items[i] + "/" + slash + ".pg"
 		if os.exists(cand) { return cand }
+		if !slash.eq(name) {
+			cand = include_dirs.items[i] + "/" + name + ".pg"
+			if os.exists(cand) { return cand }
+		}
 		i = i + 1
 	}
-	die("cannot find module '" + name + "' (looked for " + name + ".pg in project root, same dir, src/, and -I dirs)")
+	// 6) 编译器内置源码兜底
+	var ep = embed.resolve_path(slash)
+	if ep.len() > 0 { return "@embed/" + ep }
+	die("cannot find module '" + name + "' (looked for " + name + ".pg in project root, same dir, src/, -I dirs, and embedded stdlib)")
 	return ""
 }
 
@@ -1943,7 +2082,12 @@ fn void add_module_sigs(string base, Node m){
 
 fn void load_module(string path){
 	if is_loaded(path) { return }
-	var src = os.readFile(path)
+	var src = ""
+	if str_starts(path, "@embed/") {
+		src = embed.get_by_path(path.sub(7, path.len()))
+	} else {
+		src = os.readFile(path)
+	}
 	if src.len() == 0 {
 		die("cannot read source file '" + path + "'")
 	}
@@ -1968,6 +2112,20 @@ fn void load_module(string path){
 			}
 		}
 		i = i + 1
+	}
+	// 自动按需加载源码中直接引用但未显式 import 的内置 src/ 模块
+	var auto_mods = StringList.new()
+	collect_implicit_mods(m, base, auto_mods)
+	var ai = 0
+	while ai < auto_mods.items.len() {
+		var mn = auto_mods.items[ai]
+		if !has_mod_loaded(mn) {
+			var mp = embed.mod_path(mn)
+			if mp.len() > 0 {
+				load_module(resolve_import(path, mp))
+			}
+		}
+		ai = ai + 1
 	}
 	mods.items.push(mkmod(base, m))
 	add_module_sigs(base, m)

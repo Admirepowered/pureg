@@ -115,17 +115,13 @@ fn int[:] transcript_hash(){
 // 记录层
 // ===================================================================
 
-// nonce = iv XOR seq（seq 放末 8 字节）
+// nonce = iv XOR seq（seq 放末 8 字节大端；高 4 字节为 0，兼容 32/64 位）
 fn int[:] make_nonce(int[:] iv, int seq){
 	var n = bytes.clone(iv)
-	// seq 写入末 8 字节（大端）
-	var i = 0
-	while i < 8 {
-		var sh = (7 - i) * 8
-		var b = (seq >>> sh) & 0xFF
-		n[4 + i] = n[4 + i] ^ b
-		i = i + 1
-	}
+	n[8] = n[8] ^ ((seq >>> 24) & 0xFF)
+	n[9] = n[9] ^ ((seq >>> 16) & 0xFF)
+	n[10] = n[10] ^ ((seq >>> 8) & 0xFF)
+	n[11] = n[11] ^ (seq & 0xFF)
 	return n
 }
 
@@ -594,10 +590,10 @@ public fn bool connect(string host, int port, int[:] random){
 	 	return false
 	 }
 
-	// 解析域名：先试字面 IP
+	// 解析域名：先试字面 IP（32 位有符号下高八位 >= 128 会是负数，不能写 > 0）
 	var ip = 0
 	var literal = bytes.parse_ip(host)
-	if literal > 0 { ip = literal }
+	if literal != -1 { ip = literal }
 	if ip == 0 { ip = dns.resolve(host) }
 	 if ip == 0 {
 	 	fail("域名解析失败")
@@ -698,11 +694,15 @@ public fn bool connect(string host, int port, int[:] random){
 }
 
 
-// 读一条应用数据记录
+// 读一条应用数据记录（跳过服务端在握手后发出的 NewSessionTicket 等 post-handshake 握手记录）
 public fn int[:] read_app(){
-	if !rec_recv() { return bytes.new_bytes(0) }
-	if REC_TYPE != 23 { return bytes.new_bytes(0) }
-	return REC_DATA
+	while true {
+		if !rec_recv() { return bytes.new_bytes(0) }
+		if REC_TYPE == 22 { continue }
+		if REC_TYPE != 23 { return bytes.new_bytes(0) }
+		return REC_DATA
+	}
+	return bytes.new_bytes(0)
 }
 
 // 发一条应用数据

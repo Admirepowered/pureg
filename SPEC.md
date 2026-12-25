@@ -33,7 +33,7 @@ sb        字节缓冲，支持二进制数据
 ```
 
 x64 PE32+ 与 ELF64 的 `int` 为 64 位；x86 PE32 的 `int` 为 32 位并截断低位。
-网络和密码学库要求 64 位目标。数组是引用类型，结构体和整数按值语义由后端实现。
+网络和密码学库已全面适配 32 位与 64 位目标（Windows x86 / x64 与 Linux ELF64 均可运行）。数组是引用类型，结构体和整数按值语义由后端实现。
 
 ---
 
@@ -104,7 +104,7 @@ src/net/              bytes、SHA-256/384/512、HMAC-SHA256/TLS PRF、AES-128-GC
 
 `src/net/bytes.pg` 提供字节数组、大小端读写、切片、拼接、比较和 hex 工具。
 SHA-2 遵循 FIPS 180-4；HMAC 遵循 FIPS 198-1；TLS PRF 使用 RFC 5246 的 P_SHA256；
-AES-128 遵循 FIPS 197；GCM 遵循 NIST SP 800-38D。上述密码学模块当前要求 x64/ELF64 或 PE32+ 目标。
+AES-128 遵循 FIPS 197；GCM 遵循 NIST SP 800-38D；X25519 / P-256 与 TLS 1.3 / TLS 1.2 支持 x86、x64 与 Linux ELF64 目标。编译器构建时会内嵌 `src/` 全部源码，用户程序可直接调用内置模块而无需 `-I src` 或显式 `import`。
 
 ---
 

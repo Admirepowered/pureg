@@ -28,6 +28,11 @@ TAG="${RELEASE_TAG:-v0.1.8}"
 REPO="${GITHUB_REPOSITORY:-Admirepowered/pureg}"
 mkdir -p "$OUT" build
 
+if command -v python3 >/dev/null 2>&1 && [ -f tools/gen-embed.py ]; then
+    echo "== 内置编译器与标准库源码 (src/core/embed.pg) =="
+    python3 tools/gen-embed.py
+fi
+
 # --------------------------------------------------------------------
 # 1. 找引导编译器
 # --------------------------------------------------------------------

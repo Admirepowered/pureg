@@ -23,9 +23,13 @@ var ELF_PAGE: int = 0x1000
 
 // 节/段 RVA（相对基址）
 var ELF_TEXT_RVA: int = 0x1000
-// .data 的 RVA：由 elf_build 按代码实际长度确定后写回，
-// 保证代码里的绝对地址与文件布局一致。
+// .data 的 RVA：默认 0x100000（1MB），大型程序（如内嵌全量源码的编译器本体）
+// 由 emit_linux 在代码生成前通过 elf_set_data_rva 提高到 0x200000，防止 .text 越界。
 var ELF_DATA_RVA: int = 0x100000
+
+public fn void elf_set_data_rva(int rva){
+	ELF_DATA_RVA = rva
+}
 
 // ELF 常量
 var ET_EXEC: int = 2

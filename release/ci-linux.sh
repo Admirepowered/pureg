@@ -135,6 +135,35 @@ if ! echo "$AOUT" | grep -q 'after'; then
 fi
 echo "  OK"
 
+# ---------- 2.7 内置源码（无 -I src / 无 import） ----------
+echo
+echo "== 内置源码（无 -I src / 无 import）=="
+mkdir -p "$WORK/iso"
+cat > "$WORK/iso/embed_t.pg" <<'EOF'
+fn void main(){
+	var h = sha256.hex32(sha256.sha256_str("abc"))
+	var k = bytes.unhex("000102030405060708090a0b0c0d0e0f")
+	var ctx = gcm.prepare(k)
+	var ct = gcm.encrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), bytes.from_str("hi"))
+	var pt = gcm.decrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), ct)
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" {
+		os.print("EMBED_OK\n")
+		return
+	}
+	os.print("EMBED_FAIL\n")
+	os.exit(1)
+}
+EOF
+( cd "$WORK/iso" && "$NEW_BIN" --target=linux -o "$WORK/iso/embed_t.elf" "$WORK/iso/embed_t.pg" )
+chmod +x "$WORK/iso/embed_t.elf"
+EOUT=$("$WORK/iso/embed_t.elf")
+echo "  $EOUT"
+if [ "$EOUT" != "EMBED_OK" ]; then
+  echo "::error::内置源码无 import 测试失败"
+  exit 1
+fi
+echo "  OK"
+
 # ---------- 3. 网络 ----------
 echo
 echo "== 网络 http://baidu.com =="

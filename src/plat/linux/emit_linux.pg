@@ -1370,8 +1370,6 @@ fn void lgen_call(LCtx c, pgc.Node e){
 			asm.mov_rm(a, asm.R8, asm.RBP, vI)
 			asm.inc_r(a, asm.R8)
 			asm.mov_mr(a, asm.RBP, vI, asm.R8)
-			asm.cmp_ri(a, asm.R8, 4096)
-			asm.jcc(a, asm.CC_GE, uneq, 0)
 			asm.jmp_rel32(a, eq, 0)
 			asm.asm_bind(a, uneq)
 			asm.mov_ri(a, asm.RCX, 0)
@@ -2136,6 +2134,14 @@ fn int build_common(string entry, string out_path){
 			j = j + 1
 		}
 		mi = mi + 1
+	}
+
+	// 内嵌源码的编译器本体 .text 会接近或超过 1MB，在生成任何指令前把 .data RVA
+	// 抬高到 2MB，确保 .text 绝不覆盖 .data；普通程序与裸机保持 1MB 布局不变。
+	if !LBARE && LPool.len() > 65536 {
+		elf.elf_set_data_rva(0x200000)
+	} else {
+		elf.elf_set_data_rva(0x100000)
 	}
 
 	// 池放在代码最前，先占位

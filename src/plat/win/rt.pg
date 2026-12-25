@@ -22,6 +22,7 @@ struct RtImports {
 	public int ws2_socket
 	public int ws2_connect
 	public int ws2_send
+	public int ws2_sendto
 	public int ws2_recv
 	public int ws2_closesocket
 	public int get_std_handle
@@ -121,6 +122,7 @@ fn RtImports rt_imports(PeImage p){
 	r.ws2_socket = pe.pe_import_from(p, WS2_DLL, "socket")
 	r.ws2_connect = pe.pe_import_from(p, WS2_DLL, "connect")
 	r.ws2_send = pe.pe_import_from(p, WS2_DLL, "send")
+	r.ws2_sendto = pe.pe_import_from(p, WS2_DLL, "sendto")
 	r.ws2_recv = pe.pe_import_from(p, WS2_DLL, "recv")
 	r.ws2_closesocket = pe.pe_import_from(p, WS2_DLL, "closesocket")
 	r.ws2_gethostbyname = pe.pe_import_from(p, WS2_DLL, "gethostbyname")
@@ -709,8 +711,10 @@ fn void rt_emit_itoa(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RSI)
 	asm.push_r(a, asm.RDI)
 
-	// 从 buf+40 往前填数字，保留 buf[0..24] 给结果
-	asm.mov_ri(a, asm.RBX, buf + 40)
+	// 从 buf+31 往前填数字并先写 NUL（RT_NUMBUF=16，RT_ARGC=48，[16,48) 有 32 字节，
+	// 足够放最长 20 字符的 64 位整数；以前用 buf+40 在 x86 上会落到 RT_TMP1=56 且缺 NUL）
+	asm.mov_ri(a, asm.RBX, buf + 31)
+	asm.mov_bmi(a, asm.RBX, 0, 0)
 	asm.mov_ri(a, asm.RSI, 0)
 	asm.cmp_ri(a, asm.RAX, 0)
 	asm.jcc(a, asm.CC_GE, lbl_digits, 0)
@@ -1183,6 +1187,7 @@ fn void gen_arr_grow_bytes(Asm a, PeImage p, RtImports r){
 	asm.shl_ri(a, asm.RCX, 1)                    // newcap
 	asm.push_r(a, asm.RCX)
 	asm.mov_rr(a, asm.RAX, asm.RCX)
+	asm.add_ri(a, asm.RAX, 1)                    // 多留 1 字节给 sb.str() 写结尾 NUL
 	rt_emit_alloc(a, p, r)
 	asm.mov_rr(a, asm.RDI, asm.RAX)              // rdi = newdata
 
@@ -1473,8 +1478,9 @@ fn void rt_emit_index_of(Asm a, PeImage p, RtImports r){
 // rt_slot 在 x64 下把偏移翻倍，所以这里的数值要按「不被翻倍后仍不冲突」来选。
 var RT_WSA_INITED: int = 88    // 是否已 WSAStartup（0x10B0）
 var RT_SOCKADDR: int = 1024    // sockaddr_in 16 字节
-var RT_WSA: int = 1040         // WSADATA（约 400 字节）
-var RT_RECVBUF: int = 4096     // 接收缓冲（x64 下 rt_slot 翻倍到 8192，全局变量区从 512 起、向上增长，互不重叠）
+var RT_WSA: int = 1040         // WSADATA（约 408 字节）
+var RT_SOCKADDR_UDP: int = 1488 // UDP sendto 用的 sockaddr_in 16 字节
+var RT_RECVBUF: int = 4096     // 接收缓冲（x64 下 rt_slot 翻倍到 8192；全局变量区在 45056 之后，互不重叠）
 var RT_RECVBUF_SIZE: int = 32768
 
 // rt_emit_alloc 保存/恢复 rsp 用的专用槽（.data 内 0xF8 偏移，
@@ -1508,20 +1514,30 @@ fn void rt_emit_socket(Asm a, PeImage p, RtImports r){
 	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_socket), 3)
 }
 
+// socket(AF_INET=2, SOCK_DGRAM=2, 0) -> fd
+fn void rt_emit_socket_udp(Asm a, PeImage p, RtImports r){
+	asm.win_arg_i(a, 2)
+	asm.win_arg_i(a, 2)
+	asm.win_arg_i(a, 0)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_socket), 3)
+}
+
 // connect(fd, ip_be, port_be)
-//   in: rcx = fd, rdx = ip, r8 = port
+//   in: rcx = fd, rdx = ip, rsi = port
 fn void rt_emit_connect(Asm a, PeImage p, RtImports r){
 	var sa = rt_slot(RT_SOCKADDR)
+	asm.push_r(a, asm.RBX)
 
 	// sockaddr_in
 	asm.mov_ri(a, asm.RAX, sa)
 	asm.mov_ri(a, asm.RBX, 2)                 // sin_family = AF_INET
-	asm.shl_ri(a, asm.R8, 16)                 // port 移到高 16 位
-	asm.add_rr(a, asm.RBX, asm.R8)
-	asm.mov_mr(a, asm.RAX, 0, asm.RBX)        // family + port
-	asm.mov_mr(a, asm.RAX, 4, asm.RDX)        // sin_addr
+	asm.shl_ri(a, asm.RSI, 16)                // port 移到高 16 位
+	asm.add_rr(a, asm.RBX, asm.RSI)
+	asm.mov_mr32(a, asm.RAX, 0, asm.RBX)      // family + port
+	asm.mov_mr32(a, asm.RAX, 4, asm.RDX)      // sin_addr
 	asm.mov_ri(a, asm.RBX, 0)
-	asm.mov_mr(a, asm.RAX, 8, asm.RBX)        // sin_zero
+	asm.mov_mr32(a, asm.RAX, 8, asm.RBX)      // sin_zero[0..3]
+	asm.mov_mr32(a, asm.RAX, 12, asm.RBX)     // sin_zero[4..7]
 
 	asm.win_arg_r(a, asm.RCX)                 // fd
 	asm.mov_ri(a, asm.RBX, sa)
@@ -1529,26 +1545,53 @@ fn void rt_emit_connect(Asm a, PeImage p, RtImports r){
 	asm.win_arg_i(a, 16)                      // sizeof
 	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_connect), 3)
 	asm.sext_rax(a)
+	asm.pop_r(a, asm.RBX)
 }
 
 // send(fd, buf, len)
-//   in: rcx = fd, rdx = buf, r8 = len
+//   in: rcx = fd, rdx = buf, rsi = len
 fn void rt_emit_send(Asm a, PeImage p, RtImports r){
 	asm.win_arg_r(a, asm.RCX)
 	asm.win_arg_r(a, asm.RDX)
-	asm.win_arg_r(a, asm.R8)
+	asm.win_arg_r(a, asm.RSI)
 	asm.win_arg_i(a, 0)
 	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_send), 4)
 	asm.sext_rax(a)
 }
 
+// sendto(fd, buf, len, ip_be, port_be)
+//   in: rcx = fd, rdx = buf, rsi = len, rdi = ip, rax = port_be
+fn void rt_emit_sendto(Asm a, PeImage p, RtImports r){
+	var sa = rt_slot(RT_SOCKADDR_UDP)
+	asm.push_r(a, asm.RBX)
+
+	asm.shl_ri(a, asm.RAX, 16)
+	asm.add_ri(a, asm.RAX, 2)                 // sin_family = AF_INET | (port_be << 16)
+	asm.mov_ri(a, asm.RBX, sa)
+	asm.mov_mr32(a, asm.RBX, 0, asm.RAX)      // family + port
+	asm.mov_mr32(a, asm.RBX, 4, asm.RDI)      // sin_addr
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.mov_mr32(a, asm.RBX, 8, asm.RAX)      // sin_zero[0..3]
+	asm.mov_mr32(a, asm.RBX, 12, asm.RAX)     // sin_zero[4..7]
+
+	asm.win_arg_r(a, asm.RCX)                 // fd
+	asm.win_arg_r(a, asm.RDX)                 // buf
+	asm.win_arg_r(a, asm.RSI)                 // len
+	asm.win_arg_i(a, 0)                       // flags
+	asm.win_arg_i(a, sa)                      // &sockaddr
+	asm.win_arg_i(a, 16)                      // sizeof
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_sendto), 6)
+	asm.sext_rax(a)
+	asm.pop_r(a, asm.RBX)
+}
+
 // recv(fd, buf, len)
-//   in: rcx = fd, rdx = buf, r8 = len
+//   in: rcx = fd, rdx = buf, rsi = len
 //   out: rax = 字节数；<= 0 表示出错或对端已关闭
 fn void rt_emit_recv(Asm a, PeImage p, RtImports r){
 	asm.win_arg_r(a, asm.RCX)
 	asm.win_arg_r(a, asm.RDX)
-	asm.win_arg_r(a, asm.R8)
+	asm.win_arg_r(a, asm.RSI)
 	asm.win_arg_i(a, 0)
 	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_recv), 4)
 	asm.sext_rax(a)
@@ -1561,15 +1604,14 @@ fn void rt_emit_closesocket(Asm a, PeImage p, RtImports r){
 }
 
 // ------------------------------------------------------------------
-// 以下为 TLS / HTTPS 补充的原语。只保证 x64 目标正确：
-// 协议栈本身用 64 位整数写成，x86（PE32）目标上库会直接报错退出。
+// 以下为 TLS / HTTPS 补充的原语（同时支持 x86 与 x64 目标）。
 // ------------------------------------------------------------------
 
-// 网络原语的临时槽。编号落在 [88, 1024) 这段空闲区，
-// x64 下 rt_slot 把偏移翻倍，仍远小于全局变量起始处（512）。
+// 网络原语的临时槽。RT_POLLPFD 避开 0xE8/0xF0/0xF8（RSP 保存槽）
+// 与 256..319（x64 实参暂存区）。
 var RT_RANDBUF: int = 96     // 4 字节随机数缓冲
 var RT_FILETIME: int = 104   // 8 字节 FILETIME
-var RT_POLLPFD: int = 112    // WSAPOLLFD：fd + events + revents
+var RT_POLLPFD: int = 160    // WSAPOLLFD：fd + events + revents
 
 // gethostbyname(host) -> IPv4
 //   in: rcx = 主机名（NUL 结尾字符串）
@@ -1623,12 +1665,36 @@ fn void rt_emit_rand(Asm a, PeImage p, RtImports r){
 // time() -> Unix 秒
 //   GetSystemTimeAsFileTime 得到 1601-01-01 起的 100ns 计数，
 //   除以 10^7 再减去 1601 到 1970 的秒数。
-//   x64 的 mov_r_ea 读 8 字节，RT_FILETIME 槽本身也是 8 字节宽，正好。
+//   x86 下先做 64 位无符号减法再 div 10^7；x64 直接 64 位运算。
 fn void rt_emit_time(Asm a, PeImage p, RtImports r){
-	asm.mov_ri(a, asm.RCX, rt_slot(RT_FILETIME))
+	var ft = rt_slot(RT_FILETIME)
+	asm.mov_ri(a, asm.RCX, ft)
 	asm.win_arg_r(a, asm.RCX)
 	asm.win_call(a, pe.pe_iat_addr(p, r.get_sys_time), 1)
-	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_FILETIME))
+	if !asm.is64(a) {
+		// 1601->1970 差值：11644473600 * 10^7 = 0x019DB1DE_D53E8000
+		asm.mov_r_ea(a, asm.RAX, ft)
+		asm.mov_r_ea(a, asm.RDX, ft + 4)
+		// sub eax, 0xD53E8000
+		asm.b8(a, 0x2D)
+		asm.b8(a, 0x00)
+		asm.b8(a, 0x80)
+		asm.b8(a, 0x3E)
+		asm.b8(a, 0xD5)
+		// sbb edx, 0x019DB1DE
+		asm.b8(a, 0x81)
+		asm.b8(a, 0xDA)
+		asm.b8(a, 0xDE)
+		asm.b8(a, 0xB1)
+		asm.b8(a, 0x9D)
+		asm.b8(a, 0x01)
+		// mov ecx, 10000000 ; div ecx (edx:eax / ecx -> eax)
+		asm.mov_ri(a, asm.RCX, 10000000)
+		asm.b8(a, 0xF7)
+		asm.b8(a, 0xF1)
+		return
+	}
+	asm.mov_r_ea(a, asm.RAX, ft)
 	asm.mov_ri(a, asm.RCX, 10000000)
 	asm.push_r(a, asm.RCX)
 	asm.cdq(a)
@@ -1663,15 +1729,14 @@ fn void rt_emit_poll(Asm a, PeImage p, RtImports r){
 	if asm.is64(a) { ev_off = 8 }
 
 	asm.mov_ea_r(a, pfd, asm.RCX)                 // fd
-	asm.mov_rr(a, asm.R9, asm.RDX)                // 先把 timeout 挪开：rdx 稍后要放 count
+	asm.mov_rr(a, asm.RSI, asm.RDX)               // 先把 timeout 挪开：rdx 稍后要放 count
 	asm.mov_ri(a, asm.RAX, pfd)
 	asm.mov_mi(a, asm.RAX, ev_off, 0x0300)        // events + revents
 	asm.mov_rr(a, asm.RCX, asm.RAX)
 	asm.mov_ri(a, asm.RDX, 1)                     // count = 1
-	asm.mov_rr(a, asm.R8, asm.R9)
 	asm.win_arg_r(a, asm.RCX)
 	asm.win_arg_r(a, asm.RDX)
-	asm.win_arg_r(a, asm.R8)
+	asm.win_arg_r(a, asm.RSI)
 	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_poll), 3)
 	asm.sext_rax(a)
 }

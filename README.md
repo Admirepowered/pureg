@@ -4,7 +4,7 @@
 引导源码反复自举到 fixpoint，不经过任何 C 引导链；原生后端直接生成
 Windows PE32/PE32+、Linux ELF64 和裸机 ELF64，不依赖 gcc/ld 生成目标程序。
 
-网络与密码学库目前限定 64 位目标；x86 PE32 保留语言/编译器兼容回归。
+网络与密码学库（SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256、DNS、TLS 1.2/1.3）现已同时支持 Windows x86、Windows x64 与 Linux ELF64；编译器在构建时会内置 `main.pg` 与 `src/` 下全部源码，独立二进制编译引用网络/标准库模块时无需传 `-I src`，也无需在源码中显式 `import`。
 
 ## 目标与目录
 
@@ -99,9 +99,8 @@ CI（`release/ci-linux.sh` / `release/ci-windows.ps1`）与
 
 - ✅ x64 PE32+、x86 PE32、Linux ELF64 三端自举到 fixpoint
 - ✅ 裸机目标 `--target=none`（PVH ELF64，QEMU 可跑）
-- ✅ `.pgs` 文本汇编器（`arch/pasm.pg`）
-- ✅ 网络运行时基础原语
-- ✅ SHA-256/384/512、HMAC-SHA256/TLS PRF、AES-128-GCM
-- 🚧 P-256、RSA/X.509、证书链和 TLS 1.2/HTTPS 仍在实现
-- 🚧 crypto/TLS 只支持 64 位目标
+- ✅ `.pgs` 文本汇编器（`arch/pasm.pg`）与内联汇编 `asm { ... }`
+- ✅ 构建时内置编译器及 `src/` 全部源码，内置网络与标准库模块无需 `-I src` 或显式 `import`
+- ✅ Windows x86 / x64 与 Linux 全端网络原语、SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256、TLS 1.2 / TLS 1.3 HTTPS
+- 🚧 证书链 / X.509 签名校验仍在实现
 - 🚧 float 仍按整数路径处理

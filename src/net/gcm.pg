@@ -9,50 +9,70 @@
 import bytes
 import aes
 
-// 上下文 = 轮密钥（44 个字）+ H 的高 64 位 + H 的低 64 位，共 46 项
+// 上下文 = 轮密钥（44 个字）+ H 的 4 个 32 位大端字，共 48 项（32/64 位通用）
 public fn int[:] prepare(int[:] key){
 	var rk = aes.expand_key(key)
 	var zero = bytes.new_bytes(16)
 	var h = bytes.new_bytes(16)
 	aes.encrypt_block(rk, zero, 0, h, 0)
-	rk.push(bytes.get64(h, 0))
-	rk.push(bytes.get64(h, 8))
+	rk.push(bytes.get32(h, 0))
+	rk.push(bytes.get32(h, 4))
+	rk.push(bytes.get32(h, 8))
+	rk.push(bytes.get32(h, 12))
 	return rk
 }
 
-// GHASH 的累加器 Y，拆成高 / 低两个 64 位
-var YH: int = 0
-var YL: int = 0
+// GHASH 的累加器 Y，拆成 4 个 32 位大端字（兼容 x86 32 位与 x64 64 位）
+var Y0: int = 0
+var Y1: int = 0
+var Y2: int = 0
+var Y3: int = 0
 
-// Y = (Y ^ (bh, bl)) · H
+// Y = (Y ^ (b0, b1, b2, b3)) · H
 // GCM 的位序：第一个字节的最高位是第 0 位，所以从高位往低位扫，
 // H 每步右移一位，移出 1 时异或 R = 0xE1 || 0^120。
-fn void gmul_step(int[:] ctx, int bh, int bl){
-	var xh = YH ^ bh
-	var xl = YL ^ bl
-	var zh = 0
-	var zl = 0
-	var vh = ctx[44]
-	var vl = ctx[45]
+fn void gmul_step(int[:] ctx, int b0, int b1, int b2, int b3){
+	var x0 = (Y0 ^ b0) & 0xFFFFFFFF
+	var x1 = (Y1 ^ b1) & 0xFFFFFFFF
+	var x2 = (Y2 ^ b2) & 0xFFFFFFFF
+	var x3 = (Y3 ^ b3) & 0xFFFFFFFF
+	var z0 = 0
+	var z1 = 0
+	var z2 = 0
+	var z3 = 0
+	var v0 = ctx[44] & 0xFFFFFFFF
+	var v1 = ctx[45] & 0xFFFFFFFF
+	var v2 = ctx[46] & 0xFFFFFFFF
+	var v3 = ctx[47] & 0xFFFFFFFF
 	var i = 0
 	while i < 128 {
 		var bit = 0
-		if i < 64 {
-			bit = (xh >>> (63 - i)) & 1
+		if i < 32 {
+			bit = (x0 >>> (31 - i)) & 1
+		} else if i < 64 {
+			bit = (x1 >>> (63 - i)) & 1
+		} else if i < 96 {
+			bit = (x2 >>> (95 - i)) & 1
 		} else {
-			bit = (xl >>> (127 - i)) & 1
+			bit = (x3 >>> (127 - i)) & 1
 		}
-		var m = 0 - bit                 // 0 或 -1（全 1），不分支
-		zh = zh ^ (vh & m)
-		zl = zl ^ (vl & m)
-		var lsb = vl & 1
-		vl = (vl >>> 1) | (vh << 63)
-		vh = vh >>> 1
-		vh = vh ^ (0xE100000000000000 & (0 - lsb))
+		var m = (0 - bit) & 0xFFFFFFFF
+		z0 = z0 ^ (v0 & m)
+		z1 = z1 ^ (v1 & m)
+		z2 = z2 ^ (v2 & m)
+		z3 = z3 ^ (v3 & m)
+		var lsb = v3 & 1
+		v3 = ((v3 >>> 1) | ((v2 & 1) << 31)) & 0xFFFFFFFF
+		v2 = ((v2 >>> 1) | ((v1 & 1) << 31)) & 0xFFFFFFFF
+		v1 = ((v1 >>> 1) | ((v0 & 1) << 31)) & 0xFFFFFFFF
+		v0 = (v0 >>> 1) & 0xFFFFFFFF
+		v0 = v0 ^ (0xE1000000 & ((0 - lsb) & 0xFFFFFFFF))
 		i = i + 1
 	}
-	YH = zh
-	YL = zl
+	Y0 = z0 & 0xFFFFFFFF
+	Y1 = z1 & 0xFFFFFFFF
+	Y2 = z2 & 0xFFFFFFFF
+	Y3 = z3 & 0xFFFFFFFF
 }
 
 // 对 data[off, off+n) 按 16 字节块累乘，末块补 0
@@ -60,35 +80,56 @@ fn void ghash_data(int[:] ctx, int[:] data, int off, int n){
 	var i = 0
 	var full = n - (n % 16)
 	while i < full {
-		gmul_step(ctx, bytes.get64(data, off + i), bytes.get64(data, off + i + 8))
+		gmul_step(ctx,
+			bytes.get32(data, off + i),
+			bytes.get32(data, off + i + 4),
+			bytes.get32(data, off + i + 8),
+			bytes.get32(data, off + i + 12))
 		i = i + 16
 	}
 	if i < n {
 		var last = bytes.new_bytes(16)
 		bytes.copy_into(last, 0, data, off + i, n - i)
-		gmul_step(ctx, bytes.get64(last, 0), bytes.get64(last, 8))
+		gmul_step(ctx,
+			bytes.get32(last, 0),
+			bytes.get32(last, 4),
+			bytes.get32(last, 8),
+			bytes.get32(last, 12))
 	}
 }
 
 // GHASH(H, AAD, C)：Y = 0；对 AAD、C 逐块 Y = (Y ^ X)·H；最后乘长度块
 // 长度块 = AAD 的比特长度（64 位）|| C 的比特长度（64 位）
 fn void ghash(int[:] ctx, int[:] aad, int[:] data, int doff, int dn, int[:] out16){
-	YH = 0
-	YL = 0
+	Y0 = 0
+	Y1 = 0
+	Y2 = 0
+	Y3 = 0
 	ghash_data(ctx, aad, 0, aad.len())
 	ghash_data(ctx, data, doff, dn)
 	var lens = bytes.new_bytes(16)
-	bytes.put64(lens, 0, aad.len() * 8)
-	bytes.put64(lens, 8, dn * 8)
-	gmul_step(ctx, bytes.get64(lens, 0), bytes.get64(lens, 8))
-	bytes.put64(out16, 0, YH)
-	bytes.put64(out16, 8, YL)
+	bytes.put32(lens, 0, (aad.len() >>> 29) & 0xFFFFFFFF)
+	bytes.put32(lens, 4, (aad.len() << 3) & 0xFFFFFFFF)
+	bytes.put32(lens, 8, (dn >>> 29) & 0xFFFFFFFF)
+	bytes.put32(lens, 12, (dn << 3) & 0xFFFFFFFF)
+	gmul_step(ctx,
+		bytes.get32(lens, 0),
+		bytes.get32(lens, 4),
+		bytes.get32(lens, 8),
+		bytes.get32(lens, 12))
+	bytes.put32(out16, 0, Y0)
+	bytes.put32(out16, 4, Y1)
+	bytes.put32(out16, 8, Y2)
+	bytes.put32(out16, 12, Y3)
 }
 
 // 由 12 字节 IV 得到 J0 = IV || 0x00000001
 fn int[:] j0(int[:] iv12){
 	var b = bytes.slice(iv12, 0, 12)
-	bytes.put32(b, 12, 1)
+	b.push(0)
+	b.push(0)
+	b.push(0)
+	b.push(1)
 	return b
 }
 

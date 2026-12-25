@@ -20,8 +20,9 @@
 //
 // 注意：不做证书链校验，链路是加密的但不抗中间人。
 //
-// 编译运行：
-//   pg --target=x64 -I src -o net_https.exe examples/net_https.pg
+// 编译运行（内置网络库无需 -I src，支持 x86 / x64 / linux）：
+//   pg --target=x86 -o net_https.exe examples/net_https.pg
+//   pg --target=x64 -o net_https.exe examples/net_https.pg
 //   ./net_https.exe
 // ===================================================================
 import net.tls

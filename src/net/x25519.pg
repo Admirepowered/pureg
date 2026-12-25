@@ -1,118 +1,124 @@
 // ===================================================================
 // x25519 —— Curve25519 ECDH 密钥交换（RFC 7748）
 //
-// 域元素表示：10 个 26 位 limb（limb[j]，值 < 2^26）。
-//   26*10 = 260 位，覆盖 p = 2^255 - 19。
-//   两个 26 位数相乘 = 52 位，安全落在 64 位内（不需要 mulx）。
+// 域元素表示：20 个 13 位 limb（limb[j]，值 < 2^13 = 8192）。
+//   13*20 = 260 位，覆盖 p = 2^255 - 19。
+//   两个 13 位数相乘 < 2^26，20 项累加 < 20*2^26 = 1.34e9 < 2^31 - 1，
+//   在 32 位有符号 int（x86）与 64 位 int（x64）上都不会溢出。
 //
 // 素数 p = 2^255 - 19，limb 形式：
-//   p[0] = 2^26 - 19 = 0x3FFFFED
-//   p[1..9] = 2^26 - 1 = 0x3FFFFFF
-//   （2^255 ≡ 19 mod p，260 位折回 5 位时乘 19 加到 limb[0]）
+//   p[0]     = 2^13 - 19 = 0x1FED
+//   p[1..18] = 2^13 - 1  = 0x1FFF
+//   p[19]    = 2^8  - 1  = 0xFF   （255 - 19*13 = 8 位）
+//
+// 折回系数：
+//   2^260 = 2^255 * 2^5 ≡ 19 * 32 = 608 (mod p)
+//   limb 19 超出 8 位的部分权重 2^255 ≡ 19 (mod p)
 //
 // Montgomery ladder 按 RFC 7748 §5 原文实现。
 // 字节序：小端（u 是 32 字节小端）。
 // ===================================================================
 import bytes
 
-var MASK26: int = 0x3FFFFFF          // 2^26 - 1
-var P_LIMB0: int = 0x3FFFFED         // 2^26 - 19
-var P_LIMB: int = 0x3FFFFFF          // 2^26 - 1
+var MASK13: int = 0x1FFF             // 2^13 - 1
+var P_LIMB0: int = 0x1FED            // 2^13 - 19
+var P_LIMB: int = 0x1FFF             // 2^13 - 1
+var FOLD: int = 608                  // 2^260 mod p
 var A24: int = 121665
 
-// p = 2^255 - 19 的 limb 表示（26 位一组）：
-//   p[0] = 2^26 - 19 = 0x3FFFFED
-//   p[1..8] = 2^26 - 1 = 0x3FFFFFF
-//   p[9] = 2^21 - 1 = 0x1FFFFF  （p 只有 255 位，limb9 只占 21 位）
 fn int p_limb(int i){
 	if i == 0 { return P_LIMB0 }
-	if i == 9 { return 0x1FFFFF }
+	if i == 19 { return 0xFF }
 	return P_LIMB
 }
 
-fn void make10(int[:] a){
+fn void make20(int[:] a){
 	var i = 0
-	while i < 10 { a.push(0)  i = i + 1 }
+	while i < 20 { a.push(0)  i = i + 1 }
 }
 
 // ===================================================================
-// 字节 <-> limb（小端 32 字节）
+// 字节 <-> limb（小端 32 字节 <-> 20 个 13 位 limb）
 // ===================================================================
 
 public fn void decode(int[:] u, int[:] out){
-	var w0 = bytes.get64le(u, 0)
-	var w1 = bytes.get64le(u, 8)
-	var w2 = bytes.get64le(u, 16)
-	var w3 = bytes.get64le(u, 24)
-
-	out[0] = w0 & MASK26
-	out[1] = (w0 >>> 26) & MASK26
-	out[2] = ((w0 >>> 52) & 0xFFF) | ((w1 & 0x3FFF) << 12)
-	out[3] = (w1 >>> 14) & MASK26
-	out[4] = ((w1 >>> 40) & 0xFFFFFF) | ((w2 & 0x3) << 24)
-	out[5] = (w2 >>> 2) & MASK26
-	out[6] = (w2 >>> 28) & MASK26
-	out[7] = ((w2 >>> 54) & 0x3FF) | ((w3 & 0xFFFF) << 10)
-	out[8] = (w3 >>> 16) & MASK26
-	out[9] = (w3 >>> 42) & 0x3FFFFF
+	var acc = 0
+	var bits = 0
+	var bi = 0
+	var li = 0
+	while li < 20 {
+		while bits < 13 && bi < 32 {
+			acc = acc | ((u[bi] & 0xFF) << bits)
+			bits = bits + 8
+			bi = bi + 1
+		}
+		out[li] = acc & MASK13
+		acc = acc >>> 13
+		bits = bits - 13
+		li = li + 1
+	}
 }
 
 public fn void encode(int[:] x, int[:] out){
 	var red: int[:] = []
-	make10(red)
-	reduce10(x, red)
+	make20(red)
+	reduce20(x, red)
 
-	var w0 = red[0] | (red[1] << 26) | ((red[2] & 0xFFF) << 52)
-	var w1 = (red[2] >>> 12) | (red[3] << 14) | ((red[4] & 0xFFFFFF) << 40)
-	var w2 = (red[4] >>> 24) | (red[5] << 2) | ((red[6] & 0x3) << 28) | (red[6] >>> 2 << 30) | ((red[7] & 0x3FF) << 54)
-	var w3 = (red[7] >>> 10) | (red[8] << 16) | (red[9] << 42)
-
-	bytes.put64le(out, 0, w0)
-	bytes.put64le(out, 8, w1)
-	bytes.put64le(out, 16, w2)
-	bytes.put64le(out, 24, w3)
+	var acc = 0
+	var bits = 0
+	var li = 0
+	var bi = 0
+	while bi < 32 {
+		while bits < 8 && li < 20 {
+			acc = acc | (red[li] << bits)
+			bits = bits + 13
+			li = li + 1
+		}
+		out[bi] = acc & 0xFF
+		acc = acc >>> 8
+		bits = bits - 8
+		bi = bi + 1
+	}
 }
 
 // ===================================================================
-
-// ===================================================================
-// 大数运算（10 个 26 位 limb，共 260 位）
-//
-// 折回系数：一个 limb 的权重是 2^(26k)。
-//   limb 10 的权重 2^260 = 2^255 * 2^5 ≡ 19 * 32 = 608 (mod p)
-//   所以任何超出 limb 9 的进位都要乘 608 折回。
-//
-// 所有中间量控制在 64 位内：
-//   两个 26 位数相乘 = 2^52，两个这样的乘积相加 < 2^53，安全。
-//   折回时 acc * 608 < 2^52 * 608 < 2^62，安全。
+// 大数运算（20 个 13 位 limb，共 260 位）
 // ===================================================================
 
-var FOLD: int = 608      // 2^260 mod p
+// 把溢出 limb 19 的进位 c（权重 2^260 ≡ 608）折回 limb 0 并向上传播进位
+fn void add_fold(int[:] a, int c){
+	while c > 0 {
+		var carry = c * FOLD
+		var i = 0
+		while i < 20 && carry > 0 {
+			var s = a[i] + carry
+			a[i] = s & MASK13
+			carry = s >>> 13
+			i = i + 1
+		}
+		c = carry
+	}
+}
 
 public fn void f_add(int[:] a, int[:] b, int[:] out){
 	var c = 0
 	var i = 0
-	while i < 10 {
+	while i < 20 {
 		var s = a[i] + b[i] + c
-		out[i] = s & MASK26
-		c = s >>> 26
+		out[i] = s & MASK13
+		c = s >>> 13
 		i = i + 1
 	}
-	// 进位折回 *608
-	while c > 0 {
-		out[0] = out[0] + (c * FOLD)
-		c = out[0] >>> 26
-		out[0] = out[0] & MASK26
-	}
+	if c > 0 { add_fold(out, c) }
 }
 
 public fn void f_sub(int[:] a, int[:] b, int[:] out){
 	var borrow = 0
 	var i = 0
-	while i < 10 {
+	while i < 20 {
 		var s = a[i] - b[i] - borrow
 		if s < 0 {
-			s = s + (1 << 26)
+			s = s + 8192
 			borrow = 1
 		} else {
 			borrow = 0
@@ -120,21 +126,19 @@ public fn void f_sub(int[:] a, int[:] b, int[:] out){
 		out[i] = s
 		i = i + 1
 	}
-	// 借位：a < b，上面算出来的 out 实际代表 a - b + 2^260。
-	// 而 2^260 ≡ 608 (mod p)，所以要减去 608 才等于 a - b。
-	// （加 p 是错的：2^260-1 + p 仍然 ≢ -1）
+	// 借位：out 实际代表 a - b + 2^260，减去 2^260 ≡ 608 (mod p)
 	if borrow > 0 {
 		var amount = FOLD
 		var j = 0
-		while j < 10 {
+		while j < 20 {
 			if amount <= 0 { break }
-			var sub = amount & MASK26
-			amount = amount >>> 26
+			var sub = amount & MASK13
+			amount = amount >>> 13
 			if out[j] >= sub {
 				out[j] = out[j] - sub
 			} else {
-				out[j] = out[j] + (1 << 26) - sub
-				amount = amount + 1   // 向高位借 1
+				out[j] = out[j] + 8192 - sub
+				amount = amount + 1
 			}
 			j = j + 1
 		}
@@ -148,47 +152,35 @@ public fn void f_sub(int[:] a, int[:] b, int[:] out){
 }
 
 public fn void f_mul(int[:] a, int[:] b, int[:] out){
-	// 累加到 20 个 limb
 	var acc: int[:] = []
 	var i = 0
-	while i < 20 { acc.push(0)  i = i + 1 }
+	while i < 40 { acc.push(0)  i = i + 1 }
 
 	i = 0
-	while i < 10 {
+	while i < 20 {
+		var ai = a[i]
 		var j = 0
-		while j < 10 {
-			acc[i + j] = acc[i + j] + (a[i] * b[j])
+		while j < 20 {
+			acc[i + j] = acc[i + j] + (ai * b[j])
 			j = j + 1
 		}
 		i = i + 1
 	}
-	reduce20(acc, out)
+	reduce40(acc, out)
 }
 
 // ===================================================================
 // 约减
 // ===================================================================
 
-// 10 个 limb（可能是任意大的和）-> 10 个 limb < 2^26，且已对 p 取模
-// 把 10 个 limb 压成规范形式（每个 < 2^26，且值 < p）
-//
-// 两件事：
-//   1) 进位传播；超出 limb9 的进位权重 2^260 ≡ 608
-//   2) limb9 只该有 21 位（p 是 255 位）。limb9 溢出的部分权重
-//      2^(234+21) = 2^255 ≡ 19，折回乘 19
-//
-// 折两轮就够：第一轮把量级压到接近 p，第二轮清掉残留进位。
-public fn void reduce10(int[:] acc, int[:] out){
+public fn void reduce20(int[:] acc, int[:] out){
 	var i = 0
-	// 载入
-	i = 0
-	while i < 10 {
+	while i < 20 {
 		out[i] = acc[i]
 		i = i + 1
 	}
 	freeze(out)
 	freeze(out)
-	// 条件减 p（最多 2 次，规范后至多需要 1 次）
 	var r = 0
 	while r < 2 {
 		if ge_p(out) {
@@ -198,75 +190,59 @@ public fn void reduce10(int[:] acc, int[:] out){
 	}
 }
 
-// 一轮进位传播 + limb9 折回
 fn void freeze(int[:] a){
 	var c = 0
 	var i = 0
-	while i < 10 {
+	while i < 20 {
 		var s = a[i] + c
-		a[i] = s & MASK26
-		c = s >>> 26
+		a[i] = s & MASK13
+		c = s >>> 13
 		i = i + 1
 	}
-	// 超出 limb9 的进位：权重 2^260 ≡ 608
-	while c > 0 {
-		a[0] = a[0] + (c * FOLD)
-		c = a[0] >>> 26
-		a[0] = a[0] & MASK26
-	}
-	// limb9 超过 21 位的部分：2^255 ≡ 19
-	var extra = a[9] >>> 21
+	if c > 0 { add_fold(a, c) }
+	// limb 19 超过 8 位的部分：权重 2^255 ≡ 19
+	var extra = a[19] >>> 8
 	if extra > 0 {
-		a[9] = a[9] & 0x1FFFFF
-		a[0] = a[0] + (extra * 19)
-		// 再传播一次进位
-		c = 0
+		a[19] = a[19] & 0xFF
+		c = extra * 19
 		i = 0
-		while i < 10 {
+		while i < 20 && c > 0 {
 			var s2 = a[i] + c
-			a[i] = s2 & MASK26
-			c = s2 >>> 26
+			a[i] = s2 & MASK13
+			c = s2 >>> 13
 			i = i + 1
 		}
-		while c > 0 {
-			a[0] = a[0] + (c * FOLD)
-			c = a[0] >>> 26
-			a[0] = a[0] & MASK26
-		}
+		if c > 0 { add_fold(a, c) }
 	}
 }
 
-// 20 个 limb 的乘积 -> 10 个 limb
-//
-// 关键：acc[i] 累加了最多 10 个 26x26 乘积，量级 < 10*2^52 ≈ 2^55。
-// 直接乘 608 折回会溢出 64 位（2^55 * 2^9.25 ≈ 2^64.6）。
-// 所以先把 20 个 limb 全部进位传播压到 < 2^26，再折回。
-public fn void reduce20(int[:] acc, int[:] out){
-	var i = 0
-	// 全 20 位进位传播
+public fn void reduce40(int[:] acc, int[:] out){
 	var c = 0
-	i = 0
-	while i < 20 {
+	var i = 0
+	while i < 40 {
 		var s = acc[i] + c
-		acc[i] = s & MASK26
-		c = s >>> 26
+		acc[i] = s & MASK13
+		c = s >>> 13
 		i = i + 1
 	}
-	// 高 10 位折回：权重 2^260 ≡ 608（此时 acc[i+10] < 2^26，安全）
-	// 末尾残留进位 c 的权重是 2^520 = (2^260)^2 ≡ 608^2
 	i = 0
-	while i < 10 {
-		out[i] = acc[i] + (acc[i + 10] * FOLD)
+	while i < 20 {
+		out[i] = acc[i] + (acc[i + 20] * FOLD)
 		i = i + 1
 	}
 	if c > 0 {
-		out[0] = out[0] + (c * (FOLD * FOLD))
+		// 分两步折回 c * 608^2，防止 32 位乘法溢出
+		var c1 = c * FOLD
+		var c_lo = c1 & MASK13
+		var c_hi = c1 >>> 13
+		out[0] = out[0] + (c_lo * FOLD)
+		out[1] = out[1] + (c_hi * FOLD)
 	}
-	reduce10(out, out)
+	reduce20(out, out)
 }
 
 fn bool ge_p(int[:] a){
-	var i = 9
+	var i = 19
 	while i >= 0 {
 		var av = a[i]
 		var pv = p_limb(i)
@@ -280,10 +256,10 @@ fn bool ge_p(int[:] a){
 fn void f_sub_p(int[:] a){
 	var borrow = 0
 	var i = 0
-	while i < 10 {
+	while i < 20 {
 		var s = a[i] - p_limb(i) - borrow
 		if s < 0 {
-			s = s + (1 << 26)
+			s = s + 8192
 			borrow = 1
 		} else {
 			borrow = 0
@@ -292,36 +268,15 @@ fn void f_sub_p(int[:] a){
 		i = i + 1
 	}
 }
+
 // ===================================================================
 // Montgomery ladder（RFC 7748 §5）
-//
-// 状态：x1, x_2, z_2, x_3, z_3（x1 不变）
-//   a24 = 121665
-//
-// 每步（bit 从 254 降到 0）：
-//   k_t = (k >> bit) & 1
-//   swap ^= k_t
-//   cswap(x2, x3, swap); cswap(z2, z3, swap)
-//   swap = k_t
-//   A = x2 + z2;  AA = A^2
-//   B = x2 - z2;  BB = B^2
-//   E = AA - BB
-//   C = x3 + z3;  D = x3 - z3
-//   DA = D * A;   CB = C * B
-//   x3 = (DA + CB)^2
-//   z3 = x1 * (DA - CB)^2
-//   x2 = AA * BB
-//   z2 = E * (AA + a24 * E)
-//
-// 结束：cswap 一次，返回 x2 * z2^(p-2)
 // ===================================================================
-
-var A24: int = 121665
 
 fn void cswap(int[:] a, int[:] b, int cond){
 	var mask = 0 - cond
 	var i = 0
-	while i < 10 {
+	while i < 20 {
 		var d = (a[i] ^ b[i]) & mask
 		a[i] = a[i] ^ d
 		b[i] = b[i] ^ d
@@ -330,14 +285,16 @@ fn void cswap(int[:] a, int[:] b, int cond){
 }
 
 fn void f_mul_const(int[:] x, int c, int[:] out){
-	var cb: int[:] = []
-	make10(cb)
-	cb[0] = c
-	f_mul(x, cb, out)
+	// x[i] < 8192, c = 121665 -> 积 < 9.97e8 < 2^31 - 1
+	var i = 0
+	while i < 20 {
+		out[i] = x[i] * c
+		i = i + 1
+	}
+	reduce20(out, out)
 }
 
-// p - 2 = 2^255 - 21，按「小端字节」存 256 位。
-// INV_EXP[k] 是位 [8k, 8k+8)，与 bitpos>>>3 的索引方式一致。
+// p - 2 = 2^255 - 21，小端字节
 var INV_EXP: int[:] = [
 	0xEB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
@@ -345,22 +302,12 @@ var INV_EXP: int[:] = [
 	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F
 ]
 
-// 模逆：inv = z^(p-2) mod p
-// 模逆：inv = z^(p-2) mod p
-//
-// 平方-乘链：从指数的最高有效位出发
-//   r = z
-//   for 每个后续位 bit:
-//       r = r^2
-//       若 bit == 1: r = r * z
-// 指数 p-2 = 2^255 - 21，最高位（bit254）一定是 1；
-// 我们让 r 初值为 z，从 bit253 往下走。
 fn void f_inv(int[:] z, int[:] inv){
 	var i = 0
 	var r: int[:] = []
-	make10(r)
+	make20(r)
 	i = 0
-	while i < 10 { r[i] = z[i]  i = i + 1 }
+	while i < 20 { r[i] = z[i]  i = i + 1 }
 
 	var bitpos = 253
 	while bitpos >= 0 {
@@ -368,38 +315,31 @@ fn void f_inv(int[:] z, int[:] inv){
 		var bit_i = bitpos & 7
 		var bitv = (INV_EXP[byte_i] >>> bit_i) & 1
 
-		// r = r^2
 		var t1: int[:] = []
-		make10(t1)
+		make20(t1)
 		f_mul(r, r, t1)
 		i = 0
-		while i < 10 { r[i] = t1[i]  i = i + 1 }
+		while i < 20 { r[i] = t1[i]  i = i + 1 }
 
-		// 位为 1：r = r * z
 		if bitv == 1 {
 			var t2: int[:] = []
-			make10(t2)
+			make20(t2)
 			f_mul(r, z, t2)
 			i = 0
-			while i < 10 { r[i] = t2[i]  i = i + 1 }
+			while i < 20 { r[i] = t2[i]  i = i + 1 }
 		}
 		bitpos = bitpos - 1
 	}
 	i = 0
-	while i < 10 { inv[i] = r[i]  i = i + 1 }
+	while i < 20 { inv[i] = r[i]  i = i + 1 }
 }
 
 public fn int[:] x25519(int[:] scalar_in, int[:] u){
-	// RFC 7748 §5：clamp 标量
-	//   k[0] &= 248            清低 3 位（保证是 8 的倍数）
-	//   k[31] &= 127           清最高位
-	//   k[31] |= 64            置次高位
 	var scalar: int[:] = bytes.clone(scalar_in)
 	if scalar.len() >= 32 {
 		scalar[0] = scalar[0] & 248
 		scalar[31] = (scalar[31] & 127) | 64
 	}
-	// u 坐标也要掩掉最高位（RFC 7748 §5：X25519 MUST mask the MSB）
 	var uu: int[:] = bytes.clone(u)
 	if uu.len() >= 32 {
 		uu[31] = uu[31] & 127
@@ -410,16 +350,16 @@ public fn int[:] x25519(int[:] scalar_in, int[:] u){
 	var z2: int[:] = []
 	var x3: int[:] = []
 	var z3: int[:] = []
-	make10(x1)
-	make10(x2)
-	make10(z2)
-	make10(x3)
-	make10(z3)
+	make20(x1)
+	make20(x2)
+	make20(z2)
+	make20(x3)
+	make20(z3)
 
 	decode(uu, x1)
 	x2[0] = 1
 	var i = 0
-	while i < 10 { x3[i] = x1[i]  i = i + 1 }
+	while i < 20 { x3[i] = x1[i]  i = i + 1 }
 	z3[0] = 1
 
 	var A: int[:] = []
@@ -432,16 +372,16 @@ public fn int[:] x25519(int[:] scalar_in, int[:] u){
 	var DA: int[:] = []
 	var CB: int[:] = []
 	var t: int[:] = []
-	make10(A)
-	make10(AA)
-	make10(B)
-	make10(BB)
-	make10(E)
-	make10(C)
-	make10(D)
-	make10(DA)
-	make10(CB)
-	make10(t)
+	make20(A)
+	make20(AA)
+	make20(B)
+	make20(BB)
+	make20(E)
+	make20(C)
+	make20(D)
+	make20(DA)
+	make20(CB)
+	make20(t)
 
 	var swap = 0
 	var bit = 254
@@ -482,11 +422,11 @@ public fn int[:] x25519(int[:] scalar_in, int[:] u){
 	cswap(z2, z3, swap)
 
 	var inv: int[:] = []
-	make10(inv)
+	make20(inv)
 	f_inv(z2, inv)
 
 	var res: int[:] = []
-	make10(res)
+	make20(res)
 	f_mul(x2, inv, res)
 
 	var bout: int[:] = []

@@ -55,6 +55,14 @@ if [ "$CLEAN" = "1" ]; then rm -rf build; fi
 mkdir -p build
 
 # ---------------------------------------------------------------------
+# 0. 内置当前源码（main.pg + src/** -> src/core/embed.pg）
+# ---------------------------------------------------------------------
+if command -v python3 >/dev/null 2>&1 && [ -f tools/gen-embed.py ]; then
+  echo "== 内置编译器与标准库源码 (src/core/embed.pg) =="
+  python3 tools/gen-embed.py
+fi
+
+# ---------------------------------------------------------------------
 # 1. 找引导编译器
 # ---------------------------------------------------------------------
 if [ -z "$BOOT" ]; then
@@ -131,7 +139,7 @@ if [ "$TEST" = "1" ]; then
   for t in lpi asm_t i64 sb x25519_t hkdf_t p256_t p256e; do
     out="build/rt/$t.elf"
     rm -f "$out"
-    if ! ./build/pg-linux.elf --target=linux -I src -o "$out" "tests/$t.pg" >/dev/null 2>&1; then
+    if ! ./build/pg-linux.elf --target=linux -o "$out" "tests/$t.pg" >/dev/null 2>&1; then
       echo "  FAIL $t 编译失败"
       exit 1
     fi
@@ -144,6 +152,33 @@ if [ "$TEST" = "1" ]; then
       exit 1
     fi
   done
+  # 独立目录无 -I / 无 import 内置源码测试
+  ISO="$(mktemp -d)"
+  cat > "$ISO/no_import.pg" <<'EOF'
+fn void main(){
+	var h = sha256.hex32(sha256.sha256_str("abc"))
+	var k = bytes.unhex("000102030405060708090a0b0c0d0e0f")
+	var ctx = gcm.prepare(k)
+	var ct = gcm.encrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), bytes.from_str("hi"))
+	var pt = gcm.decrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), ct)
+	var bc = pasm.assemble("nop\nret\n", 0, 64)
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && bc.len() == 2 {
+		os.print("EMBED_OK\n")
+		return
+	}
+	os.print("EMBED_FAIL\n")
+	os.exit(1)
+}
+EOF
+  ( cd "$ISO" && "$ROOT/build/pg-linux.elf" --target=linux -o "$ISO/no_import.elf" "$ISO/no_import.pg" >/dev/null )
+  chmod +x "$ISO/no_import.elf"
+  EOUT="$("$ISO/no_import.elf")"
+  rm -rf "$ISO"
+  if [ "$EOUT" != "EMBED_OK" ]; then
+    echo "  FAIL no-import-embedded (got '$EOUT')"
+    exit 1
+  fi
+  echo "  OK   no-import-embedded"
   if [ -f tools/linux/test-none.sh ]; then
     echo
     echo "== none 目标（QEMU）=="

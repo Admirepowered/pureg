@@ -316,41 +316,73 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				rt.rt_emit_socket(a, c.img, c.rti)
 				return
 			}
+			if m == "socketU" {
+				rt.rt_emit_wsa_startup(a, c.img, c.rti)
+				rt.rt_emit_socket_udp(a, c.img, c.rti)
+				return
+			}
 			if m == "connect" {
 				// connect(fd, "ip", port)
 				gen_expr(c, ft, pgc.kid(e, 1))
 				asm.mov_rr(a, asm.RCX, asm.RAX)
 				asm.mov_ri(a, asm.RDX, ip_be_emit(pgc.kid(e, 2).sval))
-				asm.mov_ri(a, asm.R8, port_be_emit(pgc.kid(e, 3).ival))
+				asm.mov_ri(a, asm.RSI, port_be_emit(pgc.kid(e, 3).ival))
 				rt.rt_emit_connect(a, c.img, c.rti)
 				return
 			}
 			if m == "send" {
 				gen_expr(c, ft, pgc.kid(e, 1))
-				asm.mov_rr(a, asm.RCX, asm.RAX)
+				asm.push_r(a, asm.RAX)
 				gen_expr(c, ft, pgc.kid(e, 2))
 				asm.mov_rr(a, asm.RDX, asm.RAX)
-				// 长度
-				asm.mov_ri(a, asm.R8, 0)
+				// 长度 -> rsi（只用低 8 个寄存器，兼容 x86 与 x64）
+				asm.mov_ri(a, asm.RSI, 0)
 				var l1 = asm.asm_label(a)
 				var d1 = asm.asm_label(a)
 				asm.asm_bind(a, l1)
-				asm.mov_rr(a, asm.R9, asm.RDX)
-				asm.add_rr(a, asm.R9, asm.R8)
-				asm.movzx_mem(a, asm.RAX, asm.R9)
+				asm.mov_rr(a, asm.RDI, asm.RDX)
+				asm.add_rr(a, asm.RDI, asm.RSI)
+				asm.movzx_mem(a, asm.RAX, asm.RDI)
 				asm.test_rr(a, asm.RAX, asm.RAX)
 				asm.jcc(a, asm.CC_E, d1, 0)
-				asm.inc_r(a, asm.R8)
+				asm.inc_r(a, asm.RSI)
 				asm.jmp_rel32(a, l1, 0)
 				asm.asm_bind(a, d1)
+				asm.pop_r(a, asm.RCX)
 				rt.rt_emit_send(a, c.img, c.rti)
+				return
+			}
+			if m == "sendto" {
+				// sendto(fd, sb, n, ip, port)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)                     // fd
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.push_r(a, asm.RAX)                     // sb
+				gen_expr(c, ft, pgc.kid(e, 3))
+				asm.push_r(a, asm.RAX)                     // n
+				gen_expr(c, ft, pgc.kid(e, 4))
+				asm.push_r(a, asm.RAX)                     // ip
+				gen_expr(c, ft, pgc.kid(e, 5))
+				// port 转网络字节序 -> rax
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				asm.and_ri(a, asm.RAX, 0xFF)
+				asm.shl_ri(a, asm.RAX, 8)
+				asm.shr_ri(a, asm.RDI, 8)
+				asm.and_ri(a, asm.RDI, 0xFF)
+				asm.or_rr(a, asm.RAX, asm.RDI)
+				asm.pop_r(a, asm.RDI)                      // ip
+				asm.pop_r(a, asm.RSI)                      // n
+				asm.pop_r(a, asm.RDX)                      // sb
+				asm.mov_rm(a, asm.RDX, asm.RDX, ARR_PTR_OFF)
+				asm.pop_r(a, asm.RCX)                      // fd
+				rt.rt_emit_sendto(a, c.img, c.rti)
 				return
 			}
 			if m == "recv" {
 				gen_expr(c, ft, pgc.kid(e, 1))
 				asm.mov_rr(a, asm.RCX, asm.RAX)
 				asm.mov_ri(a, asm.RDX, rt.rt_slot(rt.RT_RECVBUF))
-				asm.mov_ri(a, asm.R8, rt.RT_RECVBUF_SIZE - 1)
+				asm.mov_ri(a, asm.RSI, rt.RT_RECVBUF_SIZE - 1)
 				rt.rt_emit_recv(a, c.img, c.rti)
 				// n <= 0（出错或对端关闭）：直接返回。
 				// 补 NUL 要写在 recvbuf + n，n 为负时会写到缓冲区前面一格。
@@ -371,7 +403,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				asm.mov_ri(a, asm.RAX, rt.rt_slot(rt.RT_RECVBUF))
 				return
 			}
-			// ---- TLS / HTTPS 补充的原语（只保证 x64 目标正确）----
+			// ---- TLS / HTTPS 补充的原语（同时支持 x86 与 x64 目标）----
 			if m == "recvByte" {
 				// recvByte(i) -> 上一次 os.recv 收到的第 i 个字节（0..255）
 				gen_expr(c, ft, pgc.kid(e, 1))
@@ -399,16 +431,16 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				gen_expr(c, ft, pgc.kid(e, 2))
 				asm.push_r(a, asm.RAX)
 				gen_expr(c, ft, pgc.kid(e, 3))
-				asm.mov_rr(a, asm.R9, asm.RAX)            // r9 = port（主机序）
+				asm.mov_rr(a, asm.RDI, asm.RAX)            // rdi = port（主机序）
 				asm.pop_r(a, asm.RDX)                     // ip
 				asm.pop_r(a, asm.RCX)                     // fd
-				// port 转网络字节序
-				asm.mov_rr(a, asm.R8, asm.R9)
-				asm.and_ri(a, asm.R8, 0xFF)
-				asm.shl_ri(a, asm.R8, 8)
-				asm.shr_ri(a, asm.R9, 8)
-				asm.and_ri(a, asm.R9, 0xFF)
-				asm.or_rr(a, asm.R8, asm.R9)
+				// port 转网络字节序 -> rsi（只用低 8 个寄存器，兼容 x86 与 x64）
+				asm.mov_rr(a, asm.RSI, asm.RDI)
+				asm.and_ri(a, asm.RSI, 0xFF)
+				asm.shl_ri(a, asm.RSI, 8)
+				asm.shr_ri(a, asm.RDI, 8)
+				asm.and_ri(a, asm.RDI, 0xFF)
+				asm.or_rr(a, asm.RSI, asm.RDI)
 				rt.rt_emit_connect(a, c.img, c.rti)
 				return
 			}
@@ -422,7 +454,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				asm.mov_rr(a, asm.RCX, asm.RAX)            // fd
 				asm.pop_r(a, asm.RDX)
 				asm.mov_rm(a, asm.RDX, asm.RDX, ARR_PTR_OFF)   // 数据指针
-				asm.pop_r(a, asm.R8)                       // len
+				asm.pop_r(a, asm.RSI)                      // len
 				rt.rt_emit_send(a, c.img, c.rti)
 				return
 			}
@@ -1292,12 +1324,11 @@ var GLOBAL_BASE: int = 128
 
 // 全局变量的起始偏移。
 //
-// 必须是个「不依赖运行时状态」的常量：global_base 自己会被
-// 用来给 CUR_MODE 这类全局分配地址，如果它又依赖 CUR_MODE，
-// 就成了循环依赖（地址随模式变化 → 读回旧值 → 尺寸算错）。
-// 统一取 512，x86 多浪费几百字节 .data，x64 正好够运行时槽区。
+// 必须是个「不依赖运行时状态」的常量，且必须落在所有运行时槽与
+// 网络缓冲（RT_SOCKADDR / RT_WSA / RT_RECVBUF，x64 尾部 40960）之后，
+// 避免程序全局变量较多时在 x86 或 x64 下覆盖网络缓冲或 WSADATA。
 fn int global_base(){
-	return 512
+	return 45056
 }
 
 struct GlobEntry {
@@ -1442,6 +1473,7 @@ fn int build_target(string entry, string out_path, int mode){
 	// .data 到此定长，节布局随之确定。后面所有对字符串池（.text 开头）
 	// 和 IAT（.idata）的绝对地址都以 img.text_rva / img.idata_rva 为准。
 	pe.pe_layout(img)
+	a.base = pe.pe_imgbase(mode) + img.text_rva
 
 	// ---- 2) 收集字符串常量，写常量池 ----
 	mi = 0

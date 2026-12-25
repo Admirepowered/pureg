@@ -4,11 +4,11 @@
 
 | 示例 | 内容 | 编译 |
 |---|---|---|
-| `net_dns.pg` | 域名解析 | `pg --target=x64 -I src -o net_dns.exe examples/net_dns.pg` |
+| `net_dns.pg` | 域名解析 | `pg -o net_dns.exe examples/net_dns.pg` |
 | `net_http.pg` | 明文 HTTP（TCP） | 同上，换文件名 |
-| `net_https.pg` | HTTPS（TLS 1.3 + TLS 1.2） | 同上 |
+| `net_https.pg` | HTTPS（TLS 1.3 + TLS 1.2） | 同上（支持 `--target=x86` / `--target=x64` / `--target=linux`） |
 
-Linux 目标加 `--target=linux`，产物是 ELF。
+编译器已内置 `src/` 全部源码，编译时无需再传 `-I src`，源码中也可以省略对内置模块（如 `tls`/`tls12`/`dns`/`bytes`）的 `import`。Linux 目标加 `--target=linux`，产物是 ELF。
 
 ---
 
@@ -176,4 +176,4 @@ var data = tls.read_app()      // 一次一条记录，空数组表示结束
 - TLS 1.2 只覆盖 ECDHE_RSA + AES128-GCM（不支持 RSA 密钥交换、CBC 套件）。
 - TLS 1.3 只支持 AES-128-GCM 一个套件。
 - `os.connect` 只接受 IP 字面量；域名要先 `dns.resolve`。
-- 密码学模块依赖 64 位整数，只能编译到 x64 / linux 目标，x86 不支持。
+- 密码学与 TLS 模块已同时支持 Windows x86（PE32）、Windows x64（PE32+）与 Linux（ELF64）。

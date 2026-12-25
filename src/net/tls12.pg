@@ -88,13 +88,10 @@ fn bool raw_send(int[:] data){
 // 记录层
 // ===================================================================
 
+// seq 大端 8 字节（高 4 字节为 0，兼容 32/64 位）
 fn int[:] seq_bytes(int seq){
-	var b: int[:] = []
-	var i = 0
-	while i < 8 {
-		b.push((seq >>> ((7 - i) * 8)) & 0xFF)
-		i = i + 1
-	}
+	var b = bytes.new_bytes(8)
+	bytes.put32(b, 4, seq)
 	return b
 }
 
@@ -359,7 +356,7 @@ public fn bool connect(string host, int port, int[:] rnd){
 	}
 	var ip = 0
 	var lit = bytes.parse_ip(host)
-	if lit > 0 { ip = lit }
+	if lit != -1 { ip = lit }
 	if ip == 0 { ip = dns.resolve(host) }
 	if ip == 0 {
 		fail("域名解析失败")

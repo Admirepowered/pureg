@@ -1,4 +1,4 @@
-# =====================================================================
+﻿# =====================================================================
 # PureG 构建脚本（Windows）—— 纯自举，不再经过 C 引导链
 #
 # 引导编译器来源（按顺序）：
@@ -31,6 +31,13 @@ New-Item -ItemType Directory -Path $Build -Force | Out-Null
 
 $tag  = if ($ReleaseTag) { $ReleaseTag } elseif ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v0.1.8' }
 $repo = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'Admirepowered/pureg' }
+
+# ---------------------------------------------------------------------
+# 0. 内置当前源码（main.pg + src/** -> src/core/embed.pg）
+# ---------------------------------------------------------------------
+Write-Host "== 内置编译器与标准库源码 (src/core/embed.pg) =="
+& (Join-Path $Root 'tools\win\gen-embed.ps1')
+if ($LASTEXITCODE -ne 0) { throw "生成 src/core/embed.pg 失败" }
 
 # ---------------------------------------------------------------------
 # 1. 引导编译器
@@ -98,16 +105,58 @@ Copy-Item -Force (Join-Path $Build 'pg-x64.exe') (Join-Path $Build 'pg.exe')
 # ---------------------------------------------------------------------
 if ($Test) {
     Write-Host ""
-    Write-Host "== 回归测试 =="
+    Write-Host "== 回归测试（x64 + x86，不传 -I src）=="
     New-Item -ItemType Directory -Path (Join-Path $Build 'rt') -Force | Out-Null
-    foreach ($t in @('lpi', 'asm_t', 'i64', 'net_hash', 'net_aes', 'sb', 'x25519_t', 'hkdf_t', 'p256_t', 'p256e')) {
-        $out = Join-Path $Build "rt\$t.exe"
-        Remove-Item $out -Force -ErrorAction SilentlyContinue
-        & (Join-Path $Build 'pg-x64.exe') --target=x64 -I src -o $out "tests/$t.pg" | Out-Null
-        if (-not (Test-Path $out)) { throw "$t 编译失败" }
-        $p = Start-Process -FilePath $out -NoNewWindow -Wait -PassThru -RedirectStandardOutput (Join-Path $Build "rt\$t.txt")
-        if ($p.ExitCode -ne 0) { throw "$t 运行失败 exit=$($p.ExitCode)" }
-        Write-Host "  OK   $t"
+    foreach ($arch in @('x64', 'x86')) {
+        $cc = Join-Path $Build "pg-$arch.exe"
+        foreach ($t in @('lpi', 'asm_t', 'i64', 'net_hash', 'net_aes', 'sb', 'x25519_t', 'hkdf_t', 'p256_t', 'p256e')) {
+            if ($arch -eq 'x86' -and $t -eq 'i64') { continue }
+            $out = Join-Path $Build "rt\$t-$arch.exe"
+            Remove-Item $out -Force -ErrorAction SilentlyContinue
+            & $cc "--target=$arch" -o $out "tests/$t.pg" | Out-Null
+            if (-not (Test-Path $out)) { throw "$arch/$t 编译失败" }
+            $p = Start-Process -FilePath $out -NoNewWindow -Wait -PassThru -RedirectStandardOutput (Join-Path $Build "rt\$t-$arch.txt")
+            if ($p.ExitCode -ne 0) { throw "$arch/$t 运行失败 exit=$($p.ExitCode)" }
+            Write-Host "  OK   $arch/$t"
+        }
+    }
+
+    Write-Host ""
+    Write-Host "== 独立目录无 -I / 无 import 内置源码测试 =="
+    $iso = Join-Path $env:TEMP ("pureg-embed-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $iso -Force | Out-Null
+    $isoSrc = Join-Path $iso 'no_import.pg'
+    @'
+fn void main(){
+	var h = sha256.hex32(sha256.sha256_str("abc"))
+	var k = bytes.unhex("000102030405060708090a0b0c0d0e0f")
+	var ctx = gcm.prepare(k)
+	var ct = gcm.encrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), bytes.from_str("hi"))
+	var pt = gcm.decrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), ct)
+	var bc = pasm.assemble("nop\nret\n", 0, 32)
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && bc.len() == 2 {
+		os.print("EMBED_OK\n")
+		return
+	}
+	os.print("EMBED_FAIL\n")
+	os.exit(1)
+}
+'@ | Set-Content -Path $isoSrc -Encoding UTF8
+    Push-Location $iso
+    try {
+        foreach ($arch in @('x64', 'x86')) {
+            $cc = Join-Path $Build "pg-$arch.exe"
+            $out = Join-Path $iso "no_import-$arch.exe"
+            & $cc "--target=$arch" -o $out $isoSrc | Out-Null
+            if (-not (Test-Path $out)) { throw "$arch 无 import 编译失败" }
+            $p = Start-Process -FilePath $out -NoNewWindow -Wait -PassThru -RedirectStandardOutput (Join-Path $iso "out-$arch.txt")
+            $got = (Get-Content (Join-Path $iso "out-$arch.txt") -Raw -ErrorAction SilentlyContinue).Trim()
+            if ($p.ExitCode -ne 0 -or $got -ne 'EMBED_OK') { throw "$arch 内置源码运行失败 exit=$($p.ExitCode) got='$got'" }
+            Write-Host "  OK   $arch/no-import-embedded"
+        }
+    } finally {
+        Pop-Location
+        Remove-Item -Recurse -Force $iso -ErrorAction SilentlyContinue
     }
 }
 

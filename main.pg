@@ -15,8 +15,9 @@
 //   pg --target=x86       强制生成 32 位 exe（默认与编译器自身位数一致）
 //   pg --target=x64       强制生成 64 位 exe
 //
-// import 依赖由前端沿 import 语句递归加载，模型同源文件系统。
-// 标准库在 src/，示例在 examples/。
+// import 依赖由前端沿 import 语句递归加载，模型同源文件系统；
+// 编译器已内置 src/ 中的全部源码（含网络/密码学与编译器自身模块），
+// 使用内置模块时无需传 -I src，也不必在源码中显式 import。
 // ===================================================================
 
 import core.emit
@@ -24,11 +25,11 @@ import plat.linux.emit_linux
 import arch.pasm
 
 fn void usage(){
-	os.eprint("pg <-> PureG compiler (x86-32, no external toolchain)")
+	os.eprint("pg <-> PureG compiler (no external toolchain, built-in stdlib)")
 	os.eprint("usage: pg [options] [source]")
 	os.eprint("  source   省略时在当前目录查找 main.pg；也可传目录；或 .pgs 汇编文件")
-	os.eprint("  -o NAME  输出文件名（默认同名 .exe）")
-	os.eprint("  -I DIR   追加 import 搜索目录")
+	os.eprint("  -o NAME  输出文件名（默认同名 .exe/.elf）")
+	os.eprint("  -I DIR   追加 import 搜索目录（内置 src/ 源码无需 -I）")
 	os.eprint("  --target=x86|x64   PE32 / PE32+")
 	os.eprint("  --target=linux     ELF64 (Linux x86-64)")
 	os.eprint("  --target=none      裸机 ELF64（PVH 引导，串口输出，QEMU 可跑）")
