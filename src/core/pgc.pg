@@ -1719,6 +1719,15 @@ fn string builtin_os_ret(string name){
 	if name == "coSwitch" { return "void" }
 	if name == "coFree" { return "void" }
 	if name == "callFn" { return "int" }
+	// 动态库加载与 FFI 调用（Windows LoadLibrary / Linux dlopen）
+	if name == "dlopen" { return "int" }
+	if name == "dlsym" { return "int" }
+	if name == "dlclose" { return "int" }
+	if name == "loadLibrary" { return "int" }
+	if name == "getProcAddress" { return "int" }
+	if name == "freeLibrary" { return "int" }
+	if name == "call" { return "int" }
+	if name == "cstr" { return "string" }
 	return ""
 }
 

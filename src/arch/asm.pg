@@ -89,6 +89,8 @@ struct Asm {
 	public int base         // 这段代码最终被加载到的虚拟地址
 	public AsmList subs     // 保留：多节拼接
 	public int mode         // MODE32 / MODE64
+	public bool pic         // true：x64 走 RIP 相对寻址（零重定位），x86 记录基址重定位偏移
+	public int[:] relocs    // x86 PIC 模式下 .text 内需做 HIGHLOW 重定位的字节偏移
 }
 
 struct AsmList {
@@ -111,7 +113,13 @@ fn Asm asm_new_mode(int base, int mode){
 	a.fixups = fixup_list_new()
 	a.labels = label_list_new()
 	a.subs = asm_list_new()
+	a.pic = false
+	a.relocs = []
 	return a
+}
+
+public fn void asm_set_pic(Asm a, bool v){
+	a.pic = v
 }
 
 fn bool is64(Asm a){
@@ -335,6 +343,11 @@ fn void xor_ri_one(Asm a){
 // push dword [disp]
 fn void push_ea(Asm a, int addr){
 	if is64(a) {
+		if a.pic {
+			mov_r_ea(a, SCRATCH64, addr)
+			push_r(a, SCRATCH64)
+			return
+		}
 		// push [addr]：x64 没有这条指令，拆成
 		//   mov r11, addr ; mov r11, [r11] ; push r11
 		// 注意最后要 push r11（此时已是句柄值），不要压地址。
@@ -352,7 +365,26 @@ fn void push_ea(Asm a, int addr){
 	}
 	b8(a, 0xFF)
 	b8(a, 0x35)
+	if a.pic { a.relocs.push(a.buf.len()) }
 	b32(a, addr)
+}
+
+// 压入一个段内静态地址（例如 &RT_WRITTEN）：
+//   x64 PIC 下走 lea r11,[rip+disp32]; push r11（支持重定位到 4GB 以上）
+//   x86 PIC 下记录 HIGHLOW 重定位；非 PIC 保持原 push_imm32 不变
+fn void push_ea_addr(Asm a, int addr){
+	if a.pic {
+		if is64(a) {
+			lea_ea(a, SCRATCH64, addr)
+			push_r(a, SCRATCH64)
+			return
+		}
+		b8(a, 0x68)
+		a.relocs.push(a.buf.len())
+		b32(a, addr)
+		return
+	}
+	push_imm32(a, addr)
 }
 
 // mov byte [base+disp], r8   (0x88 /r)
@@ -440,6 +472,7 @@ fn void lea_abs(Asm a, int dst, int disp){
 fn void lea_label(Asm a, int dst, int label, int addend){
 	b8(a, 0x8D)
 	b8(a, 0x05 + (dst << 3))
+	if a.pic && !is64(a) { a.relocs.push(a.buf.len()) }
 	add_fixup(a, label, addend, false)
 }
 
@@ -677,8 +710,9 @@ fn void call_rel32(Asm a, int label, int addend){
 }
 
 fn void call_r(Asm a, int reg){
+	if reg >= 8 { rex(a, 0, 0, reg) }
 	b8(a, 0xFF)
-	b8(a, 0xD0 + reg)
+	b8(a, 0xD0 + (reg & 7))
 }
 
 // jcc rel32
@@ -703,6 +737,13 @@ fn void call_abs(Asm a, int label, int addend){
 //   call r11
 fn void call_ea(Asm a, int addr){
 	if is64(a) {
+		if a.pic {
+			// call qword ptr [rip + disp32]（6 字节，纯 PIC 零重定位）
+			b8(a, 0xFF)
+			b8(a, 0x15)
+			b32(a, addr - (a.base + a.buf.len() + 4))
+			return
+		}
 		rex(a, 1, 0, SCRATCH64)
 		b8(a, 0xB8 + (SCRATCH64 & 7))
 		b32(a, addr)
@@ -719,11 +760,20 @@ fn void call_ea(Asm a, int addr){
 	}
 	b8(a, 0xFF)
 	b8(a, 0x15)
+	if a.pic { a.relocs.push(a.buf.len()) }
 	b32(a, addr)
 }
 
 fn void mov_r_ea(Asm a, int dst, int addr){
 	if is64(a) {
+		if a.pic {
+			// mov dst, qword ptr [rip + disp32]
+			rex(a, 1, dst, 0)
+			b8(a, 0x8B)
+			b8(a, 0x05 + ((dst & 7) << 3))
+			b32(a, addr - (a.base + a.buf.len() + 4))
+			return
+		}
 		// x64：先把绝对地址装进 r11，再寄存器间接读
 		rex(a, 1, 0, SCRATCH64)
 		b8(a, 0xB8 + (SCRATCH64 & 7))
@@ -736,11 +786,20 @@ fn void mov_r_ea(Asm a, int dst, int addr){
 	}
 	b8(a, 0x8B)
 	b8(a, 0x05 + (dst << 3))
+	if a.pic { a.relocs.push(a.buf.len()) }
 	b32(a, addr)
 }
 
 fn void mov_ea_r(Asm a, int addr, int src){
 	if is64(a) {
+		if a.pic {
+			// mov qword ptr [rip + disp32], src
+			rex(a, 1, src, 0)
+			b8(a, 0x89)
+			b8(a, 0x05 + ((src & 7) << 3))
+			b32(a, addr - (a.base + a.buf.len() + 4))
+			return
+		}
 		rex(a, 1, 0, SCRATCH64)
 		b8(a, 0xB8 + (SCRATCH64 & 7))
 		b32(a, addr)
@@ -752,11 +811,20 @@ fn void mov_ea_r(Asm a, int addr, int src){
 	}
 	b8(a, 0x89)
 	b8(a, 0x05 + (src << 3))
+	if a.pic { a.relocs.push(a.buf.len()) }
 	b32(a, addr)
 }
 
 fn void lea_ea(Asm a, int dst, int addr){
 	if is64(a) {
+		if a.pic {
+			// lea dst, [rip + disp32]
+			rex(a, 1, dst, 0)
+			b8(a, 0x8D)
+			b8(a, 0x05 + ((dst & 7) << 3))
+			b32(a, addr - (a.base + a.buf.len() + 4))
+			return
+		}
 		// lea r64, [imm64] 不存在；直接 mov r64, imm64
 		rex(a, 1, 0, dst)
 		b8(a, 0xB8 + (dst & 7))
@@ -766,16 +834,21 @@ fn void lea_ea(Asm a, int dst, int addr){
 	}
 	b8(a, 0x8D)
 	b8(a, 0x05 + (dst << 3))
+	if a.pic { a.relocs.push(a.buf.len()) }
 	b32(a, addr)
 }
 
 // mov byte [disp], imm8
 fn void mov_bai(Asm a, int addr, int imm){
 	if is64(a) {
-		rex(a, 1, 0, SCRATCH64)
-		b8(a, 0xB8 + (SCRATCH64 & 7))
-		b32(a, addr)
-		b32(a, 0)
+		if a.pic {
+			lea_ea(a, SCRATCH64, addr)
+		} else {
+			rex(a, 1, 0, SCRATCH64)
+			b8(a, 0xB8 + (SCRATCH64 & 7))
+			b32(a, addr)
+			b32(a, 0)
+		}
 		rex(a, 0, 0, SCRATCH64)
 		b8(a, 0xC6)
 		modrm_mem(a, 0, SCRATCH64, 0)
@@ -784,6 +857,7 @@ fn void mov_bai(Asm a, int addr, int imm){
 	}
 	b8(a, 0xC6)
 	b8(a, 0x05)
+	if a.pic { a.relocs.push(a.buf.len()) }
 	b32(a, addr)
 	b8(a, imm)
 }

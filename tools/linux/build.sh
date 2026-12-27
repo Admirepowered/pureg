@@ -152,6 +152,25 @@ if [ "$TEST" = "1" ]; then
       exit 1
     fi
   done
+  # 动态库（.so）构建 + 双副本重定位 + dlopen / libc FFI
+  rm -f build/rt/libdll_lib.so build/rt/libdll_lib_copy.so build/rt/dll_t.elf
+  if ! ./build/pg-linux.elf --target=linux --so -o build/rt/libdll_lib.so tests/dll_lib.pg >/dev/null 2>&1; then
+    echo "  FAIL dll_lib.so 编译失败"
+    exit 1
+  fi
+  cp build/rt/libdll_lib.so build/rt/libdll_lib_copy.so
+  if ! ./build/pg-linux.elf --target=linux -o build/rt/dll_t.elf tests/dll_t.pg >/dev/null 2>&1; then
+    echo "  FAIL dll_t 编译失败"
+    exit 1
+  fi
+  chmod +x build/rt/dll_t.elf
+  if ./build/rt/dll_t.elf ./build/rt/libdll_lib.so ./build/rt/libdll_lib_copy.so > build/rt/dll_t.txt 2>&1; then
+    echo "  OK   so/dlopen"
+  else
+    echo "  FAIL so/dlopen 运行失败"
+    head -10 build/rt/dll_t.txt
+    exit 1
+  fi
   # 独立目录无 -I / 无 import 内置源码测试
   ISO="$(mktemp -d)"
   cat > "$ISO/no_import.pg" <<'EOF'

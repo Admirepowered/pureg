@@ -379,6 +379,38 @@ foreach ($t in @('x86', 'x64')) {
 }
 
 # --------------------------------------------------------------------
+# 4.8 动态库 DLL 构建与 LoadLibrary / FFI（x86 + x64）
+# --------------------------------------------------------------------
+Write-Host ""
+Write-Host "== 动态库 DLL 构建与 LoadLibrary / FFI（x86 + x64）==" -ForegroundColor Cyan
+
+foreach ($t in @('x86', 'x64')) {
+    $exe = if ($t -eq 'x86') { $x86 } else { $x64 }
+    $dll1 = Join-Path $work "dll_lib-$t.dll"
+    $dll2 = Join-Path $work "dll_lib-$t-copy.dll"
+    $dlExe = Join-Path $work "dll_t-$t.exe"
+    Remove-Item $dll1, $dll2, $dlExe -Force -ErrorAction SilentlyContinue
+    $rd1 = Invoke-Captured -FilePath $exe -Arguments @("--target=$t", '--dll', '-o', $dll1, 'tests/dll_lib.pg') -Tag "dll-lib-$t"
+    if (-not (Test-Path $dll1)) {
+        Add-Failure "$t/dll_lib.dll 编译失败 (exit=$($rd1.ExitCode))"
+        continue
+    }
+    Copy-Item $dll1 $dll2 -Force
+    $rd2 = Invoke-Captured -FilePath $exe -Arguments @("--target=$t", '-o', $dlExe, 'tests/dll_t.pg') -Tag "dll-t-$t"
+    if (-not (Test-Path $dlExe)) {
+        Add-Failure "$t/dll_t.exe 编译失败 (exit=$($rd2.ExitCode))"
+        continue
+    }
+    $rd3 = Invoke-Captured -FilePath $dlExe -Arguments @($dll1, $dll2) -Tag "dll-run-$t"
+    Write-Host "  [$t/dll] exit=$($rd3.ExitCode) $($rd3.Stdout.Trim())"
+    if ($rd3.ExitCode -eq 0 -and ($rd3.Stdout -match 'fails=0')) {
+        Write-Host "    OK" -ForegroundColor Green
+    } else {
+        Add-Failure "$t/dll_t 运行失败 (exit=$($rd3.ExitCode))"
+    }
+}
+
+# --------------------------------------------------------------------
 # 5. 网络（x64 + x86）
 # --------------------------------------------------------------------
 Write-Host ""

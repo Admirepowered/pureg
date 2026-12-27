@@ -11,7 +11,7 @@ PureG 是一门小型静态类型语言。只有一条编译链：**纯自举**�
 
 | 链 | 输入 | 输出 | 依赖外部工具链？ |
 |---|---|---|---|
-| 自举 | 任意 `.pg` | Windows PE32/PE32+、Linux ELF64、裸机 ELF64 | **不需要**，纯手写机器码 |
+| 自举 | 任意 `.pg` | Windows PE32/PE32+（`.exe`/`.dll`）、Linux ELF64（可执/`.so`）、裸机 ELF64 | **不需要**，纯手写机器码 |
 | 汇编 | `.pgs` | 扁平机器码（`arch/pasm.pg` 文本汇编器） | **不需要** |
 
 `pg.exe` 自己拼 x86 指令、PE/ELF 头和运行时，不依赖 CRT。网络密码学库与并发库（有栈协程 `conc.co`、1:1 系统线程与同步原语 `conc.sync`、通道 `conc.chan`、工作窃取调度器 `conc.sched`）同时支持 x64、x86（PE32）与 Linux ELF64；编译器构建时会将 `main.pg` 与 `src/` 下全部源码内置，编译时使用内置模块无需 `-I src`，也不必显式 `import`。
@@ -25,10 +25,10 @@ main.pg                 ★ 编译器入口（驱动 + 前端 + 目标选择）
 src/core/pgc.pg         PureG 前端：词法/语法/类型检查与内置模块自动加载
 src/core/embed.pg       构建时自动生成的内置源码库（main.pg + src/**）
 src/core/emit.pg        Windows PE32/PE32+ 原生后端
-src/arch/asm.pg         x86/x64 与 SSE2 标量浮点指令编码器
+src/arch/asm.pg         x86/x64、SSE2 标量浮点与 PIC/重定位指令编码器
 src/arch/flt.pg         跨三端 SSE2 浮点运行时片段（str_to_float / ftoa）
-src/arch/pe.pg          PE 文件布局与导入表
-src/arch/elf.pg         ELF64 打包器（含裸机 PVH 引导版）
+src/arch/pe.pg          PE 文件布局、导入表、导出表（.edata）与基址重定位（.reloc）
+src/arch/elf.pg         ELF64 打包器（静态 EXEC、动态 dlopen EXEC、ET_DYN .so、裸机 PVH）
 src/arch/pasm.pg        .pgs 文本汇编器
 src/plat/win/rt.pg      Windows 无 libc 运行时与网络原语（栈/TCB 线程安全）
 src/plat/win/rt_conc.pg Windows 线程、协程、原子、futex 运行时片段
@@ -40,7 +40,7 @@ src/plat/none/          裸机目标：boot-none.pgs + bootsrc.pg
 src/net/                 bytes、SHA-256/384/512、HMAC/HKDF、AES-GCM、X25519、P-256/ECDSA、RSA、X.509（系统根证书链校验）、DNS、TLS 1.2/1.3（三端通用，线程安全）
 src/conc/                并发标准库：co（有栈协程）、sync（线程/同步原语）、chan（通道）、sched（集成 poll netpoller 的协作式调度器）
 examples/                示例程序与模块
-tests/                    语言、浮点、后端、网络、密码学、X.509 与并发/网络调度自检（含 float_t / x509_t / co / thread / sched / netpoll）
+tests/                    语言、浮点、动态库、后端、网络、密码学、X.509 与并发/网络调度自检（含 float_t / dll_lib / dll_t / x509_t / co / thread / sched / netpoll）
 tools/win/               Windows 构建脚本与开发工具
 tools/linux/             Linux/POSIX 构建脚本
 build.ps1                根目录薄入口，转发到 tools/win/build.ps1
@@ -327,3 +327,4 @@ Windows `WaitOnAddress(..., 4, ...)` 与 Linux `futex` 均只比较低 32 位，
 | [0019](AGENT/0019-x86-https-and-embed-src.md) | 本轮 | Windows x86 HTTPS 完善、构建时内置全部源码与内置模块免导入 |
 | [0020](AGENT/0020-concurrency.md) | 本轮 | 有栈协程、1:1 系统线程、同步原语、Channel、Go 风格调度器与三端线程安全整改 |
 | [0021](AGENT/0021-float-netpoll-x509.md) | 本轮 | 真 IEEE-754 SSE2 浮点、调度器 poll netpoller、Windows crypt32 / Linux 系统 CA 证书链与 RSA/ECDSA/TLS 签名校验 |
+| [0022](AGENT/0022-dll-so-dlopen.md) | 本轮 | Windows x64/x86 DLL 与 Linux ELF64 `.so` 动态库构建、`LoadLibrary`/`dlopen` 运行时加载与跨 ABI `os.call` FFI |

@@ -26,11 +26,15 @@ var LRT_DATA_SIZE: int = 256
 //     网络 / 文件调用 -> 返回 -1（裸机没有这些）
 //   由 emit_linux.build_common 在代码生成前设置。
 var LRT_BARE: bool = false
+// 动态链接模式（使用 os.dlopen 时）：保留 fs:[0] 给 glibc，PureG TCB 改走 gs:[0]
+var LRT_USE_GS: bool = false
 
-// 跨模块不能直接写别的模块的全局变量（会编成对空指针的写），
-// 所以用函数来设置。
 public fn void lrt_set_bare(bool v){
 	LRT_BARE = v
+}
+
+public fn void lrt_set_use_gs(bool v){
+	LRT_USE_GS = v
 }
 
 // ------------------------------------------------------------------
@@ -55,10 +59,13 @@ var TCB_TMP: int = 144         // pollfd / 随机数等临时区（32 字节）
 var TCB_SOCKADDR: int = 176    // sockaddr_in（32 字节）
 var TCB_SIZE: int = 512
 
-// rax = 当前线程的 TCB 地址
+// rax = 当前线程的 TCB 地址（静态二进制用 fs:[0]，动态 dlopen 模式用 gs:[0] 以免冲突 glibc）
 public fn void lrt_emit_tcb(Asm a){
-	// mov rax, fs:[0]
-	asm.b8(a, 0x64)
+	if LRT_USE_GS {
+		asm.b8(a, 0x65)      // gs:
+	} else {
+		asm.b8(a, 0x64)      // fs:
+	}
 	asm.b8(a, 0x48)
 	asm.b8(a, 0x8B)
 	asm.b8(a, 0x04)
@@ -183,6 +190,9 @@ fn void lrt_emit_write(Asm a){
 var LRT_HEAP: int = 8       // 堆游标槽（.data 内偏移 8）
 var LRT_HEAP_END: int = 16  // 堆结束槽（.data 内偏移 16）
 var LRT_LOCK: int = 24      // 分配器自旋锁（dword，.data 内偏移 24）
+var LRT_GOT_DLOPEN: int = 32  // 动态链接器回填的 dlopen 地址
+var LRT_GOT_DLSYM: int = 40   // 动态链接器回填的 dlsym 地址
+var LRT_GOT_DLCLOSE: int = 48 // 动态链接器回填的 dlclose 地址
 
 fn void lrt_emit_alloc(Asm a){
 	if LRT_BARE {
@@ -220,7 +230,7 @@ fn void lrt_emit_alloc(Asm a){
 	var lbl_try = asm.asm_label(a)
 	var lbl_spin = asm.asm_label(a)
 	var lbl_locked = asm.asm_label(a)
-	asm.mov_ri(a, asm.R11, lrt_slot(LRT_LOCK))
+	asm.lea_ea(a, asm.R11, lrt_slot(LRT_LOCK))
 	asm.asm_bind(a, lbl_try)
 	asm.mov_ri(a, asm.RAX, 1)
 	asm.b8(a, 0x41)
@@ -272,7 +282,7 @@ fn void lrt_emit_alloc(Asm a){
 
 	// 释放锁（syscall 会破坏 r11，所以重新装载地址；mov_mi 自己不发 REX，
 	// 基址是 r8-r15 时必须补 REX.B，否则会写成 [rbx]）
-	asm.mov_ri(a, asm.R11, lrt_slot(LRT_LOCK))
+	asm.lea_ea(a, asm.R11, lrt_slot(LRT_LOCK))
 	asm.rex(a, 0, 0, asm.R11)
 	asm.mov_mi(a, asm.R11, 0, 0)
 
@@ -882,4 +892,66 @@ public fn void lrt_emit_ftoa(Asm a){
 // in: rdi = NUL 串 -> out: rax = 浮点位模式
 public fn void lrt_emit_str_to_float(Asm a){
 	flt.flt_emit_str_to_float(a)
+}
+
+// ==================================================================
+// 动态库加载（通过 ld-linux 回填的 GOT 调真实 dlopen / dlsym / dlclose）
+// 每次调用前强制把 rsp 16 字节对齐，满足 glibc 内部 SSE 指令要求。
+// ==================================================================
+
+// in: rdi = path -> out: rax = handle（0 失败）
+public fn void lrt_emit_dlopen(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, 0)
+		return
+	}
+	asm.push_r(a, asm.RBX)
+	asm.mov_rr(a, asm.RBX, asm.RSP)
+	asm.and_ri(a, asm.RSP, -16)
+	asm.mov_ri(a, asm.RSI, 2)               // RTLD_NOW = 2
+	asm.call_ea(a, lrt_slot(LRT_GOT_DLOPEN))
+	asm.mov_rr(a, asm.RSP, asm.RBX)
+	asm.pop_r(a, asm.RBX)
+}
+
+// in: rdi = handle, rsi = symbol name -> out: rax = addr（0 失败）
+public fn void lrt_emit_dlsym(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, 0)
+		return
+	}
+	asm.push_r(a, asm.RBX)
+	asm.mov_rr(a, asm.RBX, asm.RSP)
+	asm.and_ri(a, asm.RSP, -16)
+	asm.call_ea(a, lrt_slot(LRT_GOT_DLSYM))
+	asm.mov_rr(a, asm.RSP, asm.RBX)
+	asm.pop_r(a, asm.RBX)
+}
+
+// in: rdi = handle -> out: rax = 0 成功 / 非 0 失败
+public fn void lrt_emit_dlclose(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, -1)
+		return
+	}
+	asm.push_r(a, asm.RBX)
+	asm.mov_rr(a, asm.RBX, asm.RSP)
+	asm.and_ri(a, asm.RSP, -16)
+	asm.call_ea(a, lrt_slot(LRT_GOT_DLCLOSE))
+	asm.mov_rr(a, asm.RSP, asm.RBX)
+	asm.pop_r(a, asm.RBX)
+}
+
+// in: rdi = handle -> out: rax = 1 成功 / 0 失败（对齐 Windows FreeLibrary）
+public fn void lrt_emit_free_library(Asm a){
+	var l_ok = asm.asm_label(a)
+	var l_done = asm.asm_label(a)
+	lrt_emit_dlclose(a)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, l_ok, 0)
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.jmp_rel32(a, l_done, 0)
+	asm.asm_bind(a, l_ok)
+	asm.mov_ri(a, asm.RAX, 1)
+	asm.asm_bind(a, l_done)
 }

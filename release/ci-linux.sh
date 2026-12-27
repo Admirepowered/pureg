@@ -200,6 +200,25 @@ for c in float_t x509_t co thread sched netpoll; do
 done
 echo "  OK"
 
+# ---------- 2.9 动态库 .so 构建与 dlopen / FFI ----------
+echo
+echo "== 动态库 .so 构建与 dlopen / FFI =="
+"$NEW_BIN" --target=linux --so -o "$WORK/libdll_lib.so" tests/dll_lib.pg
+cp "$WORK/libdll_lib.so" "$WORK/libdll_lib_copy.so"
+"$NEW_BIN" --target=linux -o "$WORK/dll_t.elf" tests/dll_t.pg
+chmod +x "$WORK/dll_t.elf"
+set +e
+DLOUT=$(timeout 30 "$WORK/dll_t.elf" "$WORK/libdll_lib.so" "$WORK/libdll_lib_copy.so" 2>&1)
+DLRC=$?
+set -e
+echo "  [so/dlopen] rc=$DLRC $(echo "$DLOUT" | tail -1)"
+if [ "$DLRC" -ne 0 ] || ! echo "$DLOUT" | grep -q 'fails=0'; then
+  echo "::error::动态库 .so / dlopen 测试失败 (rc=$DLRC)"
+  echo "$DLOUT" | tail -20
+  exit 1
+fi
+echo "  OK"
+
 # ---------- 3. 网络 ----------
 echo
 echo "== 网络 http://baidu.com =="

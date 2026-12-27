@@ -17,8 +17,14 @@
 // ===================================================================
 
 var IMAGE_BASE: int = 0x400000
+var DLL_IMAGE_BASE: int = 0x10000000
+var PE_IMGBASE: int = 0x400000
 var FILE_ALIGN: int = 0x200
 var SEC_ALIGN: int = 0x1000
+
+public fn void pe_set_imgbase(int b){
+	PE_IMGBASE = b
+}
 
 var DATA_RVA: int = 0x1000
 var IDATA_RVA: int = 0x4000
@@ -73,6 +79,15 @@ struct ImportFnList {
 	public ImportFn[:] items
 }
 
+struct ExportFn {
+	public string name
+	public int rva
+}
+
+struct ExportFnList {
+	public ExportFn[:] items
+}
+
 struct PeImage {
 	public int[:] text        // 代码 + 只读数据的完整 .text 内容
 	public int[:] data        // .data 初始内容
@@ -83,15 +98,22 @@ struct PeImage {
 	public ImportFnList imports
 	public string dll
 	public int mode           // asm.MODE32 / asm.MODE64
+	public bool is_dll        // true：生成 PE DLL（含 .edata 与 .reloc）
+	public string out_name    // 导出表记录的 DLL 文件名
+	public ExportFnList exports
+	public int[:] relocs      // x86 DLL .text 内需做 HIGHLOW 重定位的偏移
 }
 
-// x64 也用 400000 基址。
-//
-// PureG 的 int 是 32 位，无法表示 0x140000000 这类高地址；
-// 而 x64 允许把映像加载到 4MB 处（远低于 2GB，任何加载器都接受）。
-// 这样后端所有地址计算仍用 32 位整数，movabs 写出的高 32 位自然是 0。
+// 默认 EXE 用 0x400000，DLL 用 0x10000000（经 pe_set_imgbase 切换）。
 fn int pe_imgbase(int mode){
-	return IMAGE_BASE
+	return PE_IMGBASE
+}
+
+public fn void pe_add_export(PeImage p, string name, int rva){
+	var e = ExportFn.new()
+	e.name = name
+	e.rva = rva
+	p.exports.items.push(e)
 }
 
 fn bool pe_is64(PeImage p){
@@ -118,6 +140,8 @@ fn PeImage pe_new_mode(int mode){
 		i = i + 1
 	}
 	p.mode = mode
+	p.is_dll = false
+	p.out_name = "pureg.dll"
 	return p
 }
 
@@ -336,6 +360,160 @@ fn int name_off(PeImage p, int id){
 	return off
 }
 
+// ASCII 字典序比较（GetProcAddress 对导出名表做二分查找，必须严格升序）
+fn int pe_str_cmp(string a, string b){
+	var n = a.len()
+	if b.len() < n { n = b.len() }
+	var i = 0
+	while i < n {
+		var ca = a.at(i)
+		var cb = b.at(i)
+		if ca < cb { return -1 }
+		if ca > cb { return 1 }
+		i = i + 1
+	}
+	if a.len() < b.len() { return -1 }
+	if a.len() > b.len() { return 1 }
+	return 0
+}
+
+// 生成 .edata 节内容（IMAGE_EXPORT_DIRECTORY + EAT + ENPT + EOT + 名字串）
+fn int[:] build_edata(PeImage p, int edata_rva){
+	// 先按名字升序排出一份索引
+	var n = p.exports.items.len()
+	var ord: int[:] = []
+	var i = 0
+	while i < n { ord.push(i)  i = i + 1 }
+	i = 1
+	while i < n {
+		var key = ord[i]
+		var kn = p.exports.items[key].name
+		var j = i - 1
+		while j >= 0 {
+			if pe_str_cmp(p.exports.items[ord[j]].name, kn) <= 0 { break }
+			ord[j + 1] = ord[j]
+			j = j - 1
+		}
+		ord[j + 1] = key
+		i = i + 1
+	}
+
+	var eat_off = 40
+	var enpt_off = eat_off + n * 4
+	var eot_off = enpt_off + n * 4
+	var str_off = align_up(eot_off + n * 2, 4)
+
+	var dll_name = p.out_name
+	if dll_name.len() == 0 { dll_name = "pureg.dll" }
+	var dll_name_off = str_off
+	var cur = dll_name_off + dll_name.len() + 1
+	var name_offs: int[:] = []
+	i = 0
+	while i < n {
+		name_offs.push(cur)
+		cur = cur + p.exports.items[ord[i]].name.len() + 1
+		i = i + 1
+	}
+
+	var w = out_new()
+	// IMAGE_EXPORT_DIRECTORY (40B)
+	pd(w, 0)                                // Characteristics
+	pd(w, 0)                                // TimeDateStamp
+	pw(w, 0)                                // MajorVersion
+	pw(w, 0)                                // MinorVersion
+	pd(w, edata_rva + dll_name_off)         // Name
+	pd(w, 1)                                // Base
+	pd(w, n)                                // NumberOfFunctions
+	pd(w, n)                                // NumberOfNames
+	pd(w, edata_rva + eat_off)              // AddressOfFunctions
+	pd(w, edata_rva + enpt_off)             // AddressOfNames
+	pd(w, edata_rva + eot_off)              // AddressOfNameOrdinals
+
+	// EAT
+	i = 0
+	while i < n {
+		pd(w, p.exports.items[ord[i]].rva)
+		i = i + 1
+	}
+	// ENPT
+	i = 0
+	while i < n {
+		pd(w, edata_rva + name_offs[i])
+		i = i + 1
+	}
+	// EOT
+	i = 0
+	while i < n {
+		pw(w, i)
+		i = i + 1
+	}
+	pfill(w, str_off)
+	// DLL name
+	var k = 0
+	while k < dll_name.len() { pb(w, dll_name.at(k))  k = k + 1 }
+	pb(w, 0)
+	// Export names
+	i = 0
+	while i < n {
+		var nm = p.exports.items[ord[i]].name
+		k = 0
+		while k < nm.len() { pb(w, nm.at(k))  k = k + 1 }
+		pb(w, 0)
+		i = i + 1
+	}
+	return w.b
+}
+
+// 生成 .reloc 节内容（按 4KB 页分组；x86 用 HIGHLOW=3，x64 用 DIR64=10）
+fn int[:] build_reloc(PeImage p, int text_rva){
+	var m = p.relocs.len()
+	var w = out_new()
+	if m == 0 { return w.b }
+	// 计算 RVA 并排序（插入排序足够且确定性）
+	var rvas: int[:] = []
+	var i = 0
+	while i < m {
+		rvas.push(text_rva + p.relocs[i])
+		i = i + 1
+	}
+	i = 1
+	while i < m {
+		var v = rvas[i]
+		var j = i - 1
+		while j >= 0 {
+			if rvas[j] <= v { break }
+			rvas[j + 1] = rvas[j]
+			j = j - 1
+		}
+		rvas[j + 1] = v
+		i = i + 1
+	}
+	var rtype = 3
+	if pe_is64(p) { rtype = 10 }
+	i = 0
+	while i < m {
+		var page = rvas[i] & 0xFFFFF000
+		var j = i
+		while j < m {
+			if (rvas[j] & 0xFFFFF000) != page { break }
+			j = j + 1
+		}
+		var cnt = j - i
+		var pad = cnt % 2
+		var bsz = 8 + (cnt + pad) * 2
+		pd(w, page)
+		pd(w, bsz)
+		var k = i
+		while k < j {
+			pw(w, (rtype << 12) | (rvas[k] & 0xFFF))
+			k = k + 1
+		}
+		if pad != 0 { pw(w, 0) }
+		i = j
+	}
+	return w.b
+}
+
 // ------------------------------------------------------------------
 // 生成文件字节
 // ------------------------------------------------------------------
@@ -345,74 +523,60 @@ fn int[:] pe_build(PeImage p){
 	var n = p.imports.items.len()
 
 	var w = out_new()
-
-	// 节的 RVA 必须按前节实际大小顺推。
-	// 写死 0x1000/0x2000/0x3000 在 .text 超过 4KB 时会与 .data 重叠，
-	// 加载器报"不是有效的 Win32 应用程序"。
-	// 节顺序：.data -> .text -> .idata
-	//
-	// .data 放最前，地址就是固定的 0x1000，代码生成期可直接写死绝对地址
-	// （后端大量使用 mov [0x402000], eax 这类指令）。
-	// .text 紧随其后按实际长度排列，.idata 再跟上。
-	// 若把 .data 放 .text 之后，它的大小依赖代码长度，而代码又要引用
-	// .data 地址 —— 循环依赖。
-	// 固定布局（后端代码生成期即可用绝对地址）：
-	//   .data  : 0x1000  （大小按实际内容，后端已知只用前 64 字节）
-	//   .text  : 0x2000 起
-	//   .idata : 紧随 .text（其内部引用由 pe_build 回填，不进后端）
 	var data_vsize = align_up(p.data.len(), SEC_ALIGN)
 	if data_vsize == 0 { data_vsize = 1 }
 	var idata_vsize = align_up(L.size, SEC_ALIGN)
 	var text_vsize = align_up(p.text.len(), SEC_ALIGN)
 
-	// 节的 RVA 必须按前节实际大小顺推。
-	//
-	// .data 现在可能很大（网络接收缓冲 8KB、WSADATA 等），
-	// 如果 .idata/.text 仍写死 0x2000/0x3000，三节会重叠，
-	// 加载器报「不是有效的 Win32 应用程序」。
-	//
-	// 但与代码生成期的约定是：.data 固定在 DATA_RVA(0x1000)，
-	// 因为后端大量使用绝对地址（mov [0x401xxx], ...）。
-	// 所以保持 .data 在前，.idata/.text 依次顺推。
-	// 布局固定，避免「代码要引用 .data 地址、而 .data 大小又依赖代码」
-	// 这种循环依赖：
-	//   .data  : 0x1000，虚拟大小固定 0x3000（12KB，够放运行时缓冲）
-	//   .idata : 0x4000
-	//   .text  : 0x5000
-	// 全局变量与运行时槽都落在 0x1000..0x3FFF 内；超出时由 pe_layout 顺推。
-	// 这里直接读 pe_layout 的结果，保证与代码生成期使用的绝对地址一致。
 	pe_layout(p)
 	var data_rva = p.data_rva
 	var idata_rva = p.idata_rva
 	var text_rva = p.text_rva
-
-	// 两个尺寸概念必须分开：
-	//   VirtualSize      —— 内存里占多大，按 SectionAlignment 对齐
-	//   SizeOfRawData    —— 文件里占多大，按 FileAlignment 对齐
-	// 混用会让 SizeOfCode 变成 4KB、各节文件偏移全部错位。
-
-
 
 	var text_raw = align_up(p.text.len(), FILE_ALIGN)
 	var data_raw = align_up(p.data.len(), FILE_ALIGN)
 	if data_raw == 0 { data_raw = FILE_ALIGN }
 	var idata_raw = align_up(L.size, FILE_ALIGN)
 
-
-
-	// 头部大小：DOS(0x40)+stub(0x40)+PE 签名(4)+COFF(20)+可选头(224)+节表(40*3)
-	// 至少 0x400：不少加载器/工具假设头部留有余量，0x200 会让部分
-	// 版本把节表尾部与第一字节代码混在一起。
-	// 头部固定 0x400：与 gcc/ld 输出一致，给节表和保留字段留足空间
 	var hdr_size = 0x400
-
-	// 文件顺序与虚拟顺序一致：.data -> .idata -> .text
 	var raw_data = hdr_size
 	var raw_idata = raw_data + data_raw
 	var raw_text = raw_idata + idata_raw
 
 	var img_size = text_rva + text_vsize
 	if idata_rva + idata_vsize > img_size { img_size = idata_rva + idata_vsize }
+
+	// DLL 附加节：.edata（导出表）与 .reloc（基址重定位表，x86 DLL 必需）
+	var nsecs = 3
+	var edata_bytes: int[:] = []
+	var edata_rva = 0
+	var edata_vsize = 0
+	var edata_raw = 0
+	var raw_edata = 0
+	var reloc_bytes: int[:] = []
+	var reloc_rva = 0
+	var reloc_vsize = 0
+	var reloc_raw = 0
+	var raw_reloc = 0
+	if p.is_dll {
+		edata_rva = align_up(img_size, SEC_ALIGN)
+		edata_bytes = build_edata(p, edata_rva)
+		edata_vsize = align_up(edata_bytes.len(), SEC_ALIGN)
+		edata_raw = align_up(edata_bytes.len(), FILE_ALIGN)
+		if edata_raw == 0 { edata_raw = FILE_ALIGN }
+		raw_edata = raw_text + text_raw
+		img_size = edata_rva + edata_vsize
+		nsecs = 4
+		reloc_bytes = build_reloc(p, text_rva)
+		if reloc_bytes.len() > 0 {
+			reloc_rva = align_up(img_size, SEC_ALIGN)
+			reloc_vsize = align_up(reloc_bytes.len(), SEC_ALIGN)
+			reloc_raw = align_up(reloc_bytes.len(), FILE_ALIGN)
+			raw_reloc = raw_edata + edata_raw
+			img_size = reloc_rva + reloc_vsize
+			nsecs = 5
+		}
+	}
 
 	// ---------------- DOS 头 IMAGE_DOS_HEADER (64 字节) ----------------
 	// 逐字段按规范写，任何错位都会让加载器找不到 PE 头。
@@ -467,7 +631,7 @@ fn int[:] pe_build(PeImage p){
 	} else {
 		pw(w, 0x014C)                // Machine: i386
 	}
-	pw(w, 3)                         // NumberOfSections
+	pw(w, nsecs)                     // NumberOfSections
 	pd(w, 0)                         // TimeDateStamp=0 => 确定性输出
 	pd(w, 0)                         // PointerToSymbolTable
 	pd(w, 0)                         // NumberOfSymbols
@@ -476,15 +640,13 @@ fn int[:] pe_build(PeImage p){
 	} else {
 		pw(w, 0xE0)                  // SizeOfOptionalHeader (PE32)
 	}
-	// RELOCS_STRIPPED 必须置位：我们没有重定位表，
-	// 不置位的话加载器会认为镜像需要重定位，从而拒绝/跳过处理
-	// RELOCS_STRIPPED 必须置位：我们没有重定位表，代码里全是写死的绝对地址。
-	// 不置位的话加载器会按 DYNAMIC_BASE 做重定位，把绝对地址全部改坏。
-	// x64 不置 RELOCS_STRIPPED：Windows 加载器见到该位时会跳过
-	// 导入表回填（IAT 保持未解析的 RVA），call IAT 必然 AV。
-	// 我们靠 IMAGE_OPTIONAL_HEADER.DllCharacteristics 不含
-	// DYNAMIC_BASE 来保证加载到固定基址。
-	if is64img {
+	if p.is_dll {
+		if is64img {
+			pw(w, 0x2022)            // DLL|EXECUTABLE_IMAGE|LARGE_ADDRESS_AWARE
+		} else {
+			pw(w, 0x2102)            // DLL|EXECUTABLE_IMAGE|32BIT_MACHINE（含重定位，不置 RELOCS_STRIPPED）
+		}
+	} else if is64img {
 		pw(w, 0x0022)                // EXECUTABLE_IMAGE|LARGE_ADDRESS_AWARE
 	} else {
 		pw(w, 0x0103)                // EXECUTABLE_IMAGE|32BIT_MACHINE|RELOCS_STRIPPED
@@ -499,7 +661,7 @@ fn int[:] pe_build(PeImage p){
 	pb(w, 1)
 	pb(w, 0)
 	pd(w, text_raw)                  // SizeOfCode
-	pd(w, data_raw + idata_raw)      // SizeOfInitializedData
+	pd(w, data_raw + idata_raw + edata_raw + reloc_raw) // SizeOfInitializedData
 	pd(w, 0)                         // SizeOfUninitializedData
 	pd(w, p.entry_rva)               // AddressOfEntryPoint
 	pd(w, text_rva)                  // BaseOfCode
@@ -510,7 +672,7 @@ fn int[:] pe_build(PeImage p){
 		pd(w, pe_imgbase(64))
 		pd(w, 0)                     // ImageBase 高 32 位
 	} else {
-		pd(w, IMAGE_BASE)
+		pd(w, pe_imgbase(32))
 	}
 	pd(w, SEC_ALIGN)
 	pd(w, FILE_ALIGN)
@@ -525,8 +687,14 @@ fn int[:] pe_build(PeImage p){
 	pd(w, hdr_size)                  // SizeOfHeaders
 	pd(w, 0)                         // CheckSum
 	pw(w, 3)                         // Subsystem = CUI
-	if is64img {
-		pw(w, 0x0100)                // NX_COMPAT（不要 DYNAMIC_BASE：我们会置 RELOCS_STRIPPED）
+	if p.is_dll {
+		if is64img {
+			pw(w, 0x0160)            // NX_COMPAT|DYNAMIC_BASE|HIGH_ENTROPY_VA（纯 PIC 任意基址）
+		} else {
+			pw(w, 0x0140)            // NX_COMPAT|DYNAMIC_BASE（走 .reloc）
+		}
+	} else if is64img {
+		pw(w, 0x0100)                // NX_COMPAT（不要 DYNAMIC_BASE）
 	} else {
 		pw(w, 0x0140)                // 与既有行为一致
 	}
@@ -551,13 +719,33 @@ fn int[:] pe_build(PeImage p){
 	pd(w, 0)                         // LoaderFlags
 	pd(w, 16)                        // NumberOfRvaAndSizes
 	// 目录 0: Export
-	pd(w, 0)
-	pd(w, 0)
+	if p.is_dll {
+		pd(w, edata_rva)
+		pd(w, edata_bytes.len())
+	} else {
+		pd(w, 0)
+		pd(w, 0)
+	}
 	// 目录 1: Import
 	pd(w, idata_rva)
 	pd(w, L.size)
-	// 目录 2..11
+	// 目录 2..4
 	var di = 2
+	while di < 5 {
+		pd(w, 0)
+		pd(w, 0)
+		di = di + 1
+	}
+	// 目录 5: BaseReloc
+	if p.is_dll && reloc_bytes.len() > 0 {
+		pd(w, reloc_rva)
+		pd(w, reloc_bytes.len())
+	} else {
+		pd(w, 0)
+		pd(w, 0)
+	}
+	// 目录 6..11
+	di = 6
 	while di < 12 {
 		pd(w, 0)
 		pd(w, 0)
@@ -582,6 +770,12 @@ fn int[:] pe_build(PeImage p){
 	section_hdr(w, ".data", data_vsize, data_rva, data_raw, raw_data, 0xC0000040)
 	section_hdr(w, ".idata", L.size, idata_rva, idata_raw, raw_idata, 0xC0000040)
 	section_hdr(w, ".text", text_vsize, text_rva, text_raw, raw_text, 0x60000020)
+	if p.is_dll {
+		section_hdr(w, ".edata", edata_vsize, edata_rva, edata_raw, raw_edata, 0x40000040)
+		if reloc_bytes.len() > 0 {
+			section_hdr(w, ".reloc", reloc_vsize, reloc_rva, reloc_raw, raw_reloc, 0x42000040)
+		}
+	}
 
 	// ---------------- 节内容，严格按 raw 偏移递增写出 ----------------
 	// 顺序：.data -> .idata -> .text （与节表和 pe_build 的 raw 计算一致）
@@ -713,6 +907,24 @@ fn int[:] pe_build(PeImage p){
 		i = i + 1
 	}
 	pfill(w, raw_text + text_raw)
+	if p.is_dll {
+		pfill(w, raw_edata)
+		i = 0
+		while i < edata_bytes.len() {
+			pb(w, edata_bytes[i])
+			i = i + 1
+		}
+		pfill(w, raw_edata + edata_raw)
+		if reloc_bytes.len() > 0 {
+			pfill(w, raw_reloc)
+			i = 0
+			while i < reloc_bytes.len() {
+				pb(w, reloc_bytes[i])
+				i = i + 1
+			}
+			pfill(w, raw_reloc + reloc_raw)
+		}
+	}
 	return w.b
 }
 

@@ -53,7 +53,13 @@ addr / handleOf / arrayAt / load / store
 atomicAdd / atomicXchg / atomicCas / futexWait / futexWaitMs / futexWake
 tcb / threadId / sleepMs / nowMs / cpuCount / threadStart / threadJoin
 callFn / coInit / coSwitch / coFree
+dlopen / dlsym / dlclose / loadLibrary / getProcAddress / freeLibrary / call / cstr
 ```
+
+动态库与 FFI 说明：
+- 传入 `--shared` / `--dll` / `--so`（或 `-o` 以 `.dll`/`.so` 结尾）将入口模块中的全部 `public fn` 导出为原生动态库（Windows PE32/PE32+ DLL 或 Linux `ET_DYN` `.so`），`main()` 可省略。
+- `os.dlopen` / `os.loadLibrary` 加载动态库返回句柄（失败返回 `0`）；`os.dlsym` / `os.getProcAddress` 解析导出符号地址（未找到返回 `0`）；`os.dlclose` 返回 `0` 表示成功、`-1` 表示失败；`os.freeLibrary` 按 Win32 `BOOL` 约定返回非 `0` 表示成功、`0` 表示失败。
+- `os.call(addr, a1..aN)` 支持 0..6 个整型/指针/字符串参数，自动按目标 ABI（Win64 / Win32 cdecl+stdcall / Linux SysV AMD64）传参并保持 16 字节栈对齐；`os.cstr(ptr)` 将外部 C 函数返回的 `char*` 零拷贝转为 `string`（若指向库内静态段，须在卸载库前使用或拷贝）。
 
 裸机目标（`--target=none`）不提供线程与协程，并发内建统一返回 0。
 
@@ -121,4 +127,4 @@ AES-128 遵循 FIPS 197；GCM 遵循 NIST SP 800-38D；X25519 / P-256 / RSA / X.
 
 ## 6. 自举验收
 
-引导编译器来自上一版 Release 的二进制（不再有 C 引导链）；x86、x64、Linux 三端分别自举到 fixpoint（连续两代哈希相同）。网络冒烟、浮点、密码学向量、X.509 与并发/网络调度测试见 `tests/float_t.pg`、`tests/netprim.pg`、`tests/net_hash.pg`、`tests/net_aes.pg`、`tests/x509_t.pg`、`tests/co.pg`、`tests/thread.pg`、`tests/sched.pg`、`tests/netpoll.pg`。
+引导编译器来自上一版 Release 的二进制（不再有 C 引导链）；x86、x64、Linux 三端分别自举到 fixpoint（连续两代哈希相同）。网络冒烟、浮点、动态库、密码学向量、X.509 与并发/网络调度测试见 `tests/float_t.pg`、`tests/dll_lib.pg`、`tests/dll_t.pg`、`tests/netprim.pg`、`tests/net_hash.pg`、`tests/net_aes.pg`、`tests/x509_t.pg`、`tests/co.pg`、`tests/thread.pg`、`tests/sched.pg`、`tests/netpoll.pg`。

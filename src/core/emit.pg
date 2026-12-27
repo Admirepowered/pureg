@@ -283,8 +283,8 @@ fn void gen_conc_args(Ctx c, FnTable ft, pgc.Node e, int n){
 // 片段实现见 plat/win/rt_conc.pg；名字必须在 pgc.builtin_os_ret 里登记。
 fn bool gen_conc_call(Ctx c, FnTable ft, pgc.Node e, string m){
 	var a = c.a
-	if m == "handleOf" || m == "arrayAt" {
-		// 句柄与地址本来就是同一个值，只是类型层面的转换
+	if m == "handleOf" || m == "arrayAt" || m == "cstr" {
+		// 句柄、地址与 C 字符串指针本来就是同一个值，只是类型层面的转换
 		gen_expr(c, ft, pgc.kid(e, 1))
 		return true
 	}
@@ -385,6 +385,76 @@ fn bool gen_conc_call(Ctx c, FnTable ft, pgc.Node e, string m){
 		return true
 	}
 	return false
+}
+
+// 通用原生 FFI 函数指针调用：os.call(fn_addr, a1, ..., aN)（支持 0..6 个实参）
+//   x64：Win64 ABI（RCX/RDX/R8/R9 + 栈，动态 16 字节对齐）
+//   x86：右到左压栈并保存/恢复 esp 到 ebx，同时兼容 cdecl（C/PureG DLL）与 stdcall（Win32 API）
+fn void gen_native_call(Ctx c, FnTable ft, pgc.Node e){
+	var a = c.a
+	var argc = pgc.nkids(e) - 1
+	if argc < 1 {
+		asm.mov_ri(a, asm.RAX, 0)
+		return
+	}
+	var nargs = argc - 1
+	if nargs > 6 { nargs = 6 }
+
+	if asm.is64(a) {
+		var i = 1
+		while i <= nargs + 1 {
+			gen_expr(c, ft, pgc.kid(e, i))
+			asm.push_r(a, asm.RAX)
+			i = i + 1
+		}
+		// 栈上：[arg_{nargs-1}, ..., arg_0, fn]，fn 在 [rsp + nargs*8]
+		var nstack = nargs - 4
+		if nstack < 0 { nstack = 0 }
+		var frame = asm.align16(32 + nstack * 8)
+		var frame2 = asm.align16(frame + 8)
+		asm.mov_rr(a, asm.SCRATCH64, asm.RSP)
+		asm.sub_ri(a, asm.RSP, frame2)
+		asm.and_ri(a, asm.RSP, -16)
+		asm.mov_mr(a, asm.RSP, frame2 - 8, asm.SCRATCH64)
+
+		var si = 4
+		while si < nargs {
+			asm.mov_rm(a, asm.RAX, asm.SCRATCH64, (nargs - 1 - si) * 8)
+			asm.mov_mr(a, asm.RSP, 32 + (si - 4) * 8, asm.RAX)
+			si = si + 1
+		}
+		var ri = 0
+		while ri < nargs && ri < 4 {
+			asm.mov_rm(a, asm.arg_reg(ri), asm.SCRATCH64, (nargs - 1 - ri) * 8)
+			ri = ri + 1
+		}
+		asm.mov_rm(a, asm.RAX, asm.SCRATCH64, nargs * 8)
+		asm.call_r(a, asm.RAX)
+		asm.mov_rm(a, asm.RSP, asm.RSP, frame2 - 8)
+		asm.add_ri(a, asm.RSP, (nargs + 1) * 8)
+		return
+	}
+
+	// x86：压入 fn 与实参，用 ebx 记住当前 esp，再右到左压实参并调用
+	asm.push_r(a, asm.RBX)
+	var j = 1
+	while j <= nargs + 1 {
+		gen_expr(c, ft, pgc.kid(e, j))
+		asm.push_r(a, asm.RAX)
+		j = j + 1
+	}
+	asm.mov_rr(a, asm.RBX, asm.RSP)
+	var k = 0
+	while k < nargs {
+		asm.mov_rm(a, asm.RAX, asm.RBX, k * 4)
+		asm.push_r(a, asm.RAX)
+		k = k + 1
+	}
+	asm.mov_rm(a, asm.RAX, asm.RBX, nargs * 4)
+	asm.call_r(a, asm.RAX)
+	asm.mov_rr(a, asm.RSP, asm.RBX)
+	asm.add_ri(a, asm.RSP, (nargs + 1) * 4)
+	asm.pop_r(a, asm.RBX)
 }
 
 fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
@@ -686,6 +756,37 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				asm.mov_rr(a, asm.RDX, asm.RAX)
 				asm.pop_r(a, asm.RCX)
 				rt_cert.rt_cert_emit_verify_chain(a, c.img)
+				return
+			}
+			if m == "dlopen" || m == "loadLibrary" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				rt.rt_emit_dlopen(a, c.img, c.rti)
+				return
+			}
+			if m == "dlsym" || m == "getProcAddress" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.mov_rr(a, asm.RDX, asm.RAX)
+				asm.pop_r(a, asm.RCX)
+				rt.rt_emit_dlsym(a, c.img, c.rti)
+				return
+			}
+			if m == "dlclose" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				rt.rt_emit_dlclose(a, c.img, c.rti)
+				return
+			}
+			if m == "freeLibrary" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				rt.rt_emit_free_library(a, c.img, c.rti)
+				return
+			}
+			if m == "call" {
+				gen_native_call(c, ft, e)
 				return
 			}
 			if m == "rand" {
@@ -1200,7 +1301,11 @@ fn void gen_expr(Ctx c, FnTable ft, pgc.Node e){
 		return
 	}
 	if e.kind == pgc.N_STR {
-		asm.mov_ri(a, asm.RAX, ctx_str(c, e.sval))
+		if a.pic {
+			asm.lea_ea(a, asm.RAX, ctx_str(c, e.sval))
+		} else {
+			asm.mov_ri(a, asm.RAX, ctx_str(c, e.sval))
+		}
 		return
 	}
 	if e.kind == pgc.N_IDENT {
@@ -1565,6 +1670,10 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 				asm.sse_int_to_float_r(a, asm.RAX)
 			}
 		}
+		if IS_DLL && CUR_EPILOGUE >= 0 {
+			asm.jmp_rel32(a, CUR_EPILOGUE, 0)
+			return
+		}
 		asm.mov_rr(a, asm.RSP, asm.RBP)
 		asm.pop_r(a, asm.RBP)
 		asm.ret(a)
@@ -1648,9 +1757,44 @@ fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
 	if asm.is64(a) { framesz = asm.align16(nslots * 8) }
 	asm.sub_ri(a, asm.RSP, framesz)
 
+	CUR_EPILOGUE = -1
+	var save_sz = 0
+	if IS_DLL {
+		// DLL 导出函数可能被外部 C / Python / Win32 代码直接调用，必须保护 callee-saved 寄存器
+		CUR_EPILOGUE = asm.asm_label(a)
+		asm.push_r(a, asm.RBX)
+		asm.push_r(a, asm.RSI)
+		asm.push_r(a, asm.RDI)
+		if asm.is64(a) {
+			asm.push_r(a, asm.R12)
+			asm.push_r(a, asm.R13)
+			asm.push_r(a, asm.R14)
+			asm.push_r(a, asm.R15)
+			asm.sub_ri(a, asm.RSP, 8)
+			save_sz = 64
+		} else {
+			save_sz = 12
+		}
+	}
+
 	gen_block(c, ft, body)
 
 	// 尾声（void 函数或无显式 return）
+	if IS_DLL && CUR_EPILOGUE >= 0 {
+		asm.asm_bind(a, CUR_EPILOGUE)
+		asm.lea(a, asm.RSP, asm.RBP, 0 - framesz - save_sz)
+		if asm.is64(a) {
+			asm.add_ri(a, asm.RSP, 8)
+			asm.pop_r(a, asm.R15)
+			asm.pop_r(a, asm.R14)
+			asm.pop_r(a, asm.R13)
+			asm.pop_r(a, asm.R12)
+		}
+		asm.pop_r(a, asm.RDI)
+		asm.pop_r(a, asm.RSI)
+		asm.pop_r(a, asm.RBX)
+		CUR_EPILOGUE = -1
+	}
 	asm.mov_rr(a, asm.RSP, asm.RBP)
 	asm.pop_r(a, asm.RBP)
 	asm.ret(a)
@@ -1744,25 +1888,51 @@ fn int host_mode(){
 	return HOST_BITS
 }
 
+var IS_DLL: bool = false
+var CUR_EPILOGUE: int = -1
+
+fn string basename_of(string path){
+	var i = path.len() - 1
+	while i >= 0 {
+		if path.at(i) == 47 || path.at(i) == 92 {
+			return path.sub(i + 1, path.len())
+		}
+		i = i - 1
+	}
+	return path
+}
+
 fn int build(string entry, string out_path){
 	return build_target(entry, out_path, host_mode())
 }
 
-// mode: 32 或 64，决定生成的 PE 是 PE32 还是 PE32+
+// mode: 32 或 64，生成 PE32 / PE32+ 可执行文件
 fn int build_target(string entry, string out_path, int mode){
-	// 模式必须在 compile_program 之前就确定。
-	//
-	// compile_program 里的 lex/parse 会 push 大量结构体指针到数组，
-	// 而数组元素宽度取决于目标位数。如果此时模式还是默认的 32，
-	// 指针会被按 4 字节存，读回来就是垃圾
-	// （症状：token 的 kind 变成 587040 这种值，解析立刻报错）。
+	return build_pe_common(entry, out_path, mode, false)
+}
+
+// mode: 32 或 64，生成可重定位 PE32 / PE32+ DLL（导出入口模块全部 public fn）
+public fn int build_dll(string entry, string out_path, int mode){
+	return build_pe_common(entry, out_path, mode, true)
+}
+
+fn int build_pe_common(string entry, string out_path, int mode, bool as_dll){
+	IS_DLL = as_dll
+	CUR_EPILOGUE = -1
 	set_mode(mode)
 	rt.rt_set_mode(mode)
 	codegen.slot_set_mode(mode)
+	if as_dll {
+		pe.pe_set_imgbase(pe.DLL_IMAGE_BASE)
+	} else {
+		pe.pe_set_imgbase(pe.IMAGE_BASE)
+	}
 
 	pgc.compile_program(entry)
 
 	var img = pe.pe_new_mode(mode)
+	img.is_dll = as_dll
+	if as_dll { img.out_name = basename_of(out_path) }
 	var rti = rt.rt_imports(img)
 
 	var zeros: int[:] = []
@@ -1775,6 +1945,7 @@ fn int build_target(string entry, string out_path, int mode){
 	img.data = zeros
 
 	var a = asm.asm_new_mode(pe.pe_imgbase(mode) + img.text_rva, mode)
+	if as_dll { asm.asm_set_pic(a, true) }
 	var c = ctx_new(a, img, rti)
 	// 线程 / 协程运行时需要的导入，以及线程入口桩的标签
 	rt_conc.rt_conc_imports(a, img)
@@ -1862,81 +2033,127 @@ fn int build_target(string entry, string out_path, int mode){
 	}
 
 	// ---- 3) 入口桩 ----
-	// 顺序：初始化运行时 -> 调 main -> 干净退出
 	var entry_off = asm.asm_len(a)
 
-	// 入口桩参数 arg0=argc arg1=argv（Windows 控制台程序的入口是裸函数，
-	// 但这里的 PE 没有 CRT 启动代码，加载器直接跳到入口点，
-	// 栈上并没有标准参数布局）。改为在 PE 头声明的入口处读取
-	// PE 加载器压入的 GetCommandLineA 之外的东西是不可行，
-	// 因此改用 kernel32 的 GetCommandLineA/CommandLineToArgvW 之外
-	// 的最简方案：直接保存入口时的 esp，后续用 GetCommandLineA 求 argc/argv。
-	asm.mov_ea_r(a, rt.rt_slot(52), asm.RSP)
+	if as_dll {
+		// DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) -> BOOL
+		// 严格遵守 Win64 / Win32 stdcall ABI（x86 返回 ret 12），仅在 DLL_PROCESS_ATTACH(1) 时初始化运行时与全局变量。
+		asm.push_r(a, asm.RBX)
+		asm.push_r(a, asm.RSI)
+		asm.push_r(a, asm.RDI)
+		if asm.is64(a) {
+			asm.push_r(a, asm.R12)
+			asm.push_r(a, asm.R13)
+			asm.push_r(a, asm.R14)
+			asm.push_r(a, asm.R15)
+		}
+		asm.push_r(a, asm.RBP)
+		asm.mov_rr(a, asm.RBP, asm.RSP)
 
-	rt.rt_emit_init(a, img, rti)
-	// 主线程的 TCB 与 TLS 槽：必须早于全局初始化（printInt 等已经用 TCB）
-	rt_conc.rt_conc_emit_tcb_init(a, img, rti)
+		var l_dll_ret = asm.asm_label(a)
+		if asm.is64(a) {
+			asm.cmp_ri(a, asm.RDX, 1)            // fdwReason == DLL_PROCESS_ATTACH
+		} else {
+			// x86 stdcall 栈：[ebp+20]=hinstDLL, [ebp+24]=fdwReason（4 个 push + 返回地址 = 20）
+			asm.mov_rm(a, asm.RAX, asm.RBP, 24)
+			asm.cmp_ri(a, asm.RAX, 1)
+		}
+		asm.jcc(a, asm.CC_NE, l_dll_ret, 0)
 
-	// argc/argv：用 kernel32!GetCommandLineA 得到命令行，
-	// 再简单切分（空格分隔，跳过第一个 token 里的程序名）
-	rt.rt_emit_cmdline_args(a, img, rti)
-
-	// 全局变量初始化（在调用 main 之前执行）
-	//
-	// gen_expr 的临时槽是 [rbp - off]，而入口桩没有 rbp 帧：初始化表达式只要
-	// 用到临时槽（例如三项以上的字符串拼接），就会经由未初始化的 rbp 往随机
-	// 地址写 —— 表现是拼接结果长度不对，或者程序一启动就崩。
-	// 所以这里临时立一个 4KB 的帧，初始化完拆掉再 call main（栈对齐不变）。
-	// 每个全局量换一张全新的槽表：槽偏移不在全局量之间累加，单条初始化表达式
-	// 的临时槽远小于 4KB。
-	asm.push_r(a, asm.RBP)
-	asm.mov_rr(a, asm.RBP, asm.RSP)
-	asm.sub_ri(a, asm.RSP, 4096)
-	mi = 0
-	while mi < pgc.mods.items.len() {
-		var mg2 = pgc.mods.items[mi]
-		var ig2 = 0
-		while ig2 < pgc.nkids(mg2.ast) {
-			var dg2 = pgc.kid(mg2.ast, ig2)
-			if dg2.kind == pgc.N_GLOBAL && pgc.nkids(dg2) > 0 {
-				// 入口桩在所有函数体之前生成，此时 c.cur_mod_of 还是零指针：
-				// 初始化表达式里一出现标识符，gen_expr 拿它拼全局符号名就会
-				// 解引用空指针（v0.1.3 起 `var G: int = A` 就会让编译器崩）。
-				// 这里按全局量所在的模块来解析它引用的其它全局量。
-				c.cur_mod_of = mg2.name
-				c.cur = codegen.fctx_new(a)
-				var ginit = pgc.kid(dg2, 0)
-				gen_expr(c, ft, ginit)
-				if dg2.tname == "float" && ginit.tname == "int" {
-					asm.sse_int_to_float_r(a, asm.RAX)
+		if asm.is64(a) {
+			asm.sub_ri(a, asm.RSP, 4104)
+		} else {
+			asm.sub_ri(a, asm.RSP, 4096)
+		}
+		rt.rt_emit_init(a, img, rti)
+		rt_conc.rt_conc_emit_tcb_init(a, img, rti)
+		mi = 0
+		while mi < pgc.mods.items.len() {
+			var mgd = pgc.mods.items[mi]
+			var igd = 0
+			while igd < pgc.nkids(mgd.ast) {
+				var dgd = pgc.kid(mgd.ast, igd)
+				if dgd.kind == pgc.N_GLOBAL && pgc.nkids(dgd) > 0 {
+					c.cur_mod_of = mgd.name
+					c.cur = codegen.fctx_new(a)
+					var dginit = pgc.kid(dgd, 0)
+					gen_expr(c, ft, dginit)
+					if dgd.tname == "float" && dginit.tname == "int" {
+						asm.sse_int_to_float_r(a, asm.RAX)
+					}
+					asm.mov_ea_r(a, global_addr(c, pgc.node_csym_of(mgd.name, dgd.sval)), asm.RAX)
 				}
-				asm.mov_ea_r(a, global_addr(c, pgc.node_csym_of(mg2.name, dg2.sval)), asm.RAX)
+				igd = igd + 1
 			}
-			ig2 = ig2 + 1
+			mi = mi + 1
 		}
-		mi = mi + 1
-	}
-	asm.mov_rr(a, asm.RSP, asm.RBP)
-	asm.pop_r(a, asm.RBP)
 
-	var main_mod = ""
-	mi = 0
-	while mi < pgc.mods.items.len() {
-		var m3 = pgc.mods.items[mi]
-		var k = 0
-		while k < pgc.nkids(m3.ast) {
-			var d3 = pgc.kid(m3.ast, k)
-			if d3.kind == pgc.N_FUNC && d3.sval == "main" { main_mod = m3.name }
-			k = k + 1
+		asm.asm_bind(a, l_dll_ret)
+		asm.mov_ri(a, asm.RAX, 1)                // TRUE
+		asm.mov_rr(a, asm.RSP, asm.RBP)
+		asm.pop_r(a, asm.RBP)
+		if asm.is64(a) {
+			asm.pop_r(a, asm.R15)
+			asm.pop_r(a, asm.R14)
+			asm.pop_r(a, asm.R13)
+			asm.pop_r(a, asm.R12)
 		}
-		mi = mi + 1
+		asm.pop_r(a, asm.RDI)
+		asm.pop_r(a, asm.RSI)
+		asm.pop_r(a, asm.RBX)
+		if asm.is64(a) { asm.ret(a) } else { asm.ret_i(a, 12) }
+	} else {
+		// 顺序：初始化运行时 -> 调 main -> 干净退出
+		asm.mov_ea_r(a, rt.rt_slot(52), asm.RSP)
+		rt.rt_emit_init(a, img, rti)
+		rt_conc.rt_conc_emit_tcb_init(a, img, rti)
+		rt.rt_emit_cmdline_args(a, img, rti)
+
+		asm.push_r(a, asm.RBP)
+		asm.mov_rr(a, asm.RBP, asm.RSP)
+		asm.sub_ri(a, asm.RSP, 4096)
+		mi = 0
+		while mi < pgc.mods.items.len() {
+			var mg2 = pgc.mods.items[mi]
+			var ig2 = 0
+			while ig2 < pgc.nkids(mg2.ast) {
+				var dg2 = pgc.kid(mg2.ast, ig2)
+				if dg2.kind == pgc.N_GLOBAL && pgc.nkids(dg2) > 0 {
+					c.cur_mod_of = mg2.name
+					c.cur = codegen.fctx_new(a)
+					var ginit = pgc.kid(dg2, 0)
+					gen_expr(c, ft, ginit)
+					if dg2.tname == "float" && ginit.tname == "int" {
+						asm.sse_int_to_float_r(a, asm.RAX)
+					}
+					asm.mov_ea_r(a, global_addr(c, pgc.node_csym_of(mg2.name, dg2.sval)), asm.RAX)
+				}
+				ig2 = ig2 + 1
+			}
+			mi = mi + 1
+		}
+		asm.mov_rr(a, asm.RSP, asm.RBP)
+		asm.pop_r(a, asm.RBP)
+
+		var main_mod = ""
+		mi = 0
+		while mi < pgc.mods.items.len() {
+			var m3 = pgc.mods.items[mi]
+			var k = 0
+			while k < pgc.nkids(m3.ast) {
+				var d3 = pgc.kid(m3.ast, k)
+				if d3.kind == pgc.N_FUNC && d3.sval == "main" { main_mod = m3.name }
+				k = k + 1
+			}
+			mi = mi + 1
+		}
+		var lbl_main = fnt_label(ft, main_mod, "main")
+		if lbl_main >= 0 {
+			asm.call_rel32(a, lbl_main, 0)
+		}
+		asm.mov_ri(a, asm.RAX, 0)
+		rt.rt_emit_exit(a, img, rti)
 	}
-	var lbl_main = fnt_label(ft, main_mod, "main")
-	if lbl_main >= 0 {
-		asm.call_rel32(a, lbl_main, 0)
-	}
-	asm.mov_ri(a, asm.RAX, 0)
-	rt.rt_emit_exit(a, img, rti)
 
 	// ---- 4) 函数体（只用 call 进入，不靠顺序执行）----
 	mi = 0
@@ -1955,11 +2172,31 @@ fn int build_target(string entry, string out_path, int mode){
 	rt_conc.rt_conc_emit_thread_thunk(a, img, rti)
 
 	asm.asm_finish(a)
+
+	// DLL 导出：登记入口模块中所有 public fn（ival == 1）
+	if as_dll && pgc.mods.items.len() > 0 {
+		var emod = pgc.mods.items[pgc.mods.items.len() - 1]
+		var ei = 0
+		while ei < pgc.nkids(emod.ast) {
+			var ed = pgc.kid(emod.ast, ei)
+			if ed.kind == pgc.N_FUNC && ed.ival == 1 {
+				var elbl = fnt_label(ft, emod.name, ed.sval)
+				if elbl >= 0 {
+					pe.pe_add_export(img, ed.sval, img.text_rva + a.labels.items[elbl].offset)
+				}
+			}
+			ei = ei + 1
+		}
+		img.relocs = a.relocs
+	}
+
 	img.text = a.buf
 	img.entry_rva = img.text_rva + entry_off
 
 	var bytes = pe.pe_build(img)
 	os.writeBytes(out_path, bytes)
+	IS_DLL = false
+	pe.pe_set_imgbase(pe.IMAGE_BASE)
 	return bytes.len()
 }
 

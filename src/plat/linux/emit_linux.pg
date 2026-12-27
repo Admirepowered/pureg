@@ -23,6 +23,8 @@ import plat.none.bootsrc
 
 // 裸机模式（--target=none）：入口不读栈上的 argc/argv，ELF 用 PVH 引导。
 var LBARE: bool = false
+var L_IS_SO: bool = false
+var LCUR_EPILOGUE: int = -1
 import plat.linux.lrt
 import plat.linux.lrt_conc
 import core.pgc
@@ -454,7 +456,11 @@ fn void lgen_expr(LCtx c, pgc.Node e){
 		// 入口点就会落在字符串数据中间。
 		var id = lpool_find(e.sval)
 		if id < 0 { id = 0 }
-		asm.mov_ri(a, asm.RAX, lpool_addr(c, id))
+		if a.pic {
+			asm.lea_ea(a, asm.RAX, lpool_addr(c, id))
+		} else {
+			asm.mov_ri(a, asm.RAX, lpool_addr(c, id))
+		}
 		return
 	}
 	if k == pgc.N_IDENT {
@@ -826,8 +832,8 @@ fn bool lgen_is_conc(string m){
 // 片段实现见 plat/linux/lrt_conc.pg；名字必须在 pgc.builtin_os_ret 里登记。
 fn bool lgen_conc_call(LCtx c, pgc.Node e, string m){
 	var a = c.a
-	if m == "handleOf" || m == "arrayAt" {
-		// 句柄与地址本来就是同一个值，只是类型层面的转换
+	if m == "handleOf" || m == "arrayAt" || m == "cstr" {
+		// 句柄、地址与 C 字符串指针本来就是同一个值，只是类型层面的转换
 		lgen_expr(c, pgc.node_kid(e, 1))
 		return true
 	}
@@ -931,6 +937,42 @@ fn bool lgen_conc_call(LCtx c, pgc.Node e, string m){
 	lgen_conc_args(c, e, 2)
 	lrt_conc.lrt_conc_emit_co_switch(a)
 	return true
+}
+
+// 通用原生 FFI 函数指针调用：os.call(fn_addr, a1, ..., aN)（SysV AMD64，0..6 实参，16B 对齐）
+fn void lgen_native_call(LCtx c, pgc.Node e){
+	var a = c.a
+	var argc = pgc.nkids(e) - 1
+	if argc < 1 {
+		asm.mov_ri(a, asm.RAX, 0)
+		return
+	}
+	var nargs = argc - 1
+	if nargs > 6 { nargs = 6 }
+
+	var i = 1
+	while i <= nargs + 1 {
+		lgen_expr(c, pgc.node_kid(e, i))
+		asm.push_r(a, asm.RAX)
+		i = i + 1
+	}
+	// 栈上：[arg_{nargs-1}, ..., arg_0, fn]，fn 在 [rsp + nargs*8]
+	asm.mov_rr(a, asm.R11, asm.RSP)
+	asm.push_r(a, asm.RBX)
+	asm.mov_rr(a, asm.RBX, asm.RSP)
+	asm.and_ri(a, asm.RSP, -16)
+
+	var ri = 0
+	while ri < nargs {
+		asm.mov_rm(a, lsysv_arg_reg(ri), asm.R11, (nargs - 1 - ri) * 8)
+		ri = ri + 1
+	}
+	asm.mov_rm(a, asm.RAX, asm.R11, nargs * 8)
+	asm.call_r(a, asm.RAX)
+
+	asm.mov_rr(a, asm.RSP, asm.RBX)
+	asm.pop_r(a, asm.RBX)
+	asm.add_ri(a, asm.RSP, (nargs + 1) * 8)
 }
 
 // ------------------------------------------------------------------
@@ -1442,6 +1484,40 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				} else {
 					asm.mov_ri(a, asm.RAX, -1)
 				}
+				return
+			}
+			if m == "dlopen" || m == "loadLibrary" {
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				lrt.lrt_emit_dlopen(a)
+				return
+			}
+			if m == "dlsym" || m == "getProcAddress" {
+				var dsMark = lslot_mark()
+				var dsH = lslot_add("$dsH")
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_mr(a, asm.RBP, dsH, asm.RAX)
+				lgen_expr(c, pgc.node_kid(e, 2))
+				asm.mov_rr(a, asm.RSI, asm.RAX)
+				asm.mov_rm(a, asm.RDI, asm.RBP, dsH)
+				lrt.lrt_emit_dlsym(a)
+				lslot_release(dsMark)
+				return
+			}
+			if m == "dlclose" {
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				lrt.lrt_emit_dlclose(a)
+				return
+			}
+			if m == "freeLibrary" {
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				lrt.lrt_emit_free_library(a)
+				return
+			}
+			if m == "call" {
+				lgen_native_call(c, e)
 				return
 			}
 			if m == "rand" {
@@ -2393,6 +2469,10 @@ fn void lgen_stmt(LCtx c, pgc.Node s){
 		} else {
 			asm.mov_ri(a, asm.RAX, 0)
 		}
+		if L_IS_SO && LCUR_EPILOGUE >= 0 {
+			asm.jmp_rel32(a, LCUR_EPILOGUE, 0)
+			return
+		}
 		asm.mov_rr(a, asm.RSP, asm.RBP)
 		asm.pop_r(a, asm.RBP)
 		asm.ret(a)
@@ -2508,12 +2588,67 @@ fn void lgen_function(LCtx c, pgc.Node fnode, string mod){
 	asm.sub_ri(a, asm.RSP, frame)
 	LFRAME_LIMIT = frame
 
+	LCUR_EPILOGUE = -1
+	if L_IS_SO {
+		// .so 导出函数可能被 C / Python 等外部调用方直接调用，须保存 SysV callee-saved 寄存器
+		LCUR_EPILOGUE = asm.asm_label(a)
+		asm.push_r(a, asm.RBX)
+		asm.push_r(a, asm.R12)
+		asm.push_r(a, asm.R13)
+		asm.push_r(a, asm.R14)
+		asm.push_r(a, asm.R15)
+		asm.sub_ri(a, asm.RSP, 8)
+	}
+
 	lgen_block(c, body)
 
 	// 尾声（无显式 return 时）
+	if L_IS_SO && LCUR_EPILOGUE >= 0 {
+		asm.asm_bind(a, LCUR_EPILOGUE)
+		asm.lea(a, asm.RSP, asm.RBP, 0 - frame - 48)
+		asm.add_ri(a, asm.RSP, 8)
+		asm.pop_r(a, asm.R15)
+		asm.pop_r(a, asm.R14)
+		asm.pop_r(a, asm.R13)
+		asm.pop_r(a, asm.R12)
+		asm.pop_r(a, asm.RBX)
+		LCUR_EPILOGUE = -1
+	}
 	asm.mov_rr(a, asm.RSP, asm.RBP)
 	asm.pop_r(a, asm.RBP)
 	asm.ret(a)
+}
+
+// 预扫 AST：是否调用了 os.dlopen / dlsym / dlclose（及其 Windows 别名）
+fn bool lscan_node_dl(pgc.Node nd){
+	if pgc.node_kind(nd) == pgc.N_CALL && pgc.nkids(nd) > 0 {
+		var cal = pgc.node_kid(nd, 0)
+		if pgc.node_kind(cal) == pgc.N_FIELDACC && pgc.nkids(cal) > 0 {
+			var b = pgc.node_kid(cal, 0)
+			if pgc.node_kind(b) == pgc.N_IDENT && b.sval == "os" {
+				var m = cal.sval
+				if m == "dlopen" || m == "dlsym" || m == "dlclose" ||
+				   m == "loadLibrary" || m == "getProcAddress" || m == "freeLibrary" {
+					return true
+				}
+			}
+		}
+	}
+	var i = 0
+	while i < pgc.nkids(nd) {
+		if lscan_node_dl(pgc.node_kid(nd, i)) { return true }
+		i = i + 1
+	}
+	return false
+}
+
+fn bool lscan_uses_dl(){
+	var mi = 0
+	while mi < pgc.mods.items.len() {
+		if lscan_node_dl(pgc.mods.items[mi].ast) { return true }
+		mi = mi + 1
+	}
+	return false
 }
 
 // ------------------------------------------------------------------
@@ -2521,6 +2656,15 @@ fn void lgen_function(LCtx c, pgc.Node fnode, string mod){
 // ------------------------------------------------------------------
 public fn int linux_build(string entry, string out_path){
 	LBARE = false
+	L_IS_SO = false
+	lrt.lrt_set_bare(false)
+	return build_common(entry, out_path)
+}
+
+// Linux 共享库（--target=linux --shared -> ET_DYN .so）
+public fn int linux_build_so(string entry, string out_path){
+	LBARE = false
+	L_IS_SO = true
 	lrt.lrt_set_bare(false)
 	return build_common(entry, out_path)
 }
@@ -2528,6 +2672,7 @@ public fn int linux_build(string entry, string out_path){
 // 裸机目标（--target=none）：不依赖 OS，用 PVH 引导，串口输出。
 public fn int none_build(string entry, string out_path){
 	LBARE = true
+	L_IS_SO = false
 	lrt.lrt_set_bare(true)
 	return build_common(entry, out_path)
 }
@@ -2541,9 +2686,22 @@ fn int build_common(string entry, string out_path){
 	LGLOB_SYMS = []
 	LLOOP_START = []
 	LLOOP_END = []
+	LCUR_EPILOGUE = -1
+
+	var need_dl = false
+	if !LBARE { need_dl = lscan_uses_dl() }
+	lrt.lrt_set_use_gs(need_dl)
+	if L_IS_SO {
+		elf.elf_set_base(0)
+	} else {
+		elf.elf_set_base(0x400000)
+	}
 
 	var img = elf.elf_new()
+	img.is_so = L_IS_SO
+	img.need_dl = need_dl
 	var a = asm.asm_new_mode(elf.elf_imgbase(64) + elf.ELF_TEXT_RVA, 64)
+	if L_IS_SO { asm.asm_set_pic(a, true) }
 	var c = lctx_new(a, img)
 
 	// 1) 预分配函数标签
@@ -2606,13 +2764,26 @@ fn int build_common(string entry, string out_path){
 		pi = pi + 1
 	}
 
-	// 4) 入口桩：保存 argc/argv，并记下入口点位置
-	img.entry_rva = elf.ELF_TEXT_RVA + asm.asm_len(a)
-	lgen_entry(c)
+	// 4) 入口桩 / .so DT_INIT
+	if L_IS_SO {
+		// .so 的 DT_INIT：遵守 SysV ABI 保存 callee-saved 寄存器，初始化全局变量后 ret，不触碰 fs:[0]
+		img.init_off = asm.asm_len(a)
+		img.entry_rva = 0
+		asm.push_r(a, asm.RBX)
+		asm.push_r(a, asm.R12)
+		asm.push_r(a, asm.R13)
+		asm.push_r(a, asm.R14)
+		asm.push_r(a, asm.R15)
+		asm.push_r(a, asm.RBP)
+		asm.mov_rr(a, asm.RBP, asm.RSP)
+		asm.sub_ri(a, asm.RSP, 65544)
+	} else {
+		// 保存 argc/argv，并记下入口点位置
+		img.entry_rva = elf.ELF_TEXT_RVA + asm.asm_len(a)
+		lgen_entry(c)
+	}
 
-	// 5) 全局初始化（必须在 call main 之前执行）
-	//    这里复用入口桩的帧：槽位从函数级空间里独立分配，
-	//    不能用 lslot_reset 之外的函数槽，否则与 main 的槽撞车。
+	// 5) 全局初始化（必须在 call main / DT_INIT 返回之前执行）
 	lslot_reset()
 	mi = 0
 	while mi < pgc.mods.items.len() {
@@ -2621,8 +2792,6 @@ fn int build_common(string entry, string out_path){
 		while ig2 < pgc.nkids(mg2.ast) {
 			var dg2 = pgc.node_kid(mg2.ast, ig2)
 				if pgc.node_kind(dg2) == pgc.N_GLOBAL && pgc.nkids(dg2) > 0 {
-					// 入口桩在函数体之前生成；全局初始化表达式里的裸标识符
-					// 依赖当前模块名查找，必须同步这两个后端状态。
 					c.cur_mod = mg2.name
 					LCUR_MOD = mg2.name
 					var lginit = pgc.node_kid(dg2, 0)
@@ -2637,9 +2806,19 @@ fn int build_common(string entry, string out_path){
 		mi = mi + 1
 	}
 
-	// 6) 入口尾：call main + exit(0)
-	//    必须放在函数体之前 —— 否则入口桩执行完会顺序掉进第一个函数体
-	lgen_entry_tail(c)
+	// 6) 入口尾（.so 返回，可执行文件 call main + exit）
+	if L_IS_SO {
+		asm.mov_rr(a, asm.RSP, asm.RBP)
+		asm.pop_r(a, asm.RBP)
+		asm.pop_r(a, asm.R15)
+		asm.pop_r(a, asm.R14)
+		asm.pop_r(a, asm.R13)
+		asm.pop_r(a, asm.R12)
+		asm.pop_r(a, asm.RBX)
+		asm.ret(a)
+	} else {
+		lgen_entry_tail(c)
+	}
 
 	// 7) 函数体（只靠 call 进入）
 	mi = 0
@@ -2657,6 +2836,23 @@ fn int build_common(string entry, string out_path){
 	}
 
 	asm.asm_finish(a)
+
+	// .so 导出：登记入口模块中所有 public fn（ival == 1）
+	if L_IS_SO && pgc.mods.items.len() > 0 {
+		var emod = pgc.mods.items[pgc.mods.items.len() - 1]
+		var ei = 0
+		while ei < pgc.nkids(emod.ast) {
+			var ed = pgc.node_kid(emod.ast, ei)
+			if pgc.node_kind(ed) == pgc.N_FUNC && ed.ival == 1 {
+				var elbl = lfn_label(emod.name, ed.sval)
+				if elbl >= 0 {
+					elf.elf_add_export(img, ed.sval, a.labels.items[elbl].offset)
+				}
+			}
+			ei = ei + 1
+		}
+	}
+
 	img.text = a.buf
 
 	// .data 必须覆盖：全局区 + 运行时槽 + 命令行参数区。
@@ -2684,6 +2880,9 @@ fn int build_common(string entry, string out_path){
 	}
 	var out = elf.elf_build(img)
 	os.writeBytes(out_path, out)
+	L_IS_SO = false
+	elf.elf_set_base(0x400000)
+	lrt.lrt_set_use_gs(false)
 	return out.len()
 }
 

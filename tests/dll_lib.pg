@@ -1,0 +1,38 @@
+// tests/dll_lib.pg — PureG 动态库测试源（编译为 .dll / .so，无 main）
+// 覆盖：public fn 导出、私有 fn 隐藏、全局初始化（DllMain / DT_INIT）、
+//       多参数 ABI（含 6 参数）、堆分配与字符串返回、内置标准库（sha256）调用
+
+import net.sha256
+
+var G_BASE: int = 100
+var G_TAG: string = "pureg-lib"
+
+fn int hidden_mul(int x){
+	return x * 3
+}
+
+public fn int add2(int a, int b){
+	return a + b
+}
+
+public fn int sum6(int a, int b, int c, int d, int e, int f){
+	return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6
+}
+
+public fn int counter_inc(int delta){
+	G_BASE = G_BASE + delta
+	return G_BASE
+}
+
+public fn int str_len_plus(string s, int k){
+	return s.len() + hidden_mul(k)
+}
+
+public fn string greet(string name){
+	return "hi," + name + ":" + G_TAG
+}
+
+public fn int hash_prefix(string s){
+	var d = sha256.sha256_str(s)
+	return (d[0] << 8) | d[1]
+}

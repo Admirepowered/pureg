@@ -53,6 +53,10 @@ struct RtImports {
 	public int set_console_output_cp
 	// WSAStartup 自旋等待用（与 rt_conc 登记的是同一个导入项）
 	public int sleep
+	// 动态库加载（kernel32.dll）
+	public int load_library
+	public int get_proc_address
+	public int free_library
 }
 
 // .data 布局（单位：字节）
@@ -139,6 +143,9 @@ fn RtImports rt_imports(PeImage p){
 	r.get_command_line = pe.pe_import(p, "GetCommandLineA")
 	r.set_console_output_cp = pe.pe_import(p, "SetConsoleOutputCP")
 	r.sleep = pe.pe_import(p, "Sleep")
+	r.load_library = pe.pe_import(p, "LoadLibraryA")
+	r.get_proc_address = pe.pe_import(p, "GetProcAddress")
+	r.free_library = pe.pe_import(p, "FreeLibrary")
 	return r
 }
 
@@ -174,7 +181,7 @@ fn void rt_emit_print(Asm a, PeImage p, RtImports r){
 	// 先把 hStdOut 取到 ecx，再按 stdcall 从右往左压参
 	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_STDOUT))
 	asm.push_i(a, 0)                                // lpOverlapped
-	asm.push_imm32(a, rt_slot(RT_WRITTEN))          // &written
+	asm.push_ea_addr(a, rt_slot(RT_WRITTEN))        // &written
 	asm.push_r(a, asm.RBX)                          // nBytesToWrite
 	asm.push_r(a, asm.RAX)                          // lpBuffer
 	asm.push_r(a, asm.RCX)                          // hFile
@@ -286,7 +293,7 @@ fn void rt_emit_print_int(Asm a, PeImage p, RtImports r){
 	asm.sub_rr(a, asm.RDX, asm.RBX)
 	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_STDOUT))
 	asm.push_i(a, 0)
-	asm.push_imm32(a, rt_slot(RT_WRITTEN))
+	asm.push_ea_addr(a, rt_slot(RT_WRITTEN))
 	asm.push_r(a, asm.RDX)                          // len
 	asm.push_r(a, asm.RBX)                          // buf（首个有效字符）
 	asm.push_r(a, asm.RCX)                          // hFile
@@ -304,7 +311,7 @@ fn void rt_emit_print_int(Asm a, PeImage p, RtImports r){
 // ------------------------------------------------------------------
 fn void rt_emit_print_err(Asm a, PeImage p, RtImports r){
 	asm.push_i(a, 0)
-	asm.push_imm32(a, rt_slot(RT_WRITTEN))
+	asm.push_ea_addr(a, rt_slot(RT_WRITTEN))
 	asm.push_r(a, asm.RBX)
 	asm.push_r(a, asm.RAX)
 	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_STDERR))
@@ -356,7 +363,7 @@ fn void rt_emit_print_int_err(Asm a, PeImage p, RtImports r){
 	asm.sub_rr(a, asm.RDX, asm.RBX)
 	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_STDERR))
 	asm.push_i(a, 0)
-	asm.push_imm32(a, rt_slot(RT_WRITTEN))
+	asm.push_ea_addr(a, rt_slot(RT_WRITTEN))
 	asm.push_r(a, asm.RDX)
 	asm.push_r(a, asm.RBX)
 	asm.push_r(a, asm.RCX)
@@ -1616,7 +1623,7 @@ fn void rt_emit_wsa_startup(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RSI)
 	asm.sub_ri(a, asm.RSP, 512)                  // WSADATA（约 408 字节）
 	asm.mov_rr(a, asm.RBX, asm.RSP)
-	asm.mov_ri(a, asm.RSI, rt_slot(RT_WSA_INITED))
+	asm.lea_ea(a, asm.RSI, rt_slot(RT_WSA_INITED))
 	asm.asm_bind(a, again)
 	asm.xor_rr(a, asm.RAX, asm.RAX)              // expect = 0
 	asm.mov_ri(a, asm.RDX, 1)                    // new = 1
@@ -2119,7 +2126,7 @@ fn void rt_emit_print_float_to(Asm a, PeImage p, RtImports r, int fd_slot){
 	asm.inc_r(a, asm.RCX)
 	asm.mov_r_ea(a, asm.RDX, rt_slot(fd_slot))
 	asm.push_i(a, 0)
-	asm.push_imm32(a, rt_slot(RT_WRITTEN))
+	asm.push_ea_addr(a, rt_slot(RT_WRITTEN))
 	asm.push_r(a, asm.RCX)                       // len
 	asm.push_r(a, asm.RBX)                       // buf
 	asm.push_r(a, asm.RDX)                       // hFile
@@ -2135,4 +2142,42 @@ fn void rt_emit_print_float(Asm a, PeImage p, RtImports r){
 
 fn void rt_emit_print_float_err(Asm a, PeImage p, RtImports r){
 	rt_emit_print_float_to(a, p, r, RT_STDERR)
+}
+
+// ==================================================================
+// 动态库加载：LoadLibraryA / GetProcAddress / FreeLibrary
+// ==================================================================
+
+// in: rcx = path (NUL 串) -> out: rax = HMODULE（失败返回 0）
+fn void rt_emit_dlopen(Asm a, PeImage p, RtImports r){
+	asm.win_arg_r(a, asm.RCX)
+	asm.win_call(a, pe.pe_iat_addr(p, r.load_library), 1)
+}
+
+// in: rcx = HMODULE, rdx = symbol name -> out: rax = proc addr（失败返回 0）
+fn void rt_emit_dlsym(Asm a, PeImage p, RtImports r){
+	asm.win_arg_r(a, asm.RCX)
+	asm.win_arg_r(a, asm.RDX)
+	asm.win_call(a, pe.pe_iat_addr(p, r.get_proc_address), 2)
+}
+
+// in: rcx = HMODULE -> out: rax = BOOL（非 0 成功，0 失败）
+fn void rt_emit_free_library(Asm a, PeImage p, RtImports r){
+	asm.win_arg_r(a, asm.RCX)
+	asm.win_call(a, pe.pe_iat_addr(p, r.free_library), 1)
+	asm.sext_rax(a)
+}
+
+// in: rcx = HMODULE -> out: rax = 0 成功 / -1 失败（与 POSIX dlclose 对齐）
+fn void rt_emit_dlclose(Asm a, PeImage p, RtImports r){
+	var l_fail = asm.asm_label(a)
+	var l_done = asm.asm_label(a)
+	rt_emit_free_library(a, p, r)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, l_fail, 0)
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.jmp_rel32(a, l_done, 0)
+	asm.asm_bind(a, l_fail)
+	asm.mov_ri(a, asm.RAX, -1)
+	asm.asm_bind(a, l_done)
 }

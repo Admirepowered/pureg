@@ -1,0 +1,132 @@
+// tests/dll_t.pg — 跨平台动态库加载与 FFI 调用验证（Windows DLL / Linux .so）
+// 用法：dll_t <lib1_path> [lib2_copy_path]
+
+var FAILS: int = 0
+
+fn void check(bool ok, string msg){
+	if !ok {
+		os.print("FAIL: " + msg + "\n")
+		FAILS = FAILS + 1
+	}
+}
+
+fn void main(){
+	if os.argc() < 2 {
+		os.eprint("usage: dll_t <lib_path> [lib_copy_path]")
+		os.exit(1)
+	}
+	var path1 = os.arg(1)
+
+	// 1) 加载 PureG 自编译的动态库（.dll / .so）
+	var h1 = os.dlopen(path1)
+	check(h1 != 0, "dlopen(path1)")
+	if h1 != 0 {
+		var p_add2 = os.dlsym(h1, "add2")
+		var p_sum6 = os.dlsym(h1, "sum6")
+		var p_inc = os.dlsym(h1, "counter_inc")
+		var p_slen = os.dlsym(h1, "str_len_plus")
+		var p_greet = os.dlsym(h1, "greet")
+		var p_hash = os.dlsym(h1, "hash_prefix")
+		var p_hidden = os.dlsym(h1, "hidden_mul")
+		var p_missing = os.dlsym(h1, "no_such_symbol")
+
+		check(p_add2 != 0, "dlsym add2")
+		check(p_sum6 != 0, "dlsym sum6")
+		check(p_inc != 0, "dlsym counter_inc")
+		check(p_slen != 0, "dlsym str_len_plus")
+		check(p_greet != 0, "dlsym greet")
+		check(p_hash != 0, "dlsym hash_prefix")
+		check(p_hidden == 0, "private fn not exported")
+		check(p_missing == 0, "missing fn == 0")
+
+		if p_add2 != 0 {
+			check(os.call(p_add2, 17, 25) == 42, "add2(17,25)==42")
+			check(os.call(p_add2, -10, 3) == -7, "add2(-10,3)==-7")
+		}
+		if p_sum6 != 0 {
+			check(os.call(p_sum6, 1, 2, 3, 4, 5, 6) == 91, "sum6(1..6)==91")
+		}
+		if p_inc != 0 {
+			check(os.call(p_inc, 5) == 105, "counter_inc(5)==105")
+			check(os.call(p_inc, 10) == 115, "counter_inc(10)==115")
+		}
+		if p_slen != 0 {
+			check(os.call(p_slen, "hello", 7) == 26, "str_len_plus==26")
+		}
+		if p_greet != 0 {
+			var g1 = os.cstr(os.call(p_greet, "world"))
+			check(g1 == "hi,world:pureg-lib", "greet(world)")
+		}
+		if p_hash != 0 {
+			check(os.call(p_hash, "abc") == 0xBA78, "hash_prefix(abc)==0xBA78")
+		}
+
+		// 2) 若提供第二份副本，同时加载以强制触发重定位 / 独立全局数据段
+		if os.argc() >= 3 {
+			var path2 = os.arg(2)
+			var h2 = os.loadLibrary(path2)
+			check(h2 != 0 && h2 != h1, "loadLibrary(path2) distinct handle")
+			if h2 != 0 {
+				var q_inc = os.getProcAddress(h2, "counter_inc")
+				var q_add2 = os.getProcAddress(h2, "add2")
+				var q_greet = os.getProcAddress(h2, "greet")
+				check(q_inc != 0 && q_add2 != 0 && q_greet != 0, "getProcAddress copy2")
+				if q_inc != 0 {
+					check(os.call(q_inc, 7) == 107, "copy2 independent G_BASE==107")
+					check(os.call(p_inc, 1) == 116, "copy1 independent G_BASE==116")
+				}
+				if q_add2 != 0 {
+					check(os.call(q_add2, 100, 23) == 123, "copy2 add2==123")
+				}
+				if q_greet != 0 {
+					var g2 = os.cstr(os.call(q_greet, "reloc"))
+					check(g2 == "hi,reloc:pureg-lib", "copy2 greet")
+				}
+				check(os.freeLibrary(h2) != 0, "freeLibrary(h2)")
+			}
+		}
+
+		check(os.dlclose(h1) == 0, "dlclose(h1)")
+	}
+
+	// 3) 加载系统原生库（Windows: kernel32.dll / Linux: libc.so.6）
+	var hk = os.loadLibrary("kernel32.dll")
+	if hk != 0 {
+		var p_pid = os.getProcAddress(hk, "GetCurrentProcessId")
+		var p_len = os.getProcAddress(hk, "lstrlenA")
+		var p_mul = os.getProcAddress(hk, "MulDiv")
+		check(p_pid != 0 && p_len != 0 && p_mul != 0, "kernel32 exports")
+		if p_pid != 0 {
+			check(os.call(p_pid) > 0, "GetCurrentProcessId() > 0")
+		}
+		if p_len != 0 {
+			check(os.call(p_len, "pureg-win32") == 11, "lstrlenA == 11")
+		}
+		if p_mul != 0 {
+			check(os.call(p_mul, 6, 7, 2) == 21, "MulDiv(6,7,2) == 21")
+		}
+		check(os.freeLibrary(hk) != 0, "freeLibrary(kernel32)")
+	} else {
+		var hc = os.dlopen("libc.so.6")
+		check(hc != 0, "dlopen(libc.so.6)")
+		if hc != 0 {
+			var p_strlen = os.dlsym(hc, "strlen")
+			var p_atoi = os.dlsym(hc, "atoi")
+			var p_abs = os.dlsym(hc, "abs")
+			check(p_strlen != 0 && p_atoi != 0 && p_abs != 0, "libc exports")
+			if p_strlen != 0 {
+				check(os.call(p_strlen, "pureg-linux") == 11, "libc strlen == 11")
+			}
+			if p_atoi != 0 {
+				check(os.call(p_atoi, "-42") == -42, "libc atoi(-42) == -42")
+			}
+			if p_abs != 0 {
+				check(os.call(p_abs, -99) == 99, "libc abs(-99) == 99")
+			}
+			check(os.dlclose(hc) == 0, "dlclose(libc)")
+		}
+	}
+
+	os.print("dll_t: fails=" + FAILS.str() + "\n")
+	if FAILS != 0 { os.exit(1) }
+}

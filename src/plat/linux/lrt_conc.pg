@@ -36,6 +36,7 @@ var SYS_SCHED_GETAFFINITY: int = 204
 var FUTEX_WAIT: int = 0
 var FUTEX_WAIT_PRIVATE: int = 128
 var FUTEX_WAKE_PRIVATE: int = 129
+var ARCH_SET_GS: int = 0x1001
 var ARCH_SET_FS: int = 0x1002
 // VM 0x100 | FS 0x200 | FILES 0x400 | SIGHAND 0x800 | THREAD 0x10000
 // | SYSVSEM 0x40000 | SETTLS 0x80000 | PARENT_SETTID 0x100000
@@ -43,6 +44,7 @@ var ARCH_SET_FS: int = 0x1002
 // （由内核在唤醒子线程前写入 TCB_TID，避免父线程晚写盖掉子线程退出时的清零，
 // 也保证子线程首条指令即可读到非零 threadId）
 var CLONE_FLAGS: int = 0x13D0F00
+var CLONE_FLAGS_NO_TLS: int = 0x1350F00
 
 // 栈：线程 8MB + 保护页；协程同上（惰性提交，按需驻留）
 var STACK_BYTES: int = 0x800000
@@ -73,7 +75,11 @@ fn void lrt_conc_emit_tcb_init(Asm a){
 	asm.mov_mr(a, asm.RBX, lrt.TCB_STACK, asm.RCX)
 	asm.mov_mr(a, asm.RBX, lrt.TCB_RECVBUF, asm.RCX)
 	asm.mov_ri(a, asm.RAX, SYS_ARCH_PRCTL)
-	asm.mov_ri(a, asm.RDI, ARCH_SET_FS)
+	if lrt.LRT_USE_GS {
+		asm.mov_ri(a, asm.RDI, ARCH_SET_GS)
+	} else {
+		asm.mov_ri(a, asm.RDI, ARCH_SET_FS)
+	}
 	asm.mov_rr(a, asm.RSI, asm.RBX)
 	asm.syscall(a)
 	asm.mov_ri(a, asm.RAX, SYS_GETTID)
@@ -445,7 +451,11 @@ fn void lrt_conc_emit_thread_start(Asm a){
 	// clone(flags, 栈顶, parent_tid, child_tid, tls)
 	// 内核的 x86-64 参数顺序是 rdx=parent_tid、r10=child_tid、r8=tls
 	// rdx 与 r10 均指 &TCB_TID，由内核在子线程运行前写入 tid、退出时清零并 futex 唤醒。
-	asm.mov_ri(a, asm.RDI, CLONE_FLAGS)
+	if lrt.LRT_USE_GS {
+		asm.mov_ri(a, asm.RDI, CLONE_FLAGS_NO_TLS)
+	} else {
+		asm.mov_ri(a, asm.RDI, CLONE_FLAGS)
+	}
 	asm.mov_rm(a, asm.RSI, asm.R13, lrt.TCB_STACK)
 	asm.add_ri(a, asm.RSI, STACK_BYTES + GUARD_BYTES)
 	asm.mov_rr(a, asm.RDX, asm.R13)
@@ -463,6 +473,12 @@ fn void lrt_conc_emit_thread_start(Asm a){
 	asm.jmp_rel32(a, done, 0)
 	// 子线程：在新栈上，rsp ≡ 0 (mod 16)
 	asm.asm_bind(a, child)
+	if lrt.LRT_USE_GS {
+		asm.mov_ri(a, asm.RAX, SYS_ARCH_PRCTL)
+		asm.mov_ri(a, asm.RDI, ARCH_SET_GS)
+		asm.mov_rr(a, asm.RSI, asm.R13)
+		asm.syscall(a)
+	}
 	asm.mov_rr(a, asm.RDI, asm.R12)
 	asm.call_r(a, asm.RBX)
 	// 退出只结束本线程；tid 由内核清零并唤醒 join 者

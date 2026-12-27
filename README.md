@@ -16,7 +16,7 @@ Windows PE32/PE32+、Linux ELF64 和裸机 ELF64，不依赖 gcc/ld 生成目标
 - `src/plat/win/`、`src/plat/linux/`、`src/plat/none/`：无 libc 运行时、网络与 `crypt32` 证书链校验、线程/协程运行时片段
 - `src/net/`：bytes、SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256/ECDSA、RSA、X.509（系统根证书链校验）、DNS、TLS 1.2/1.3
 - `src/conc/`：有栈协程（`co`）、系统线程与同步原语（`sync`）、Channel（`chan`）、集成 `poll` 网络轮询的 Go 风格协作式调度器（`sched`）
-- `tests/`：语言、浮点、后端、网络、密码学、X.509 与并发/网络调度自检（含 `float_t` / `x509_t` / `co` / `thread` / `sched` / `netpoll`）
+- `tests/`：语言、浮点、动态库（`dll_lib` / `dll_t`）、后端、网络、密码学、X.509 与并发/网络调度自检（含 `float_t` / `x509_t` / `co` / `thread` / `sched` / `netpoll`）
 - `src/plat/none/boot-none.pgs`：裸机引导的 `.pgs` 汇编源
 
 ## 编译链
@@ -31,11 +31,14 @@ Windows PE32/PE32+、Linux ELF64 和裸机 ELF64，不依赖 gcc/ld 生成目标
 目标（一次编译可产任意端）：
 
 ```text
-main.pg --target=x86   -> PE32
-main.pg --target=x64   -> PE32+
-main.pg --target=linux -> ELF64
-main.pg --target=none  -> 裸机 ELF64（QEMU PVH 引导，串口输出）
-.pgs                     -> 扁平机器码（纯 PureG 文本汇编器 pasm 汇编）
+main.pg --target=x86          -> PE32 (.exe)
+main.pg --target=x64          -> PE32+ (.exe)
+main.pg --target=x86 --dll    -> PE32 动态库 (.dll，含 .edata + .reloc)
+main.pg --target=x64 --dll    -> PE32+ 动态库 (.dll，纯 RIP-relative PIC + .edata)
+main.pg --target=linux        -> ELF64 (静态或按需动态可执行文件)
+main.pg --target=linux --so   -> ELF64 共享库 (.so，ET_DYN 纯 PIC + DT_INIT)
+main.pg --target=none         -> 裸机 ELF64（QEMU PVH 引导，串口输出）
+.pgs                          -> 扁平机器码（纯 PureG 文本汇编器 pasm 汇编）
 ```
 
 `.pgs` 汇编文件示例：`src/plat/none/boot-none.pgs`（裸机引导代码就是它汇编出来的）。
@@ -45,11 +48,13 @@ main.pg --target=none  -> 裸机 ELF64（QEMU PVH 引导，串口输出）
 ```powershell
 pwsh build.ps1 -Test        # 自动取引导二进制（已有 build/pg-x64.exe 或从 Release 下载）
 build\pg.exe --target=x64 -o out.exe examples/main.pg
+build\pg.exe --target=x64 --dll -o mylib.dll tests/dll_lib.pg
 ```
 
 ```bash
 ./tools/linux/build.sh --test
 build/pg-linux.elf --target=linux -o out.elf examples/main.pg
+build/pg-linux.elf --target=linux --so -o libmylib.so tests/dll_lib.pg
 ./tools/linux/test-none.sh build/pg-linux.elf   # 裸机目标：编译 + QEMU 启动验证
 # .pgs 汇编：
 build/pg-linux.elf src/plat/none/boot-none.pgs --base=0x101000 -o boot.bin
@@ -73,6 +78,7 @@ os.addr / handleOf / arrayAt / load / store
 os.atomicAdd / atomicXchg / atomicCas / futexWait / futexWaitMs / futexWake
 os.tcb / threadId / sleepMs / nowMs / cpuCount / threadStart / threadJoin
 os.callFn / coInit / coSwitch / coFree
+os.dlopen / dlsym / dlclose / loadLibrary / getProcAddress / freeLibrary / call / cstr
 ```
 
 函数名或 `mod.fn` 可直接作为表达式求值为 `int` 函数地址，配合 `co.create`、`sync.thread_start`、`sched.go` 使用。
@@ -111,3 +117,4 @@ CI（`release/ci-linux.sh` / `release/ci-windows.ps1`）与
 - ✅ Windows x86 / x64 与 Linux 全端网络原语、SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256/ECDSA、RSA、X.509 系统证书链与 TLS 1.2 / TLS 1.3 完整签名校验
 - ✅ Windows x86 / x64 与 Linux 全端有栈协程（`co`）、1:1 系统线程与同步原语（`sync`）、Channel（`chan`）及集成 `poll` 网络 I/O 轮询的 Go 风格工作窃取调度器（`sched`）
 - ✅ 真 IEEE-754 SSE2 `float`（x64 / Linux 64 位 double，x86 32 位 float；精确十进制字面量、四则/比较/NaN/Inf、隐式 `int -> float` 提升与 `sqrt`/`str`/`toFloat`）
+- ✅ Windows x86 / x64 `.dll` 与 Linux ELF64 `.so` 动态库原生构建（`--shared` / `--dll` / `--so`，自动导出入口模块 `public fn`），以及 `os.dlopen`/`loadLibrary`、`dlsym`/`getProcAddress`、`dlclose`/`freeLibrary`、`os.call`（0..6 参 FFI）与 `os.cstr`，支持互调 PureG 动态库、系统库（`kernel32.dll` / `libc.so.6`）与 C/Python（`ctypes`）宿主

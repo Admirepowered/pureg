@@ -119,6 +119,19 @@ if ($Test) {
             if ($p.ExitCode -ne 0) { throw "$arch/$t 运行失败 exit=$($p.ExitCode)" }
             Write-Host "  OK   $arch/$t"
         }
+        # 动态库（DLL）构建 + 双副本重定位 + LoadLibrary / kernel32 FFI
+        $dll1 = Join-Path $Build "rt\dll_lib-$arch.dll"
+        $dll2 = Join-Path $Build "rt\dll_lib-$arch-copy.dll"
+        $dlExe = Join-Path $Build "rt\dll_t-$arch.exe"
+        Remove-Item $dll1, $dll2, $dlExe -Force -ErrorAction SilentlyContinue
+        & $cc "--target=$arch" --dll -o $dll1 "tests/dll_lib.pg" | Out-Null
+        if (-not (Test-Path $dll1)) { throw "$arch/dll_lib.dll 编译失败" }
+        Copy-Item $dll1 $dll2 -Force
+        & $cc "--target=$arch" -o $dlExe "tests/dll_t.pg" | Out-Null
+        if (-not (Test-Path $dlExe)) { throw "$arch/dll_t.exe 编译失败" }
+        $dp = Start-Process -FilePath $dlExe -ArgumentList @($dll1, $dll2) -NoNewWindow -Wait -PassThru -RedirectStandardOutput (Join-Path $Build "rt\dll_t-$arch.txt")
+        if ($dp.ExitCode -ne 0) { throw "$arch/dll_t 运行失败 exit=$($dp.ExitCode)" }
+        Write-Host "  OK   $arch/dll"
     }
 
     Write-Host ""

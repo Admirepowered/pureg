@@ -28,11 +28,12 @@ fn void usage(){
 	os.eprint("pg <-> PureG compiler (no external toolchain, built-in stdlib)")
 	os.eprint("usage: pg [options] [source]")
 	os.eprint("  source   省略时在当前目录查找 main.pg；也可传目录；或 .pgs 汇编文件")
-	os.eprint("  -o NAME  输出文件名（默认同名 .exe/.elf）")
+	os.eprint("  -o NAME  输出文件名（默认同名 .exe/.elf/.dll/.so）")
 	os.eprint("  -I DIR   追加 import 搜索目录（内置 src/ 源码无需 -I）")
 	os.eprint("  --target=x86|x64   PE32 / PE32+")
 	os.eprint("  --target=linux     ELF64 (Linux x86-64)")
 	os.eprint("  --target=none      裸机 ELF64（PVH 引导，串口输出，QEMU 可跑）")
+	os.eprint("  --shared / --dll / --so  生成动态库（Windows .dll / Linux .so，导出入口模块 public fn）")
 	os.eprint("  --base=ADDR       .pgs 汇编时的代码基址（默认 0）")
 	os.eprint("  --bits=32|64      .pgs 汇编默认宽度（默认 32，可用 .bits 覆盖）")
 	os.eprint("  -h       显示帮助")
@@ -105,10 +106,14 @@ fn string resolve_entry(string arg){
 	return ""
 }
 
-// 默认输出名：入口去掉 .pg 加 .exe
-fn string default_output(string entry, bool linux){
+// 默认输出名：入口去掉 .pg 加 .exe / .elf / .dll / .so
+fn string default_output(string entry, bool linux, bool shared){
 	var ext = ".exe"
-	if linux { ext = ".elf" }
+	if shared {
+		if linux { ext = ".so" } else { ext = ".dll" }
+	} else if linux {
+		ext = ".elf"
+	}
 	if ends_with(entry, ".pg") {
 		return entry.sub(0, entry.len() - 3) + ext
 	}
@@ -131,6 +136,7 @@ fn void main(){
 	var mode = self_mode()
 	var want_linux = false
 	var want_none = false
+	var want_shared = false
 	var asm_base = 0
 	var asm_bits = 32
 	var i = 1
@@ -158,6 +164,16 @@ fn void main(){
 		} else if a == "--target=none" || a == "--target=none-elf" {
 			want_none = true
 			want_linux = false
+		} else if a == "--shared" {
+			want_shared = true
+		} else if a == "--dll" {
+			want_shared = true
+			want_linux = false
+			want_none = false
+		} else if a == "--so" {
+			want_shared = true
+			want_linux = true
+			want_none = false
 		} else if starts_with(a, "--base=") {
 			asm_base = parse_num_arg(a.sub(7, a.len()))
 		} else if starts_with(a, "--bits=") {
@@ -190,9 +206,20 @@ fn void main(){
 		return
 	}
 
+	// -o 显式以 .dll / .so 结尾时自动启用动态库模式
+	if ends_with(out_path, ".dll") {
+		want_shared = true
+		want_linux = false
+		want_none = false
+	} else if ends_with(out_path, ".so") {
+		want_shared = true
+		want_linux = true
+		want_none = false
+	}
+
 	var entry = resolve_entry(src)
 	var elf_out = want_linux || want_none
-	if out_path.len() == 0 { out_path = default_output(entry, elf_out) }
+	if out_path.len() == 0 { out_path = default_output(entry, elf_out, want_shared) }
 
 	if want_none {
 		var nn = emit_linux.none_build(entry, out_path)
@@ -201,8 +228,19 @@ fn void main(){
 	}
 
 	if want_linux {
+		if want_shared {
+			var sn = emit_linux.linux_build_so(entry, out_path)
+			os.print("pg: " + entry + " -> " + out_path + "  (x64 ELF64 .so, " + sn.str() + " bytes)")
+			return
+		}
 		var ln = emit_linux.linux_build(entry, out_path)
 		os.print("pg: " + entry + " -> " + out_path + "  (x64 ELF64, " + ln.str() + " bytes)")
+		return
+	}
+
+	if want_shared {
+		var dn = emit.build_dll(entry, out_path, mode)
+		os.print("pg: " + entry + " -> " + out_path + "  (" + target_label(mode) + " DLL, " + dn.str() + " bytes)")
 		return
 	}
 
