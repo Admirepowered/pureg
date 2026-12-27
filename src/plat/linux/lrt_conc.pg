@@ -33,6 +33,7 @@ var SYS_NANOSLEEP: int = 35
 var SYS_CLOCK_GETTIME: int = 228
 var SYS_SCHED_GETAFFINITY: int = 204
 
+var FUTEX_WAIT: int = 0
 var FUTEX_WAIT_PRIVATE: int = 128
 var FUTEX_WAKE_PRIVATE: int = 129
 var ARCH_SET_FS: int = 0x1002
@@ -357,16 +358,18 @@ fn void lrt_conc_emit_cpu_count(Asm a){
 	asm.mov_ri(a, asm.RSI, 128)
 	asm.mov_ri(a, asm.RAX, SYS_SCHED_GETAFFINITY)
 	asm.syscall(a)
-	// 成功返回拷贝的字节数（正数），失败返回 -errno
+	// 成功返回拷贝的字节数（正数），失败返回 -errno。
+	// 必须只统计前 rax 个字节：内核不会把剩余未覆盖的栈字节清零。
 	asm.cmp_ri(a, asm.RAX, 0)
-	asm.jcc(a, asm.CC_GE, ok, 0)
+	asm.jcc(a, asm.CC_G, ok, 0)
 	asm.xor_rr(a, asm.RAX, asm.RAX)
 	asm.jmp_rel32(a, done, 0)
 	asm.asm_bind(a, ok)
+	asm.mov_rr(a, asm.R10, asm.RAX)
 	asm.xor_rr(a, asm.R8, asm.R8)
 	asm.xor_rr(a, asm.R9, asm.R9)
 	asm.asm_bind(a, lbyte)
-	asm.cmp_ri(a, asm.R9, 128)
+	asm.cmp_rr(a, asm.R9, asm.R10)
 	asm.jcc(a, asm.CC_GE, lend, 0)
 	asm.mov_rr(a, asm.RAX, asm.RSP)
 	asm.add_rr(a, asm.RAX, asm.R9)
@@ -496,7 +499,10 @@ fn void lrt_conc_emit_thread_join(Asm a){
 	asm.jcc(a, asm.CC_E, end, 0)
 	asm.mov_rr(a, asm.RDI, asm.RBX)
 	asm.add_ri(a, asm.RDI, lrt.TCB_TID)
-	asm.mov_ri(a, asm.RSI, FUTEX_WAIT_PRIVATE)
+	// 必须用非 PRIVATE 的 FUTEX_WAIT (0)：内核 mm_release() 清理 CLONE_CHILD_CLEARTID
+	// 时发的是非 PRIVATE 的 FUTEX_WAKE (1)，与 FUTEX_WAIT_PRIVATE 在真实 Linux 内核中
+	// 哈希键不同（FUT_OFF_MMSHARED），用 PRIVATE 会永远收不到唤醒而死锁。
+	asm.mov_ri(a, asm.RSI, FUTEX_WAIT)
 	// 期望值 = 刚读到的 tid：线程退出时内核把它清零并唤醒等在这个地址上的 futex。
 	//（以前这里传 0，futex_wait 立刻 EAGAIN，join 变成忙等）
 	asm.mov_rr(a, asm.RDX, asm.RAX)

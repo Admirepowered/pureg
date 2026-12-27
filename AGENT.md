@@ -152,7 +152,7 @@ Windows 后端按 AST 估算槽位并保留余量；Linux 后端为复杂网络/
 - **禁止在 `.data` 中放「每调用/每线程」临时槽**：`win_call*` / `rt_emit_alloc` 对齐 `rsp` 时原 `rsp` 保存在新建栈帧顶部；`printInt` / `rand` / `time` / `poll` / `connect` / `sendto` / `WSAStartup` 缓冲均放在栈上；`itoa` 与 `os.recv` 缓冲放在每线程 512 字节 TCB 内（Windows 通过 TEB TLS 槽，Linux 通过 `fs:[0]`）。
 - **TCB 布局三端一致**：`+0 SELF`、`+8 ROOTSP`、`+16 CUR`（当前协程）、`+24 FN`、`+32 ARG`、`+40 HANDLE/TID`、`+48 DONE`、`+56 WORKER`、`+64 STACK`、`+72 RECVBUF`、`+80 NUMBUF`、`+144 TMP`、`+176 SOCKADDR`、`+208 TASK`（当前 `sched` 任务）。
 - **协程切换保存全部通用寄存器**：PureG 生成的函数不遵守 callee-saved 约定，会任意修改 `rbx`/`rsi`/`rdi`/`r8..r15`，因此 `os.coSwitch` 必须全量压栈保存并恢复。
-- **Linux `clone` 必须使用 `CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID`**：由内核负责写入和清零 `TCB_TID`，禁止父线程事后回写（否则短命线程先退出会导致 `threadJoin` 永久死锁）。
+- **Linux `clone` 必须使用 `CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID`**：由内核负责写入和清零 `TCB_TID`，禁止父线程事后回写（否则短命线程先退出会导致 `threadJoin` 永久死锁）；且 `threadJoin` 等待 `TCB_TID` 时**必须使用非 private 的 `FUTEX_WAIT (0)`**（内核 `mm_release()` 发的是非 private `FUTEX_WAKE`，与 `FUTEX_WAIT_PRIVATE` 哈希键不匹配，会在真实 Linux 内核上永久死锁）。
 
 ### 7. 新增 `os.*` 内建的四处落点
 

@@ -185,11 +185,14 @@ echo "== 并发测试（co / thread / sched）=="
 for c in co thread sched; do
   "$NEW_BIN" --target=linux -o "$WORK/$c.elf" "tests/$c.pg"
   chmod +x "$WORK/$c.elf"
-  COUT=$(timeout 30 "$WORK/$c.elf" || true)
-  echo "  [$c] $(echo "$COUT" | tail -1)"
-  if ! echo "$COUT" | grep -q 'fails=0'; then
-    echo "::error::并发测试 $c 失败"
-    echo "$COUT" | tail -10
+  set +e
+  COUT=$(timeout 30 "$WORK/$c.elf" 2>&1)
+  CRC=$?
+  set -e
+  echo "  [$c] rc=$CRC $(echo "$COUT" | tail -1)"
+  if [ "$CRC" -ne 0 ] || ! echo "$COUT" | grep -q 'fails=0'; then
+    echo "::error::并发测试 $c 失败 (rc=$CRC)"
+    echo "$COUT" | tail -20
     exit 1
   fi
 done

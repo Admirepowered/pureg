@@ -78,8 +78,10 @@
    - `rt_emit_read_file`：`GetFileSize` 参数计数由 1 修正为 2（消除 x64 8 字节栈泄漏与未初始化 `lpFileSizeHigh`）；`ReadFile` 的 `&read` 偏移由写死的 `+8` 修正为 `+slot`，读取与退栈在 x86/x64 统一。
    - `rt_emit_write_file`：`WriteFile` 的 `&written` 与退栈统一为 `slot`；恢复 `rsi`/`rbx` 调整到 `add rsp, 2*slot` 之前。
    - `rt_emit_write_bytes`：`&written` 偏移修正为 `+slot`，`WriteFile` 返回后 `handle` 偏移修正为 `[rsp+slot]` 并退 `2*slot`。
-2. **Linux `clone` 的 `TCB_TID` 竞态（`src/plat/linux/lrt_conc.pg`）**：
+2. **Linux `clone` / `threadJoin` / `cpuCount` 真实内核缺陷（`src/plat/linux/lrt_conc.pg`）**：
    - `CLONE_FLAGS` 补充 `CLONE_PARENT_SETTID | CLONE_CHILD_SETTID`（`0x13D0F00`）并移除父线程事后回写 `TCB_TID`，根治极短命子线程先退出清零后被父线程写回非零 `tid` 导致 `threadJoin` 永久死锁的竞态，并保证子线程首条指令即可读到非零 `threadId`。
+   - `lrt_conc_emit_thread_join` 将等待 `TCB_TID` 的 futex 操作由 `FUTEX_WAIT_PRIVATE (128)` 改为非 private 的 `FUTEX_WAIT (0)`：真实 Linux 内核在 `mm_release()` 清理 `CLONE_CHILD_CLEARTID` 时调用的是非 private `FUTEX_WAKE (1)`（带 `FUT_OFF_MMSHARED`），用 `FUTEX_WAIT_PRIVATE` 会落入不同哈希桶而永久收不到唤醒。
+   - `lrt_conc_emit_cpu_count` 改为仅按 `sched_getaffinity` 返回的字节数 `rax` 统计置位数，避免读取未初始化栈字节。
    - `lrt_conc_emit_futex_wait_ms` 对负毫秒值夹紧为 0，避免 `idiv` 触发 `#DE`。
    - `lrt_emit_connect`（`src/plat/linux/lrt.pg`）修正 `sockaddr` 与 `pop` 顺序，保证结构位于 `rsp` 之上。
 3. **Windows `threadStart` 失败检查（`src/plat/win/rt_conc.pg`）**：`CreateThread` 返回 0 时正确返回 0 而非 TCB 指针。
