@@ -1,0 +1,443 @@
+// ===================================================================
+// arch/flt.pg — 跨平台 SSE2 浮点运行时片段（string.toFloat / float.str）
+//
+// 仅依赖 arch.asm，不涉及系统调用或平台 ABI，Windows x64 / x86 与 Linux ELF64 共用：
+//   - flt_emit_str_to_float(a)：rdi = NUL 串 -> rax = IEEE-754 浮点位模式
+//   - flt_emit_ftoa_into(a)   ：rax = 浮点位模式, rdi = 48 字节输出缓冲 -> rax = rdi
+// 寄存器约束：只用低 8 个 GPR（rax..rdi）和 xmm0..xmm2，x86-32 / x64 通用，全程栈平衡。
+// ===================================================================
+
+import arch.asm
+
+// in: rdi = NUL 结尾字符串 -> out: rax = IEEE-754 浮点位模式（x64 64 位 / x86 32 位）
+public fn void flt_emit_str_to_float(Asm a){
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RCX)
+
+	asm.mov_rr(a, asm.RSI, asm.RDI)   // rsi = 游标
+	asm.xor_rr(a, asm.RBX, asm.RBX)   // rbx = neg (0/1)
+	asm.xor_rr(a, asm.RDX, asm.RDX)   // rdx = exp10
+
+	// 跳过前导空白（空格 / \t / \r / \n）
+	var l_ws = asm.asm_label(a)
+	var l_ws_done = asm.asm_label(a)
+	asm.asm_bind(a, l_ws)
+	asm.movzx_mem(a, asm.RAX, asm.RSI)
+	asm.cmp_ri(a, asm.RAX, 32)
+	var l_ws_next = asm.asm_label(a)
+	asm.jcc(a, asm.CC_E, l_ws_next, 0)
+	asm.cmp_ri(a, asm.RAX, 9)
+	asm.jcc(a, asm.CC_E, l_ws_next, 0)
+	asm.cmp_ri(a, asm.RAX, 13)
+	asm.jcc(a, asm.CC_E, l_ws_next, 0)
+	asm.cmp_ri(a, asm.RAX, 10)
+	asm.jcc(a, asm.CC_NE, l_ws_done, 0)
+	asm.asm_bind(a, l_ws_next)
+	asm.inc_r(a, asm.RSI)
+	asm.jmp_rel32(a, l_ws, 0)
+	asm.asm_bind(a, l_ws_done)
+
+	// 可选符号
+	var l_sign_done = asm.asm_label(a)
+	asm.movzx_mem(a, asm.RAX, asm.RSI)
+	asm.cmp_ri(a, asm.RAX, 45)        // '-'
+	var l_chk_plus = asm.asm_label(a)
+	asm.jcc(a, asm.CC_NE, l_chk_plus, 0)
+	asm.mov_ri(a, asm.RBX, 1)
+	asm.inc_r(a, asm.RSI)
+	asm.jmp_rel32(a, l_sign_done, 0)
+	asm.asm_bind(a, l_chk_plus)
+	asm.cmp_ri(a, asm.RAX, 43)        // '+'
+	asm.jcc(a, asm.CC_NE, l_sign_done, 0)
+	asm.inc_r(a, asm.RSI)
+	asm.asm_bind(a, l_sign_done)
+
+	// xmm0 = 0.0, xmm1 = 10.0
+	asm.xor_rr(a, asm.RAX, asm.RAX)
+	asm.sse_mov_xmm_gpr(a, 0, asm.RAX)
+	asm.sse_mov_fconst(a, asm.RAX, 0x40240000, 0, 0x41200000)
+	asm.sse_mov_xmm_gpr(a, 1, asm.RAX)
+
+	// 整数部分
+	var l_int = asm.asm_label(a)
+	var l_dot = asm.asm_label(a)
+	asm.asm_bind(a, l_int)
+	asm.movzx_mem(a, asm.RAX, asm.RSI)
+	asm.cmp_ri(a, asm.RAX, 48)
+	asm.jcc(a, asm.CC_L, l_dot, 0)
+	asm.cmp_ri(a, asm.RAX, 57)
+	asm.jcc(a, asm.CC_G, l_dot, 0)
+	asm.sub_ri(a, asm.RAX, 48)
+	asm.sse_mul(a, 0, 1)
+	asm.sse_cvtsi2f(a, 2, asm.RAX)
+	asm.sse_add(a, 0, 2)
+	asm.inc_r(a, asm.RSI)
+	asm.jmp_rel32(a, l_int, 0)
+
+	// 小数部分
+	var l_frac = asm.asm_label(a)
+	var l_exp = asm.asm_label(a)
+	asm.asm_bind(a, l_dot)
+	asm.movzx_mem(a, asm.RAX, asm.RSI)
+	asm.cmp_ri(a, asm.RAX, 46)        // '.'
+	asm.jcc(a, asm.CC_NE, l_exp, 0)
+	asm.inc_r(a, asm.RSI)
+	asm.asm_bind(a, l_frac)
+	asm.movzx_mem(a, asm.RAX, asm.RSI)
+	asm.cmp_ri(a, asm.RAX, 48)
+	asm.jcc(a, asm.CC_L, l_exp, 0)
+	asm.cmp_ri(a, asm.RAX, 57)
+	asm.jcc(a, asm.CC_G, l_exp, 0)
+	asm.sub_ri(a, asm.RAX, 48)
+	asm.sse_mul(a, 0, 1)
+	asm.sse_cvtsi2f(a, 2, asm.RAX)
+	asm.sse_add(a, 0, 2)
+	asm.dec_r(a, asm.RDX)
+	asm.inc_r(a, asm.RSI)
+	asm.jmp_rel32(a, l_frac, 0)
+
+	// 科学计数法指数 e/E [+-]?digits
+	var l_scale = asm.asm_label(a)
+	asm.asm_bind(a, l_exp)
+	asm.movzx_mem(a, asm.RAX, asm.RSI)
+	var l_exp_go = asm.asm_label(a)
+	asm.cmp_ri(a, asm.RAX, 101)       // 'e'
+	asm.jcc(a, asm.CC_E, l_exp_go, 0)
+	asm.cmp_ri(a, asm.RAX, 69)        // 'E'
+	asm.jcc(a, asm.CC_NE, l_scale, 0)
+	asm.asm_bind(a, l_exp_go)
+	asm.inc_r(a, asm.RSI)
+	asm.mov_ri(a, asm.RDI, 1)         // rdi = esign
+	asm.movzx_mem(a, asm.RAX, asm.RSI)
+	var l_es_plus = asm.asm_label(a)
+	var l_es_done = asm.asm_label(a)
+	asm.cmp_ri(a, asm.RAX, 45)
+	asm.jcc(a, asm.CC_NE, l_es_plus, 0)
+	asm.mov_ri(a, asm.RDI, -1)
+	asm.inc_r(a, asm.RSI)
+	asm.jmp_rel32(a, l_es_done, 0)
+	asm.asm_bind(a, l_es_plus)
+	asm.cmp_ri(a, asm.RAX, 43)
+	asm.jcc(a, asm.CC_NE, l_es_done, 0)
+	asm.inc_r(a, asm.RSI)
+	asm.asm_bind(a, l_es_done)
+	asm.xor_rr(a, asm.RCX, asm.RCX)   // rcx = ev
+	var l_edig = asm.asm_label(a)
+	var l_edone = asm.asm_label(a)
+	asm.asm_bind(a, l_edig)
+	asm.movzx_mem(a, asm.RAX, asm.RSI)
+	asm.cmp_ri(a, asm.RAX, 48)
+	asm.jcc(a, asm.CC_L, l_edone, 0)
+	asm.cmp_ri(a, asm.RAX, 57)
+	asm.jcc(a, asm.CC_G, l_edone, 0)
+	asm.sub_ri(a, asm.RAX, 48)
+	var l_eskip = asm.asm_label(a)
+	asm.cmp_ri(a, asm.RCX, 1000)
+	asm.jcc(a, asm.CC_GE, l_eskip, 0)
+	asm.push_r(a, asm.RDX)
+	asm.mov_ri(a, asm.RDX, 10)
+	asm.imul_rr(a, asm.RCX, asm.RDX)
+	asm.add_rr(a, asm.RCX, asm.RAX)
+	asm.pop_r(a, asm.RDX)
+	asm.asm_bind(a, l_eskip)
+	asm.inc_r(a, asm.RSI)
+	asm.jmp_rel32(a, l_edig, 0)
+	asm.asm_bind(a, l_edone)
+	asm.imul_rr(a, asm.RCX, asm.RDI)
+	asm.add_rr(a, asm.RDX, asm.RCX)
+
+	// 按 10^exp10 缩放（限幅 ±400 防止大指数慢循环）
+	asm.asm_bind(a, l_scale)
+	var l_sc_neg = asm.asm_label(a)
+	var l_sc_done = asm.asm_label(a)
+	asm.cmp_ri(a, asm.RDX, 400)
+	var l_c1 = asm.asm_label(a)
+	asm.jcc(a, asm.CC_LE, l_c1, 0)
+	asm.mov_ri(a, asm.RDX, 400)
+	asm.asm_bind(a, l_c1)
+	asm.cmp_ri(a, asm.RDX, -400)
+	var l_c2 = asm.asm_label(a)
+	asm.jcc(a, asm.CC_GE, l_c2, 0)
+	asm.mov_ri(a, asm.RDX, -400)
+	asm.asm_bind(a, l_c2)
+	var l_mul_lp = asm.asm_label(a)
+	asm.asm_bind(a, l_mul_lp)
+	asm.cmp_ri(a, asm.RDX, 0)
+	asm.jcc(a, asm.CC_LE, l_sc_neg, 0)
+	asm.sse_mul(a, 0, 1)
+	asm.dec_r(a, asm.RDX)
+	asm.jmp_rel32(a, l_mul_lp, 0)
+	asm.asm_bind(a, l_sc_neg)
+	var l_div_lp = asm.asm_label(a)
+	asm.asm_bind(a, l_div_lp)
+	asm.cmp_ri(a, asm.RDX, 0)
+	asm.jcc(a, asm.CC_GE, l_sc_done, 0)
+	asm.sse_div(a, 0, 1)
+	asm.inc_r(a, asm.RDX)
+	asm.jmp_rel32(a, l_div_lp, 0)
+
+	asm.asm_bind(a, l_sc_done)
+	asm.sse_mov_gpr_xmm(a, asm.RAX, 0)
+	var l_out = asm.asm_label(a)
+	asm.test_rr(a, asm.RBX, asm.RBX)
+	asm.jcc(a, asm.CC_E, l_out, 0)
+	asm.sse_neg_rax(a)
+	asm.asm_bind(a, l_out)
+
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// 内部辅助：把非负整数 rax 转十进制追加到 [rsi++]，借用 [rsp+0..23] 临时区
+fn void emit_uint_append(Asm a){
+	var l_dig = asm.asm_label(a)
+	var l_cp = asm.asm_label(a)
+	var l_end = asm.asm_label(a)
+	asm.lea(a, asm.RDI, asm.RSP, 24)
+	asm.mov_ri(a, asm.RCX, 10)
+	asm.asm_bind(a, l_dig)
+	asm.xor_rr(a, asm.RDX, asm.RDX)
+	asm.idiv(a, asm.RCX)
+	asm.add_ri(a, asm.RDX, 48)
+	asm.dec_r(a, asm.RDI)
+	asm.mov_br(a, asm.RDI, 0, asm.RDX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_NE, l_dig, 0)
+	asm.lea(a, asm.RCX, asm.RSP, 24)
+	asm.asm_bind(a, l_cp)
+	asm.cmp_rr(a, asm.RDI, asm.RCX)
+	asm.jcc(a, asm.CC_GE, l_end, 0)
+	asm.movzx_mem(a, asm.RDX, asm.RDI)
+	asm.mov_br(a, asm.RSI, 0, asm.RDX)
+	asm.inc_r(a, asm.RDI)
+	asm.inc_r(a, asm.RSI)
+	asm.jmp_rel32(a, l_cp, 0)
+	asm.asm_bind(a, l_end)
+}
+
+// in: rax = IEEE-754 浮点位模式，rdi = 至少 48 字节的可写缓冲
+// out: rax = rdi（NUL 结尾十进制字符串）
+public fn void flt_emit_ftoa_into(Asm a){
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RCX)
+	asm.sub_ri(a, asm.RSP, 48)
+
+	// 栈帧：[rsp+0..23] 十进制暂存区，[rsp+32] exp10，[rsp+40] 原始缓冲地址
+	asm.mov_mr(a, asm.RSP, 40, asm.RDI)
+	asm.mov_rr(a, asm.RSI, asm.RDI)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+	asm.xor_rr(a, asm.RCX, asm.RCX)
+	asm.mov_mr(a, asm.RSP, 32, asm.RCX)
+
+	var l_finite = asm.asm_label(a)
+	var l_inf = asm.asm_label(a)
+	var l_ret = asm.asm_label(a)
+
+	// 检查 NaN / Inf（阶码全 1）
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.shl_ri(a, asm.RAX, 1)
+	if asm.is64(a) {
+		asm.shr_ri(a, asm.RAX, 53)
+		asm.cmp_ri(a, asm.RAX, 0x7FF)
+	} else {
+		asm.shr_ri(a, asm.RAX, 24)
+		asm.cmp_ri(a, asm.RAX, 0xFF)
+	}
+	asm.jcc(a, asm.CC_NE, l_finite, 0)
+	// 尾数非 0 为 NaN，全 0 为 ±Inf
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	if asm.is64(a) { asm.shl_ri(a, asm.RAX, 12) } else { asm.shl_ri(a, asm.RAX, 9) }
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, l_inf, 0)
+	asm.mov_bmi(a, asm.RSI, 0, 78)    // 'N'
+	asm.mov_bmi(a, asm.RSI, 1, 97)    // 'a'
+	asm.mov_bmi(a, asm.RSI, 2, 78)    // 'N'
+	asm.mov_bmi(a, asm.RSI, 3, 0)
+	asm.jmp_rel32(a, l_ret, 0)
+
+	asm.asm_bind(a, l_inf)
+	var l_inf_pos = asm.asm_label(a)
+	asm.test_rr(a, asm.RBX, asm.RBX)
+	asm.jcc(a, asm.CC_NS, l_inf_pos, 0)
+	asm.mov_bmi(a, asm.RSI, 0, 45)    // '-'
+	asm.inc_r(a, asm.RSI)
+	asm.asm_bind(a, l_inf_pos)
+	asm.mov_bmi(a, asm.RSI, 0, 73)    // 'I'
+	asm.mov_bmi(a, asm.RSI, 1, 110)   // 'n'
+	asm.mov_bmi(a, asm.RSI, 2, 102)   // 'f'
+	asm.mov_bmi(a, asm.RSI, 3, 0)
+	asm.jmp_rel32(a, l_ret, 0)
+
+	// 有限数：去符号位判 0
+	asm.asm_bind(a, l_finite)
+	asm.mov_rr(a, asm.RCX, asm.RBX)
+	asm.shl_ri(a, asm.RCX, 1)
+	asm.shr_ri(a, asm.RCX, 1)
+	var l_nonzero = asm.asm_label(a)
+	asm.test_rr(a, asm.RCX, asm.RCX)
+	asm.jcc(a, asm.CC_NE, l_nonzero, 0)
+	asm.mov_bmi(a, asm.RSI, 0, 48)    // '0'
+	asm.mov_bmi(a, asm.RSI, 1, 0)
+	asm.jmp_rel32(a, l_ret, 0)
+
+	asm.asm_bind(a, l_nonzero)
+	var l_pos = asm.asm_label(a)
+	asm.test_rr(a, asm.RBX, asm.RBX)
+	asm.jcc(a, asm.CC_NS, l_pos, 0)
+	asm.mov_bmi(a, asm.RSI, 0, 45)    // '-'
+	asm.inc_r(a, asm.RSI)
+	asm.asm_bind(a, l_pos)
+	asm.mov_rr(a, asm.RBX, asm.RCX)   // rbx = 正值位模式
+
+	// xmm0 = |x|, xmm2 = 10.0
+	asm.sse_mov_xmm_gpr(a, 0, asm.RBX)
+	asm.sse_mov_fconst(a, asm.RAX, 0x40240000, 0, 0x41200000)
+	asm.sse_mov_xmm_gpr(a, 2, asm.RAX)
+
+	// 过大（x64 >= 1e15 / x86 >= 1e7）或过小（< 1e-4）走科学计数法
+	var l_sci = asm.asm_label(a)
+	var l_fixed = asm.asm_label(a)
+	asm.sse_mov_fconst(a, asm.RAX, 0x430C6BF5, 0x26340000, 0x4B189680)
+	asm.sse_mov_xmm_gpr(a, 1, asm.RAX)
+	asm.sse_ucomi(a, 0, 1)
+	asm.jcc(a, asm.CC_AE, l_sci, 0)
+	asm.sse_mov_fconst(a, asm.RAX, 0x3F1A36E2, 0xEB1C432D, 0x38D1B717)
+	asm.sse_mov_xmm_gpr(a, 1, asm.RAX)
+	asm.sse_ucomi(a, 0, 1)
+	asm.jcc(a, asm.CC_B, l_sci, 0)
+	asm.jmp_rel32(a, l_fixed, 0)
+
+	// 科学计数法归一化到 [1.0, 10.0)
+	asm.asm_bind(a, l_sci)
+	asm.xor_rr(a, asm.RCX, asm.RCX)
+	asm.sse_mov_fconst(a, asm.RAX, 0x3FF00000, 0, 0x3F800000)
+	asm.sse_mov_xmm_gpr(a, 1, asm.RAX)
+	var l_sci_hi = asm.asm_label(a)
+	var l_sci_lo = asm.asm_label(a)
+	var l_sci_done = asm.asm_label(a)
+	asm.asm_bind(a, l_sci_hi)
+	asm.sse_ucomi(a, 0, 2)
+	asm.jcc(a, asm.CC_B, l_sci_lo, 0)
+	asm.sse_div(a, 0, 2)
+	asm.inc_r(a, asm.RCX)
+	asm.jmp_rel32(a, l_sci_hi, 0)
+	asm.asm_bind(a, l_sci_lo)
+	asm.sse_ucomi(a, 0, 1)
+	asm.jcc(a, asm.CC_AE, l_sci_done, 0)
+	asm.sse_mul(a, 0, 2)
+	asm.dec_r(a, asm.RCX)
+	asm.jmp_rel32(a, l_sci_lo, 0)
+	asm.asm_bind(a, l_sci_done)
+	asm.mov_mr(a, asm.RSP, 32, asm.RCX)
+
+	// 定点拆解：ip = trunc(xmm0), frac = round((xmm0 - ip) * 1e6)
+	asm.asm_bind(a, l_fixed)
+	asm.sse_cvttf2si(a, asm.RDX, 0)
+	asm.sse_cvtsi2f(a, 1, asm.RDX)
+	asm.sse_sub(a, 0, 1)
+	asm.sse_mov_fconst(a, asm.RAX, 0x412E8480, 0, 0x49742400)
+	asm.sse_mov_xmm_gpr(a, 1, asm.RAX)
+	asm.sse_mul(a, 0, 1)
+	asm.sse_mov_fconst(a, asm.RAX, 0x3FE00000, 0, 0x3F000000)
+	asm.sse_mov_xmm_gpr(a, 1, asm.RAX)
+	asm.sse_add(a, 0, 1)
+	asm.sse_cvttf2si(a, asm.RCX, 0)
+
+	var l_fnonneg = asm.asm_label(a)
+	asm.cmp_ri(a, asm.RCX, 0)
+	asm.jcc(a, asm.CC_GE, l_fnonneg, 0)
+	asm.xor_rr(a, asm.RCX, asm.RCX)
+	asm.asm_bind(a, l_fnonneg)
+	var l_nocarry = asm.asm_label(a)
+	asm.cmp_ri(a, asm.RCX, 1000000)
+	asm.jcc(a, asm.CC_L, l_nocarry, 0)
+	asm.sub_ri(a, asm.RCX, 1000000)
+	asm.inc_r(a, asm.RDX)
+	// 科学计数法下若 9.9999999 进位到 10，调成 1 与 exp10+1
+	asm.mov_rm(a, asm.RAX, asm.RSP, 32)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, l_nocarry, 0)
+	asm.cmp_ri(a, asm.RDX, 10)
+	asm.jcc(a, asm.CC_L, l_nocarry, 0)
+	asm.mov_ri(a, asm.RDX, 1)
+	asm.inc_r(a, asm.RAX)
+	asm.mov_mr(a, asm.RSP, 32, asm.RAX)
+	asm.asm_bind(a, l_nocarry)
+
+	// 输出整数部分（先用 rbx 暂存 frac）
+	asm.mov_rr(a, asm.RBX, asm.RCX)
+	asm.mov_rr(a, asm.RAX, asm.RDX)
+	emit_uint_append(a)
+
+	// 输出小数部分（若 frac > 0，输出 6 位并去掉末尾 0）
+	var l_exp_out = asm.asm_label(a)
+	asm.test_rr(a, asm.RBX, asm.RBX)
+	asm.jcc(a, asm.CC_E, l_exp_out, 0)
+	asm.mov_bmi(a, asm.RSI, 0, 46)    // '.'
+	asm.inc_r(a, asm.RSI)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.lea(a, asm.RDI, asm.RSI, 6)
+	asm.mov_ri(a, asm.RCX, 10)
+	var l_fdig = asm.asm_label(a)
+	var l_ftrim = asm.asm_label(a)
+	asm.asm_bind(a, l_fdig)
+	asm.xor_rr(a, asm.RDX, asm.RDX)
+	asm.idiv(a, asm.RCX)
+	asm.add_ri(a, asm.RDX, 48)
+	asm.dec_r(a, asm.RDI)
+	asm.mov_br(a, asm.RDI, 0, asm.RDX)
+	asm.cmp_rr(a, asm.RDI, asm.RSI)
+	asm.jcc(a, asm.CC_G, l_fdig, 0)
+	asm.add_ri(a, asm.RSI, 6)
+	asm.asm_bind(a, l_ftrim)
+	asm.mov_rr(a, asm.RDI, asm.RSI)
+	asm.dec_r(a, asm.RDI)
+	asm.movzx_mem(a, asm.RAX, asm.RDI)
+	asm.cmp_ri(a, asm.RAX, 48)
+	asm.jcc(a, asm.CC_NE, l_exp_out, 0)
+	asm.dec_r(a, asm.RSI)
+	asm.jmp_rel32(a, l_ftrim, 0)
+
+	// 输出科学计数法指数（若 exp10 != 0）
+	var l_nul = asm.asm_label(a)
+	asm.asm_bind(a, l_exp_out)
+	asm.mov_rm(a, asm.RAX, asm.RSP, 32)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, l_nul, 0)
+	asm.mov_bmi(a, asm.RSI, 0, 101)   // 'e'
+	asm.inc_r(a, asm.RSI)
+	var l_epos = asm.asm_label(a)
+	var l_edig_go = asm.asm_label(a)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_GE, l_epos, 0)
+	asm.mov_bmi(a, asm.RSI, 0, 45)    // '-'
+	asm.inc_r(a, asm.RSI)
+	asm.neg_r(a, asm.RAX)
+	asm.jmp_rel32(a, l_edig_go, 0)
+	asm.asm_bind(a, l_epos)
+	asm.mov_bmi(a, asm.RSI, 0, 43)    // '+'
+	asm.inc_r(a, asm.RSI)
+	asm.asm_bind(a, l_edig_go)
+	emit_uint_append(a)
+
+	asm.asm_bind(a, l_nul)
+	asm.mov_bmi(a, asm.RSI, 0, 0)
+
+	asm.asm_bind(a, l_ret)
+	asm.mov_rm(a, asm.RAX, asm.RSP, 40)
+	asm.add_ri(a, asm.RSP, 48)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}

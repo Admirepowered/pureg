@@ -6,10 +6,10 @@
 //   sched.go(fn, arg) 把任务丢进队列；主线程返回即结束进程（同 Go），
 //   要等任务做完就调 sched.wait_all()。
 //
-// 只在 sched.yield / sched.sleep_ms / chan 收发 / wait_all 这些点切换，
-// 没有抢占：任务里死循环不让出，同 worker 的其它任务就饿着。
-// 阻塞线程的东西（sync.mutex / cond / sem、阻塞 socket、os.sleepMs）会把 worker 卡住，
-// 任务里请用 chan / sched.sleep_ms。
+// 只在 sched.yield / sched.sleep_ms / chan 收发 / wait_fd / recv / accept / wait_all
+// 这些点切换，没有抢占：任务里死循环不让出，同 worker 的其它任务就饿着。
+// 网络 I/O 请用 sched.wait_read / sched.wait_write / sched.recv / sched.accept，
+// 任务挂起进入 netpoll 表后 worker 立即调度其它任务，不占用工作线程。
 //
 // 任务块 t: int[:] = [协程控制块句柄][状态][等待块句柄]
 //   等待块（布局见 chan）在任务挂起前由任务自己放进来；worker 在 co.resume 返回、
@@ -46,10 +46,15 @@ var TCB_CUR: int = 16
 var TCB_WORKER: int = 56
 var TCB_TASK: int = 208
 
+var POLL_READ: int = 1
+var POLL_WRITE: int = 2
+var POLL_ERR: int = 4
+
 var MAX_WORKERS: int = 64
 var RING_CAP: int = 1024
 var IDLE_MS: int = 50          // 有定时器时的最长空闲等待（定时器最大延迟）
-var LONG_MS: int = 3600000     // 没有定时器时的空闲等待
+var NETPOLL_MS: int = 5        // 有网络等待任务时的最长轮询间隔（ms）
+var LONG_MS: int = 3600000     // 没有定时器与网络等待时的空闲等待
 
 var WANT_WORKERS: int = 0      // set_workers 设的数；0 = os.cpuCount()
 var STARTED: int[:] = [0]      // 0 未启动 / 1 正在启动 / 2 已启动
@@ -68,6 +73,13 @@ var TM_W: int[:] = []          // 定时器表：等待块句柄（与 chan 的�
 var TM_DEAD: int[:] = []       // 绝对截止时间（ms）
 var TM_LOCK: int[:] = [0]
 var TM_CNT: int[:] = [0]       // 定时器计数（原子读写，避免无锁读 TM_DEAD.len()）
+var NP_FD: int[:] = []         // netpoll 等待表：socket fd
+var NP_EV: int[:] = []         // 等待事件掩码（POLL_READ / POLL_WRITE）
+var NP_W: int[:] = []          // 等待块句柄（w[5] 存放 poll 结果）
+var NP_DEAD: int[:] = []       // 截止时间（ms；0 = 无限等待）
+var NP_LOCK: int[:] = [0]
+var NP_CNT: int[:] = [0]       // 挂起的网络等待计数（原子读写）
+var NP_SWEEP: int[:] = [0]     // 非阻塞单扫标志（防止多 worker 同时重复 poll）
 
 fn void die(string msg){
 	os.print(msg)
@@ -308,6 +320,109 @@ fn void timer_fire(int now){
 	}
 }
 
+// ---------------- 网络轮询（netpoller）----------------
+
+fn void netpoll_add(int fd, int events, int[:] w, int deadline){
+	var p = os.addr(NP_LOCK, 0)
+	sync.lock_at(p)
+	NP_FD.push(fd)
+	NP_EV.push(events)
+	NP_W.push(os.handleOf(w))
+	NP_DEAD.push(deadline)
+	var n = NP_W.len()
+	os.store(os.addr(NP_CNT, 0), n)
+	sync.unlock_at(p)
+	if n == 1 {
+		wake_worker()
+	}
+}
+
+// 非阻塞扫描所有挂起的 socket：把已就绪 / 出错 / 超时的等待块摘出并唤醒任务。
+// 持锁期间只做快照与摘除，不调 os.pollFd，保证其它 worker 的 netpoll_add 不被阻塞。
+fn void netpoll_poll(int now){
+	if os.load(os.addr(NP_CNT, 0)) <= 0 {
+		return
+	}
+	var sp = os.addr(NP_SWEEP, 0)
+	if !os.atomicCas(sp, 0, 1) {
+		return
+	}
+	var fds: int[:] = []
+	var evs: int[:] = []
+	var ws: int[:] = []
+	var deads: int[:] = []
+	var lp = os.addr(NP_LOCK, 0)
+	sync.lock_at(lp)
+	var i = 0
+	while i < NP_W.len() {
+		fds.push(NP_FD[i])
+		evs.push(NP_EV[i])
+		ws.push(NP_W[i])
+		deads.push(NP_DEAD[i])
+		i = i + 1
+	}
+	sync.unlock_at(lp)
+
+	var done_w: int[:] = []
+	var done_rv: int[:] = []
+	i = 0
+	while i < ws.len() {
+		var rv = os.pollFd(fds[i], evs[i], 0)
+		if rv != 0 {
+			done_w.push(ws[i])
+			done_rv.push(rv)
+		} else if deads[i] != 0 && now >= deads[i] {
+			done_w.push(ws[i])
+			done_rv.push(0)
+		}
+		i = i + 1
+	}
+
+	if done_w.len() > 0 {
+		sync.lock_at(lp)
+		var j = 0
+		var n = NP_W.len()
+		while j < n {
+			var wh = NP_W[j]
+			var hit = false
+			var k = 0
+			while k < done_w.len() {
+				if done_w[k] == wh {
+					hit = true
+					break
+				}
+				k = k + 1
+			}
+			if hit {
+				NP_FD[j] = NP_FD[n - 1]
+				NP_EV[j] = NP_EV[n - 1]
+				NP_W[j] = NP_W[n - 1]
+				NP_DEAD[j] = NP_DEAD[n - 1]
+				n = n - 1
+			} else {
+				j = j + 1
+			}
+		}
+		if n != NP_W.len() {
+			NP_FD.truncate(n)
+			NP_EV.truncate(n)
+			NP_W.truncate(n)
+			NP_DEAD.truncate(n)
+			os.store(os.addr(NP_CNT, 0), n)
+		}
+		sync.unlock_at(lp)
+
+		var m = 0
+		while m < done_w.len() {
+			var wb = os.arrayAt(done_w[m])
+			wb[5] = done_rv[m]
+			chan_wake(wb)
+			m = m + 1
+		}
+	}
+	os.store(sp, 0)
+}
+
 // ---------------- worker ----------------
 
 fn void task_done(int t){
@@ -356,14 +471,20 @@ fn void worker_main(int wid){
 		if os.load(os.addr(TM_CNT, 0)) > 0 {
 			timer_fire(os.nowMs())
 		}
+		if os.load(os.addr(NP_CNT, 0)) > 0 {
+			netpoll_poll(os.nowMs())
+		}
 		var t = get_work(wid)
 		if t != 0 {
 			run_task(t)
 			continue
 		}
-		// 空闲：再看一眼到期定时器和新活
+		// 空闲：再看一眼到期定时器、就绪 socket 和新活
 		if os.load(os.addr(TM_CNT, 0)) > 0 {
 			timer_fire(os.nowMs())
+		}
+		if os.load(os.addr(NP_CNT, 0)) > 0 {
+			netpoll_poll(os.nowMs())
 		}
 		t = get_work(wid)
 		if t != 0 {
@@ -378,6 +499,9 @@ fn void worker_main(int wid){
 				if ms < 0 { ms = 0 }
 				if ms > IDLE_MS { ms = IDLE_MS }
 			}
+		}
+		if os.load(os.addr(NP_CNT, 0)) > 0 {
+			if ms > NETPOLL_MS { ms = NETPOLL_MS }
 		}
 		var p = os.addr(W_WAKE, wid)
 		os.store(p, 0)
@@ -497,6 +621,71 @@ public fn void sleep_ms(int ms){
 	tb[2] = os.handleOf(w)
 	timer_add(w, os.nowMs() + ms)
 	co.yield(0)
+}
+
+// sched.wait_fd(fd, events, timeout_ms)：协作式等待 socket 就绪（不占 worker 线程）。
+//   events: POLL_READ(1) / POLL_WRITE(2) / 3
+//   timeout_ms: < 0 无限等待，0 仅立即探测，> 0 最多等 timeout_ms 毫秒
+//   返回：> 0 就绪掩码（POLL_READ/POLL_WRITE/POLL_ERR），0 超时，< 0 出错
+public fn int wait_fd(int fd, int events, int timeout_ms){
+	// 快速路径：已就绪或 0ms 探测直接返回，免挂起开销
+	var rv = os.pollFd(fd, events, 0)
+	if rv != 0 || timeout_ms == 0 {
+		return rv
+	}
+	var t = cur_task()
+	if t == 0 {
+		return os.pollFd(fd, events, timeout_ms)
+	}
+	var w: int[:] = []
+	var i = 0
+	while i < chan.W_SIZE {
+		w.push(0)
+		i = i + 1
+	}
+	w[0] = 2
+	w[4] = t
+	var tb = os.arrayAt(t)
+	tb[1] = T_WAITING
+	tb[2] = os.handleOf(w)
+	var dead = 0
+	if timeout_ms > 0 {
+		dead = os.nowMs() + timeout_ms
+	}
+	netpoll_add(fd, events, w, dead)
+	co.yield(0)
+	return w[5]
+}
+
+// sched.wait_read(fd, timeout_ms)：协作式等待 fd 可读
+public fn int wait_read(int fd, int timeout_ms){
+	return wait_fd(fd, POLL_READ, timeout_ms)
+}
+
+// sched.wait_write(fd, timeout_ms)：协作式等待 fd 可写
+public fn int wait_write(int fd, int timeout_ms){
+	return wait_fd(fd, POLL_WRITE, timeout_ms)
+}
+
+// sched.recv(fd, timeout_ms)：等待可读后接收；返回 >0 字节数 / 0 对端关闭 / -2 超时 / -1 出错
+public fn int recv(int fd, int timeout_ms){
+	var rv = wait_read(fd, timeout_ms)
+	if rv == 0 { return -2 }
+	if rv < 0 { return -1 }
+	return os.recv(fd)
+}
+
+// sched.accept(lfd, timeout_ms)：等待新连接后 accept；返回客户端 fd / -2 超时 / -1 出错
+public fn int accept(int lfd, int timeout_ms){
+	var rv = wait_read(lfd, timeout_ms)
+	if rv == 0 { return -2 }
+	if rv < 0 { return -1 }
+	return os.accept(lfd)
+}
+
+// sched.netpoll_pending() -> 当前挂起在 netpoll 表里的任务数
+public fn int netpoll_pending(){
+	return os.load(os.addr(NP_CNT, 0))
 }
 
 // sched.wait_all()：阻塞（线程级）直到所有任务结束。在任务里调用是错误。

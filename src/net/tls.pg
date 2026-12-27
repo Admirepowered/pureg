@@ -4,12 +4,12 @@
 // 范围：
 //   - 完整握手：ClientHello / ServerHello / EncryptedExtensions /
 //     Certificate / CertificateVerify / Finished，双向 Finished
-//   - 应用数据收发
-//   - 不做证书链校验、不做 CertificateVerify 签名验证
-//     （因此不具备抗中间人能力，只保证链路加密）
+//   - 默认通过系统根证书库校验服务端证书链与主机名（见 net.x509），
+//     并校验 CertificateVerify（RSA-PSS / ECDSA P-256）与服务端 Finished HMAC；
+//     自签测试可显式调用 tls.set_insecure(true) 关闭证书链校验
 //
 // 依赖：net.bytes / net.sha256 / net.hmac / net.hkdf / net.aes / net.gcm /
-//       net.x25519
+//       net.x25519 / net.x509
 //
 // 记录层（RFC 8446 §5.2）：
 //   TLSCiphertext = type(1)=23 | legacy_version(2)=0x0303 | length(2) | 密文
@@ -25,9 +25,15 @@ import aes
 import gcm
 import x25519
 import dns
+import x509
 
 // ---- 连接状态 ----
 var FD: int = -1
+var INSECURE: bool = false
+
+public fn void set_insecure(bool v){
+	INSECURE = v
+}
 var KEY_C: int[:] = []        // 客户端写密钥（加密我们发出的）
 var IV_C: int[:] = []
 var KEY_S: int[:] = []        // 服务端写密钥（解密我们收到的）
@@ -342,15 +348,17 @@ fn void ext_signature_algorithms(int[:] body){
 	body.push(0x00)
 	body.push(0x0D)
 	body.push(0x00)
-	body.push(0x08)
+	body.push(0x0A)
 	body.push(0x00)
-	body.push(0x06)
+	body.push(0x08)
 	body.push(0x04)
 	body.push(0x03)          // ecdsa_secp256r1_sha256
 	body.push(0x08)
 	body.push(0x04)          // rsa_pss_rsae_sha256
 	body.push(0x08)
 	body.push(0x05)          // rsa_pss_rsae_sha384
+	body.push(0x08)
+	body.push(0x06)          // rsa_pss_rsae_sha512
 }
 
 // ALPN：h2 + http/1.1（不少边缘节点要求有这个扩展）
@@ -571,8 +579,36 @@ fn bool msg_recv_hs(){
 	HSQ_POS = HSQ_POS + 4 + l
 	return true
 }
-// 建连并完成握手
+// 解析 TLS 1.3 Certificate 握手体（RFC 8446 §4.4.2）
+fn CertList parse_cert_list_tls13(int[:] body){
+	var list = x509.cert_list_new()
+	if body.len() < 4 { return list }
+	var ctx_len = body[0]
+	var pos = 1 + ctx_len
+	if pos + 3 > body.len() { return list }
+	var list_len = (body[pos] << 16) | (body[pos + 1] << 8) | body[pos + 2]
+	pos = pos + 3
+	var end = pos + list_len
+	if end > body.len() { return list }
+	while pos + 3 <= end {
+		var clen = (body[pos] << 16) | (body[pos + 1] << 8) | body[pos + 2]
+		pos = pos + 3
+		if clen == 0 || pos + clen + 2 > end { return x509.cert_list_new() }
+		x509.cert_list_push(list, bytes.slice(body, pos, clen))
+		pos = pos + clen
+		var ext_len = (body[pos] << 8) | body[pos + 1]
+		pos = pos + 2 + ext_len
+		if pos > end { return x509.cert_list_new() }
+	}
+	return list
+}
+
+// 建连并完成握手（addr_host 为连接目标，sni_host 为 SNI 与证书主机名校验目标）
 public fn bool connect(string host, int port, int[:] random){
+	return connect_to(host, host, port, random)
+}
+
+public fn bool connect_to(string addr_host, string sni_host, int port, int[:] random){
 	LAST_ERR = ""
 	// 注意：不要写 xxx = []。空数组字面量赋给全局变量在某些路径上
 	// 会生成 NULL，后续 push 直接段错误。用 new_bytes(0) 拿到真正的空数组。
@@ -592,9 +628,9 @@ public fn bool connect(string host, int port, int[:] random){
 
 	// 解析域名：先试字面 IP（32 位有符号下高八位 >= 128 会是负数，不能写 > 0）
 	var ip = 0
-	var literal = bytes.parse_ip(host)
+	var literal = bytes.parse_ip(addr_host)
 	if literal != -1 { ip = literal }
-	if ip == 0 { ip = dns.resolve(host) }
+	if ip == 0 { ip = dns.resolve(addr_host) }
 	 if ip == 0 {
 	 	fail("域名解析失败")
 	 	return false
@@ -621,7 +657,7 @@ public fn bool connect(string host, int port, int[:] random){
 	var sid = bytes.new_bytes(32)
 	i = 0
 	while i < 32 { sid[i] = (session[i] + 0x5A) & 0xFF  i = i + 1 }
-	var chr = build_client_hello(host, pubkey, sid, bytes.slice(random, 0, 32))
+	var chr = build_client_hello(sni_host, pubkey, sid, bytes.slice(random, 0, 32))
 	transcript_add(chr)
 	 if !rec_send_plain(22, chr) {
 	 	fail("ClientHello 发送失败")
@@ -648,17 +684,87 @@ public fn bool connect(string host, int port, int[:] random){
 	// 派生握手密钥（此刻 transcript = CH || SH）
 	derive_handshake_keys(shared)
 
-	// 收服务端加密握手消息，直到 Finished
+	// 收服务端加密握手消息，逐条校验证书链、CertificateVerify 签名与 Finished HMAC
+	var got_cert = false
+	var got_cv = false
 	var got_finished = false
+	var leaf = Cert.new()
 	while true {
+		var th_before = transcript_hash()
 		 if !msg_recv_hs() {
 		 	fail("读加密握手消息失败")
 		 	return false
 		 }
 		if HS_TYPE == 8 { continue }        // EncryptedExtensions
-		if HS_TYPE == 11 { continue }       // Certificate
-		if HS_TYPE == 15 { continue }       // CertificateVerify
-		if HS_TYPE == 20 { got_finished = true  break }
+		if HS_TYPE == 11 {                  // Certificate
+			var certs = parse_cert_list_tls13(HS_BODY)
+			if certs.items.len() == 0 {
+				fail("服务端未提供有效证书")
+				return false
+			}
+			leaf = x509.parse_cert(certs.items[0].data)
+			if !leaf.ok {
+				fail("服务端叶证书解析失败")
+				return false
+			}
+			if !INSECURE {
+				if !x509.verify_chain(sni_host, certs) {
+					fail("证书链校验失败: " + x509.last_error())
+					return false
+				}
+			}
+			got_cert = true
+			continue
+		}
+		if HS_TYPE == 15 {                  // CertificateVerify
+			if !got_cert {
+				fail("收到 CertificateVerify 但未收到证书")
+				return false
+			}
+			if HS_BODY.len() < 4 {
+				fail("CertificateVerify 过短")
+				return false
+			}
+			var scheme = (HS_BODY[0] << 8) | HS_BODY[1]
+			var slen = (HS_BODY[2] << 8) | HS_BODY[3]
+			if 4 + slen > HS_BODY.len() {
+				fail("CertificateVerify 签名长度越界")
+				return false
+			}
+			var sig = bytes.slice(HS_BODY, 4, slen)
+			// RFC 8446 §4.4.3: 64*0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || Transcript-Hash
+			var content = bytes.new_bytes(0)
+			var sp = 0
+			while sp < 64 { content.push(0x20)  sp = sp + 1 }
+			bytes.push_str(content, "TLS 1.3, server CertificateVerify")
+			content.push(0)
+			bytes.push_bytes(content, th_before, 0, th_before.len())
+			if !x509.verify_tls_sig(leaf, scheme, content, sig) {
+				fail("CertificateVerify 签名校验失败")
+				return false
+			}
+			got_cv = true
+			continue
+		}
+		if HS_TYPE == 20 {                  // Finished
+			if !got_cert || !got_cv {
+				fail("缺少 Certificate 或 CertificateVerify")
+				return false
+			}
+			var empty_f = bytes.new_bytes(0)
+			var sfk = hkdf.expand_label(S_HS_SECRET, "finished", empty_f, 32)
+			var expect_sfin = hmac.hmac_sha256(sfk, th_before, 0, th_before.len())
+			if HS_BODY.len() != 32 {
+				fail("服务端 Finished 长度错误")
+				return false
+			}
+			if !bytes.eq_consttime(HS_BODY, expect_sfin) {
+				fail("服务端 Finished 校验失败")
+				return false
+			}
+			got_finished = true
+			break
+		}
 		fail("意外的握手类型")
 		return false
 	}

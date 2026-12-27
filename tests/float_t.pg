@@ -1,0 +1,183 @@
+// tests/float_t.pg — IEEE-754 SSE2 浮点全面验证（x64 double / x86 float）
+
+var FAILS: int = 0
+var GF_INT: float = 5
+var GF_DEC: float = 2.5
+
+struct Vec2 {
+	public float x
+	public float y
+}
+
+fn void check(bool ok, string msg){
+	if !ok {
+		os.print("FAIL: " + msg + "\n")
+		FAILS = FAILS + 1
+	}
+}
+
+fn float f_abs(float x){
+	if x < 0.0 { return -x }
+	return x
+}
+
+fn bool near(float a, float b, float eps){
+	return f_abs(a - b) <= eps
+}
+
+fn float add_mul(float a, float b, float c){
+	return a * b + c
+}
+
+fn float ret_promoted(){
+	return 42
+}
+
+fn float vec_len(Vec2 v){
+	return (v.x * v.x + v.y * v.y).sqrt()
+}
+
+fn float newton_sqrt(float s){
+	var x = s * 0.5
+	var i = 0
+	while i < 20 {
+		x = 0.5 * (x + s / x)
+		i = i + 1
+	}
+	return x
+}
+
+fn void main(){
+	// 1) 基本字面量与四则运算
+	var a = 1.5
+	var b = 2.25
+	check(a + b == 3.75, "1.5 + 2.25")
+	check(b - a == 0.75, "2.25 - 1.5")
+	check(a * b == 3.375, "1.5 * 2.25")
+	check(b / a == 1.5, "2.25 / 1.5")
+	check(-a == -1.5, "unary -")
+	check(0.5 + 0.25 + 0.125 == 0.875, "dyadic sum")
+	check(near(0.1 + 0.2, 0.3, 1e-6), "0.1 + 0.2 ~= 0.3")
+
+	// 2) 复合赋值
+	var c = 10.0
+	c += 2.5
+	check(c == 12.5, "+=")
+	c -= 0.5
+	check(c == 12.0, "-=")
+	c *= 0.25
+	check(c == 3.0, "*=")
+	c /= 4.0
+	check(c == 0.75, "/=")
+	c += 1
+	check(c == 1.75, "+= int")
+
+	// 3) 混合 int / float 运算与比较
+	check(1 + 0.5 == 1.5, "int + float")
+	check(0.5 + 1 == 1.5, "float + int")
+	check(3 * 0.5 == 1.5, "int * float")
+	check(7 / 2.0 == 3.5, "int / float")
+	check(2 == 2.0, "int == float")
+	check(2.0 == 2, "float == int")
+	check(1.5 < 2, "float < int")
+	check(2 > 1.5, "int > float")
+	check(2 <= 2.0, "int <= float")
+	check(2.5 != 2, "float != int")
+
+	// 4) 隐式 int -> float 提升：全局 / 局部 / 赋值 / 返回 / 参数 / 结构体 / 数组
+	check(GF_INT == 5.0, "global int->float")
+	check(GF_DEC == 2.5, "global float")
+	var loc: float = 7
+	check(loc == 7.0, "local int->float")
+	loc = 9
+	check(loc == 9.0, "assign int->float")
+	check(ret_promoted() == 42.0, "return int->float")
+	check(add_mul(3, 4.5, 2) == 15.5, "call arg int->float")
+
+	var v = Vec2.new()
+	v.x = 3
+	v.y = 4
+	check(v.x == 3.0 && v.y == 4.0, "struct field int->float")
+	check(near(vec_len(v), 5.0, 1e-5), "vec_len(3,4)==5")
+
+	var arr: float[:] = [1, 2.5, 3]
+	arr.push(4)
+	arr[0] = 10
+	check(arr.len() == 4, "float[:] len")
+	check(arr[0] == 10.0 && arr[1] == 2.5 && arr[2] == 3.0 && arr[3] == 4.0, "float[:] elems")
+
+	var arr2: float[:] = [6, 7]
+	check(arr2[0] == 6.0 && arr2[1] == 7.0, "float[:] all-int lit")
+
+	// 5) 显式转换与 sqrt
+	var iv = 123
+	check(iv.float() == 123.0, "int.float()")
+	var fv = 3.9
+	check(fv.int() == 3, "3.9.int() == 3")
+	var nf = -3.9
+	check(nf.int() == -3, "-3.9.int() == -3")
+	var s2 = 2.0
+	check(near(s2.sqrt(), newton_sqrt(2.0), 1e-5), "sqrt(2) vs newton")
+	check(near(s2.sqrt(), 1.4142135, 1e-5), "sqrt(2) value")
+
+	// 6) IEEE-754 特殊值：Inf / -Inf / NaN
+	var z = 0.0
+	var inf = 1.0 / z
+	var ninf = -1.0 / z
+	var nan = z / z
+	check(inf > 1e20, "inf > 1e20")
+	check(ninf < -1e20, "-inf < -1e20")
+	check(inf == inf, "inf == inf")
+	check(nan != nan, "nan != nan")
+	check(!(nan == nan), "!(nan == nan)")
+	check(!(nan < 0.0), "!(nan < 0)")
+	check(!(nan <= 0.0), "!(nan <= 0)")
+	check(!(nan > 0.0), "!(nan > 0)")
+	check(!(nan >= 0.0), "!(nan >= 0)")
+	check(inf.str() == "Inf", "inf.str()")
+	check(ninf.str() == "-Inf", "ninf.str()")
+	check(nan.str() == "NaN", "nan.str()")
+
+	// 7) float.str() / string.toFloat() / sb.pushFloat()
+	var f0 = 0.0
+	var f1 = 3.14159
+	var f2 = -42.5
+	var f3 = 1.5e-5
+	var f4 = 100.0
+	check(f0.str() == "0", "0.0.str() -> " + f0.str())
+	check(f1.str() == "3.14159", "3.14159.str() -> " + f1.str())
+	check(f2.str() == "-42.5", "-42.5.str() -> " + f2.str())
+	check(f4.str() == "100", "100.0.str() -> " + f4.str())
+	check(f3.str().sub(0, 4) == "1.5e", "1.5e-5.str() -> " + f3.str())
+	// 连续调用不能互相覆盖缓冲
+	var joined = f1.str() + "," + f2.str()
+	check(joined == "3.14159,-42.5", "ftoa thread/buffer safety: " + joined)
+
+	check(near("3.14159".toFloat(), 3.14159, 1e-5), "toFloat positive")
+	check(near("  -42.5".toFloat(), -42.5, 1e-5), "toFloat leading space & neg")
+	check(near("1.25e-3".toFloat(), 0.00125, 1e-6), "toFloat sci neg")
+	check(near("2.5E4".toFloat(), 25000.0, 1e-2), "toFloat sci pos")
+	check("0".toFloat() == 0.0, "toFloat zero")
+
+	var sb = os.sb()
+	sb.push("v=")
+	sb.pushFloat(2.5)
+	sb.push(",i=")
+	sb.pushInt(7)
+	check(sb.str() == "v=2.5,i=7", "sb.pushFloat/Int -> " + sb.str())
+
+	// 8) 数值级数：Nilakantha 级数求 pi
+	var pi = 3.0
+	var k = 1
+	var sign = 1.0
+	while k <= 50 {
+		var d = (2 * k).float()
+		pi = pi + sign * 4.0 / (d * (d + 1.0) * (d + 2.0))
+		sign = -sign
+		k = k + 1
+	}
+	check(near(pi, 3.1415926, 1e-5), "nilakantha pi=" + pi.str())
+
+	os.print("float_t: fails=" + FAILS.str() + "\n")
+	if FAILS != 0 { os.exit(1) }
+}

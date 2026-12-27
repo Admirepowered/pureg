@@ -25,20 +25,22 @@ main.pg                 ★ 编译器入口（驱动 + 前端 + 目标选择）
 src/core/pgc.pg         PureG 前端：词法/语法/类型检查与内置模块自动加载
 src/core/embed.pg       构建时自动生成的内置源码库（main.pg + src/**）
 src/core/emit.pg        Windows PE32/PE32+ 原生后端
-src/arch/asm.pg         x86/x64 指令编码器
+src/arch/asm.pg         x86/x64 与 SSE2 标量浮点指令编码器
+src/arch/flt.pg         跨三端 SSE2 浮点运行时片段（str_to_float / ftoa）
 src/arch/pe.pg          PE 文件布局与导入表
 src/arch/elf.pg         ELF64 打包器（含裸机 PVH 引导版）
 src/arch/pasm.pg        .pgs 文本汇编器
 src/plat/win/rt.pg      Windows 无 libc 运行时与网络原语（栈/TCB 线程安全）
 src/plat/win/rt_conc.pg Windows 线程、协程、原子、futex 运行时片段
+src/plat/win/rt_cert.pg Windows crypt32.dll 系统证书链校验片段
 src/plat/linux/lrt.pg   Linux syscall 运行时、TCP/UDP/poll（栈/TCB/分配器锁线程安全）
 src/plat/linux/lrt_conc.pg  Linux clone/futex/mmap 线程与协程运行时片段
 src/plat/linux/emit_linux.pg  Linux / none 原生代码生成
 src/plat/none/          裸机目标：boot-none.pgs + bootsrc.pg
-src/net/                 字节工具、SHA-256/384/512、HMAC/HKDF、AES-GCM、X25519、P-256、DNS、TLS 1.2/1.3（x86/x64/Linux 通用，密码学原语线程安全）
-src/conc/                并发标准库：co（有栈协程）、sync（线程/互斥/条件变量/信号量/Once/WG）、chan（通道）、sched（Go 风格协作式调度器）
+src/net/                 bytes、SHA-256/384/512、HMAC/HKDF、AES-GCM、X25519、P-256/ECDSA、RSA、X.509（系统根证书链校验）、DNS、TLS 1.2/1.3（三端通用，线程安全）
+src/conc/                并发标准库：co（有栈协程）、sync（线程/同步原语）、chan（通道）、sched（集成 poll netpoller 的协作式调度器）
 examples/                示例程序与模块
-tests/                    语言、后端、网络、密码学与并发自检（含 co / thread / sched）
+tests/                    语言、浮点、后端、网络、密码学、X.509 与并发/网络调度自检（含 float_t / x509_t / co / thread / sched / netpoll）
 tools/win/               Windows 构建脚本与开发工具
 tools/linux/             Linux/POSIX 构建脚本
 build.ps1                根目录薄入口，转发到 tools/win/build.ps1
@@ -168,9 +170,9 @@ Windows 后端按 AST 估算槽位并保留余量；Linux 后端为复杂网络/
 
 按风险从高到低排列。**新增已知问题时必须在此登记。**
 
-### TD-7 调度器协作式切换与阻塞网络 I/O（中风险）
+### TD-7 调度器协作式切换与阻塞网络 I/O（已补齐 netpoller）
 
-`conc.sched` 为协作式调度（仅在 `sched.yield` / `sched.sleep_ms` / `chan` / `wait_all` 处让出），无抢占；任务内执行阻塞式 socket 调用或 `sync.mutex_*` 会占用底层工作线程。网络 I/O 接入调度器（`poll` 集成）留作后续。
+`conc.sched` 为协作式调度（无抢占），网络 I/O 现已通过 `os.pollFd` 接入调度器 netpoller（`sched.wait_fd` / `wait_read` / `wait_write` / `recv` / `accept`，见 [0021](AGENT/0021-float-netpoll-x509.md)）。任务内直接调用同步 `sync.mutex_*` 或原生阻塞 `os.recv` 仍会占用工作线程，应优先使用 `chan` 与 `sched.*`。
 
 ### TD-8 Windows 协程栈固定提交（低风险）
 
@@ -228,10 +230,9 @@ Windows `WaitOnAddress(..., 4, ...)` 与 Linux `futex` 均只比较低 32 位，
 `HeapAlloc` 只借不还。编译器是短命批处理进程无所谓，但用户程序如果长时间
 运行 + 循环里分配字符串，会持续增长。**当前不做 GC，明确接受。**
 
-### TD-3 float 按整数截断（低风险）
+### TD-3 float 按整数截断（已修复）
 
-后端把 `float` 字面量直接截断成 `int`。目标场景（文档、网络交互）用不到
-浮点运算，但要做图形/统计就必须补定点或 x87。
+三端现已改为真 IEEE-754 SSE2 浮点（x64 / ELF64 64 位 `double`，x86 32 位 `float`，见 [0021](AGENT/0021-float-netpoll-x509.md)）。
 
 ### TD-4 trim/replaceAll/substr 返回堆内存（低风险）
 
@@ -325,3 +326,4 @@ Windows `WaitOnAddress(..., 4, ...)` 与 Linux `futex` 均只比较低 32 位，
 | [0013](AGENT/0013-native-network-crypto.md) | 本轮 | 三端原生目标、网络原语、SHA/HMAC/AES-GCM 基础与回归测试 |
 | [0019](AGENT/0019-x86-https-and-embed-src.md) | 本轮 | Windows x86 HTTPS 完善、构建时内置全部源码与内置模块免导入 |
 | [0020](AGENT/0020-concurrency.md) | 本轮 | 有栈协程、1:1 系统线程、同步原语、Channel、Go 风格调度器与三端线程安全整改 |
+| [0021](AGENT/0021-float-netpoll-x509.md) | 本轮 | 真 IEEE-754 SSE2 浮点、调度器 poll netpoller、Windows crypt32 / Linux 系统 CA 证书链与 RSA/ECDSA/TLS 签名校验 |

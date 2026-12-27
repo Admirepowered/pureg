@@ -17,6 +17,7 @@ import arch.asm
 import arch.pe
 import plat.win.rt
 import plat.win.rt_conc
+import plat.win.rt_cert
 import arch.codegen
 import arch.pasm
 import pgc
@@ -122,10 +123,24 @@ fn void fnt_bind(FnTable t, string mod, string name, int lbl){
 fn void gen_bin(Ctx c, FnTable ft, pgc.Node e){
 	var a = c.a
 	var op = e.sval
-	gen_expr(c, ft, pgc.kid(e, 0))
+	var lnode = pgc.kid(e, 0)
+	var rnode = pgc.kid(e, 1)
+	gen_expr(c, ft, lnode)
 	asm.push_r(a, asm.RAX)
-	gen_expr(c, ft, pgc.kid(e, 1))
-	if (op == "==" || op == "!=") && pgc.kid(e, 0).tname == "string" {
+	gen_expr(c, ft, rnode)
+	if (lnode.tname == "float" || rnode.tname == "float") && lnode.tname != "string" && rnode.tname != "string" {
+		asm.mov_rr(a, asm.RCX, asm.RAX)
+		asm.pop_r(a, asm.RAX)
+		if lnode.tname == "int" { asm.sse_int_to_float_r(a, asm.RAX) }
+		if rnode.tname == "int" { asm.sse_int_to_float_r(a, asm.RCX) }
+		if op == "+" || op == "-" || op == "*" || op == "/" {
+			asm.sse_arith_rax_rcx(a, op)
+		} else {
+			asm.sse_cmp_rax_rcx(a, op)
+		}
+		return
+	}
+	if (op == "==" || op == "!=") && lnode.tname == "string" {
 		// 字符串比较：逐字节比，返回 0/1
 		var l = asm.asm_label(a)
 		var eq = asm.asm_label(a)
@@ -198,6 +213,10 @@ fn void gen_un(Ctx c, FnTable ft, pgc.Node e){
 		asm.asm_bind(a, done)
 		return
 	}
+	if pgc.kid(e, 0).tname == "float" {
+		asm.sse_neg_rax(a)
+		return
+	}
 	asm.neg_r(a, asm.RAX)
 }
 
@@ -206,12 +225,16 @@ fn void gen_un(Ctx c, FnTable ft, pgc.Node e){
 //   与 SPEC / C 运行时不一致的地方留待单独决定，这里不动。）
 fn void gen_write_str(Ctx c, FnTable ft, pgc.Node arg){
 	var a = c.a
-	if arg.tname != "string" {
+	if arg.tname == "float" {
+		gen_expr(c, ft, arg)
+		rt.rt_emit_ftoa(a, c.img, c.rti)
+	} else if arg.tname != "string" {
 		gen_expr(c, ft, arg)
 		rt.rt_emit_print_int(a, c.img, c.rti)
 		return
+	} else {
+		gen_expr(c, ft, arg)
 	}
-	gen_expr(c, ft, arg)
 	asm.mov_rr(a, asm.RBX, asm.RAX)          // rbx = str
 	asm.mov_ri(a, asm.RCX, 0)                // rcx = len
 	var lbl_count = asm.asm_label(a)
@@ -380,6 +403,13 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				rt.rt_emit_print_int(a, c.img, c.rti)
 				return
 			}
+			if m == "printFloat" {
+				var farg = pgc.kid(e, 1)
+				gen_expr(c, ft, farg)
+				if farg.tname == "int" { asm.sse_int_to_float_r(a, asm.RAX) }
+				rt.rt_emit_print_float(a, c.img, c.rti)
+				return
+			}
 			if m == "write" {
 				// 此前没有这个分支：os.write 在原生后端里是静默空操作
 				gen_write_str(c, ft, pgc.kid(e, 1))
@@ -388,6 +418,10 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			if m == "print" {
 				var arg = pgc.kid(e, 1)
 				gen_expr(c, ft, arg)
+				if arg.tname == "float" {
+					rt.rt_emit_print_float(a, c.img, c.rti)
+					return
+				}
 				if arg.tname == "string" {
 					// 字符串是 NUL 结尾，先算长度再写
 					asm.mov_rr(a, asm.RBX, asm.RAX)      // rbx = str
@@ -414,6 +448,10 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			if m == "eprint" {
 				var arg2 = pgc.kid(e, 1)
 				gen_expr(c, ft, arg2)
+				if arg2.tname == "float" {
+					rt.rt_emit_print_float_err(a, c.img, c.rti)
+					return
+				}
 				if arg2.tname == "string" {
 					asm.mov_rr(a, asm.RBX, asm.RAX)
 					asm.mov_ri(a, asm.RCX, 0)
@@ -608,6 +646,48 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				rt.rt_emit_poll(a, c.img, c.rti)
 				return
 			}
+			if m == "pollFd" {
+				// pollFd(fd, events, timeout_ms) -> revents 掩码 / 0 超时 / < 0 出错
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 3))
+				asm.mov_rr(a, asm.RDX, asm.RAX)
+				asm.pop_r(a, asm.RDI)
+				asm.pop_r(a, asm.RCX)
+				rt.rt_emit_poll_fd(a, c.img, c.rti)
+				return
+			}
+			if m == "listen" {
+				rt.rt_emit_wsa_startup(a, c.img, c.rti)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				rt.rt_emit_listen(a, c.img, c.rti)
+				return
+			}
+			if m == "localPort" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				rt.rt_emit_local_port(a, c.img, c.rti)
+				return
+			}
+			if m == "accept" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				rt.rt_emit_accept(a, c.img, c.rti)
+				return
+			}
+			if m == "verifyCertChain" {
+				// verifyCertChain(host, chain_sb) -> 1 有效 / 0 无效
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.mov_rr(a, asm.RDX, asm.RAX)
+				asm.pop_r(a, asm.RCX)
+				rt_cert.rt_cert_emit_verify_chain(a, c.img)
+				return
+			}
 			if m == "rand" {
 				// rand() -> [0, 2^31) 的密码学安全随机整数
 				rt.rt_emit_rand(a, c.img, c.rti)
@@ -701,6 +781,28 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				rt.rt_emit_sb_push_str(a, c.img, c.rti)
 				return
 			}
+			if callee.sval == "pushInt" && argc == 1 {
+				gen_expr(c, ft, rcvb)
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				rt.rt_emit_itoa(a, c.img, c.rti)
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				asm.pop_r(a, asm.RAX)
+				rt.rt_emit_sb_push_str(a, c.img, c.rti)
+				return
+			}
+			if callee.sval == "pushFloat" && argc == 1 {
+				gen_expr(c, ft, rcvb)
+				asm.push_r(a, asm.RAX)
+				var sfa = pgc.kid(e, 1)
+				gen_expr(c, ft, sfa)
+				if sfa.tname == "int" { asm.sse_int_to_float_r(a, asm.RAX) }
+				rt.rt_emit_ftoa(a, c.img, c.rti)
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				asm.pop_r(a, asm.RAX)
+				rt.rt_emit_sb_push_str(a, c.img, c.rti)
+				return
+			}
 			if callee.sval == "len" && argc == 0 {
 				gen_expr(c, ft, rcvb)
 				asm.mov_rm32(a, asm.RAX, asm.RAX, ARR_LEN_OFF)
@@ -768,13 +870,15 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				return
 			}
 			if callee.sval == "sub" && argc == 2 {
-				// 约定：edi=src esi=start ecx=end
+				// 约定：edi=src esi=start ecx=end（压栈暂存，防子表达式调用破坏寄存器）
+				gen_expr(c, ft, rcv)
+				asm.push_r(a, asm.RAX)
 				gen_expr(c, ft, pgc.kid(e, 1))
-				asm.mov_rr(a, asm.RSI, asm.RAX)
+				asm.push_r(a, asm.RAX)
 				gen_expr(c, ft, pgc.kid(e, 2))
 				asm.mov_rr(a, asm.RCX, asm.RAX)
-				gen_expr(c, ft, rcv)
-				asm.mov_rr(a, asm.RDI, asm.RAX)
+				asm.pop_r(a, asm.RSI)
+				asm.pop_r(a, asm.RDI)
 				rt.rt_emit_substr(a, c.img, c.rti)
 				return
 			}
@@ -795,29 +899,33 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				return
 			}
 			if callee.sval == "replaceAll" && argc == 2 {
+				gen_expr(c, ft, rcv)
+				asm.push_r(a, asm.RAX)
 				gen_expr(c, ft, pgc.kid(e, 1))
-				asm.mov_rr(a, asm.RSI, asm.RAX)      // from
+				asm.push_r(a, asm.RAX)
 				gen_expr(c, ft, pgc.kid(e, 2))
 				asm.mov_rr(a, asm.RDX, asm.RAX)      // to
-				gen_expr(c, ft, rcv)
-				asm.mov_rr(a, asm.RDI, asm.RAX)      // src
+				asm.pop_r(a, asm.RSI)                // from
+				asm.pop_r(a, asm.RDI)                // src
 				rt.rt_emit_replace_all(a, c.img, c.rti)
 				return
 			}
 			if callee.sval == "indexOf" && argc == 1 {
 				// 约定：edi = haystack, esi = needle
 				gen_expr(c, ft, rcv)
-				asm.mov_rr(a, asm.RDI, asm.RAX)
+				asm.push_r(a, asm.RAX)
 				gen_expr(c, ft, pgc.kid(e, 1))
 				asm.mov_rr(a, asm.RSI, asm.RAX)
+				asm.pop_r(a, asm.RDI)
 				rt.rt_emit_index_of(a, c.img, c.rti)
 				return
 			}
 			if callee.sval == "contains" && argc == 1 {
 				gen_expr(c, ft, rcv)
-				asm.mov_rr(a, asm.RDI, asm.RAX)
+				asm.push_r(a, asm.RAX)
 				gen_expr(c, ft, pgc.kid(e, 1))
 				asm.mov_rr(a, asm.RSI, asm.RAX)
+				asm.pop_r(a, asm.RDI)
 				rt.rt_emit_index_of(a, c.img, c.rti)
 				// >= 0 即包含
 				var no = asm.asm_label(a)
@@ -857,7 +965,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			if callee.sval == "toFloat" && argc == 0 {
 				gen_expr(c, ft, rcv)
 				asm.mov_rr(a, asm.RDI, asm.RAX)
-				rt.rt_emit_str_to_int(a, c.img, c.rti)
+				rt.rt_emit_str_to_float(a)
 				return
 			}
 			if callee.sval == "eq" && argc == 1 {
@@ -876,6 +984,30 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				rt.rt_emit_itoa(a, c.img, c.rti)
 				return
 			}
+			if callee.sval == "float" && argc == 0 {
+				gen_expr(c, ft, rcv)
+				asm.sse_int_to_float_r(a, asm.RAX)
+				return
+			}
+		}
+		if rcv.tname == "float" {
+			if callee.sval == "str" && argc == 0 {
+				gen_expr(c, ft, rcv)
+				rt.rt_emit_ftoa(a, c.img, c.rti)
+				return
+			}
+			if callee.sval == "int" && argc == 0 {
+				gen_expr(c, ft, rcv)
+				asm.sse_float_to_int_r(a, asm.RAX)
+				return
+			}
+			if callee.sval == "sqrt" && argc == 0 {
+				gen_expr(c, ft, rcv)
+				asm.sse_mov_xmm_gpr(a, 0, asm.RAX)
+				asm.sse_sqrt(a, 0, 0)
+				asm.sse_mov_gpr_xmm(a, asm.RAX, 0)
+				return
+			}
 		}
 	}
 
@@ -892,7 +1024,11 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				asm.mov_rm(a, asm.RAX, asm.RAX, 0)       // 解引用取 items
 			}
 			asm.push_r(a, asm.RAX)                       // 栈: [arr]
-			gen_expr(c, ft, pgc.kid(e, 1))               // eax = 值
+			var pv_node = pgc.kid(e, 1)
+			gen_expr(c, ft, pv_node)                     // eax = 值
+			if recv.tname == "float[:]" && pv_node.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 			asm.push_r(a, asm.RAX)                       // 栈: [val][arr]
 			// 从栈上取 arr 放回 eax（x64 的栈槽是 8 字节）
 			asm.mov_rr(a, asm.RAX, asm.RSP)
@@ -972,7 +1108,10 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 		mod = pgc.kid(callee, 0).sval
 	}
 	var lbl = fnt_label(ft, mod, name)
-	if lbl < 0 { lbl = fnt_label(ft, c.cur_mod_of, name) }
+	if lbl < 0 {
+		mod = c.cur_mod_of
+		lbl = fnt_label(ft, mod, name)
+	}
 	if lbl < 0 {
 		// 找不到：当 0
 		asm.mov_ri(a, asm.RAX, 0)
@@ -988,7 +1127,11 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 		// 压栈天然支持重入，代价只是几条 push/pop。
 		var i64 = 1
 		while i64 <= argc {
-			gen_expr(c, ft, pgc.kid(e, i64))
+			var a64 = pgc.kid(e, i64)
+			gen_expr(c, ft, a64)
+			if pgc.fn_param_type(mod, name, i64 - 1) == "float" && a64.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 			asm.push_r(a, asm.RAX)
 			i64 = i64 + 1
 		}
@@ -1022,7 +1165,11 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 	// x86 cdecl：参数从右往左压，即先压最后一个
 	var i = argc
 	while i >= 1 {
-		gen_expr(c, ft, pgc.kid(e, i))
+		var a32 = pgc.kid(e, i)
+		gen_expr(c, ft, a32)
+		if pgc.fn_param_type(mod, name, i - 1) == "float" && a32.tname == "int" {
+			asm.sse_int_to_float_r(a, asm.RAX)
+		}
 		asm.push_r(a, asm.RAX)
 		i = i - 1
 	}
@@ -1040,10 +1187,12 @@ fn void gen_expr(Ctx c, FnTable ft, pgc.Node e){
 		return
 	}
 	if e.kind == pgc.N_FLOAT {
-		// float 目前按 32 位定点（value * 1000）处理太复杂；
-		// 后端子集里 float 只用于字形尺寸/缩放这类常量，
-		// 先按截断成整数，语义与 int 一致。
-		asm.mov_ri(a, asm.RAX, e.fval)
+		// 精确十进制 -> IEEE-754 位模式（x64 64 位 double / x86 32 位 float）
+		if is64b() {
+			asm.mov_imm64(a, asm.RAX, pgc.flit_hi64(e.sval), pgc.flit_lo64(e.sval))
+		} else {
+			asm.mov_ri(a, asm.RAX, pgc.flit_bits32(e.sval))
+		}
 		return
 	}
 	if e.kind == pgc.N_BOOL {
@@ -1277,7 +1426,11 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 	if s.kind == pgc.N_LET {
 		var off = codegen.slot_add(c.cur, s.sval, s.tname)
 		if pgc.nkids(s) > 0 {
-			gen_expr(c, ft, pgc.kid(s, 0))
+			var initn = pgc.kid(s, 0)
+			gen_expr(c, ft, initn)
+			if s.tname == "float" && initn.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 		} else {
 			asm.mov_ri(a, asm.RAX, 0)
 		}
@@ -1286,8 +1439,12 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 	}
 	if s.kind == pgc.N_ASSIGN {
 		var lhs = pgc.kid(s, 0)
+		var rhs = pgc.kid(s, 1)
 		if lhs.kind == pgc.N_IDENT {
-			gen_expr(c, ft, pgc.kid(s, 1))
+			gen_expr(c, ft, rhs)
+			if lhs.tname == "float" && rhs.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 			var off = codegen.slot_find(c.cur, lhs.sval)
 			if off != 0x7FFFFFFF {
 				asm.mov_mr(a, asm.RBP, off, asm.RAX)
@@ -1301,13 +1458,19 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 		}
 		if lhs.kind == pgc.N_FIELDACC && lhs.csym.len() > 0 {
 			// mod.GLOBAL 赋值
-			gen_expr(c, ft, pgc.kid(s, 1))
+			gen_expr(c, ft, rhs)
+			if lhs.tname == "float" && rhs.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 			asm.mov_ea_r(a, global_addr(c, lhs.csym), asm.RAX)
 			return
 		}
 		if lhs.kind == pgc.N_FIELDACC {
 			// 先算右值存栈，再算基址，最后写 [base+off]
-			gen_expr(c, ft, pgc.kid(s, 1))
+			gen_expr(c, ft, rhs)
+			if lhs.tname == "float" && rhs.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 			asm.push_r(a, asm.RAX)
 			gen_expr(c, ft, pgc.kid(lhs, 0))
 			var foff = field_offset_asm(a, pgc.kid(lhs, 0).tname, lhs.sval)
@@ -1323,7 +1486,10 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 			return
 		}
 		if lhs.kind == pgc.N_INDEX {
-			gen_expr(c, ft, pgc.kid(s, 1))
+			gen_expr(c, ft, rhs)
+			if lhs.tname == "float" && rhs.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 			asm.push_r(a, asm.RAX)
 			gen_expr(c, ft, pgc.kid(lhs, 0))
 			asm.push_r(a, asm.RAX)
@@ -1393,7 +1559,11 @@ fn void gen_stmt(Ctx c, FnTable ft, pgc.Node s){
 	}
 	if s.kind == pgc.N_RET {
 		if pgc.nkids(s) > 0 {
-			gen_expr(c, ft, pgc.kid(s, 0))
+			var re = pgc.kid(s, 0)
+			gen_expr(c, ft, re)
+			if c.cur.ret_ty == "float" && re.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 		}
 		asm.mov_rr(a, asm.RSP, asm.RBP)
 		asm.pop_r(a, asm.RBP)
@@ -1608,6 +1778,7 @@ fn int build_target(string entry, string out_path, int mode){
 	var c = ctx_new(a, img, rti)
 	// 线程 / 协程运行时需要的导入，以及线程入口桩的标签
 	rt_conc.rt_conc_imports(a, img)
+	rt_cert.rt_cert_imports(img)
 
 	// ---- 1) 先给所有函数分配标签 ----
 	// 必须早于代码生成：入口桩要 call main，属于前向引用。
@@ -1734,7 +1905,11 @@ fn int build_target(string entry, string out_path, int mode){
 				// 这里按全局量所在的模块来解析它引用的其它全局量。
 				c.cur_mod_of = mg2.name
 				c.cur = codegen.fctx_new(a)
-				gen_expr(c, ft, pgc.kid(dg2, 0))
+				var ginit = pgc.kid(dg2, 0)
+				gen_expr(c, ft, ginit)
+				if dg2.tname == "float" && ginit.tname == "int" {
+					asm.sse_int_to_float_r(a, asm.RAX)
+				}
 				asm.mov_ea_r(a, global_addr(c, pgc.node_csym_of(mg2.name, dg2.sval)), asm.RAX)
 			}
 			ig2 = ig2 + 1
@@ -1862,7 +2037,11 @@ fn void gen_arrlit(Ctx c, FnTable ft, pgc.Node e){
 	var i = 0
 	while i < pgc.nkids(e) {
 		asm.push_r(a, asm.RAX)
-		gen_expr(c, ft, pgc.kid(e, i))
+		var eln = pgc.kid(e, i)
+		gen_expr(c, ft, eln)
+		if e.tname == "float[:]" && eln.tname == "int" {
+			asm.sse_int_to_float_r(a, asm.RAX)
+		}
 		asm.mov_rr(a, asm.RCX, asm.RAX)
 		asm.pop_r(a, asm.RAX)
 		gen_arr_push_reg(c, asm.RCX)

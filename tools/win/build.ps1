@@ -4,7 +4,7 @@
 # 引导编译器来源（按顺序）：
 #   1. -Boot <路径> 指定
 #   2. 仓库里已有的 build/pg-x64.exe
-#   3. 从 GitHub Release 下载（-ReleaseTag，默认 v0.1.8）
+#   3. 从 GitHub Release 下载（-ReleaseTag，默认 v0.2.0）
 # 之后反复自举直到连续两代哈希相同（fixpoint），产物：
 #   build/pg-x64.exe  build/pg-x86.exe  build/pg.exe（= x64 副本）
 #
@@ -29,7 +29,7 @@ $Build = Join-Path $Root 'build'
 if ($Clean -and (Test-Path $Build)) { Remove-Item -Recurse -Force $Build }
 New-Item -ItemType Directory -Path $Build -Force | Out-Null
 
-$tag  = if ($ReleaseTag) { $ReleaseTag } elseif ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v0.1.8' }
+$tag  = if ($ReleaseTag) { $ReleaseTag } elseif ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v0.2.0' }
 $repo = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'Admirepowered/pureg' }
 
 # ---------------------------------------------------------------------
@@ -109,7 +109,7 @@ if ($Test) {
     New-Item -ItemType Directory -Path (Join-Path $Build 'rt') -Force | Out-Null
     foreach ($arch in @('x64', 'x86')) {
         $cc = Join-Path $Build "pg-$arch.exe"
-        foreach ($t in @('lpi', 'asm_t', 'i64', 'net_hash', 'net_aes', 'sb', 'x25519_t', 'hkdf_t', 'p256_t', 'p256e', 'co', 'thread', 'sched')) {
+        foreach ($t in @('lpi', 'asm_t', 'i64', 'float_t', 'net_hash', 'net_aes', 'sb', 'x25519_t', 'hkdf_t', 'p256_t', 'p256e', 'x509_t', 'co', 'thread', 'sched', 'netpoll')) {
             if ($arch -eq 'x86' -and $t -eq 'i64') { continue }
             $out = Join-Path $Build "rt\$t-$arch.exe"
             Remove-Item $out -Force -ErrorAction SilentlyContinue
@@ -149,7 +149,9 @@ fn void main(){
 	var out: int[:] = [0]
 	var got = chan.recv(ch, out)
 	sched.wait_all()
-	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && bc.len() == 2 && cr == 15 && got == 1 && out[0] == 42 {
+	var fv = (1.5 + 2.5) * 2.0
+	var host_ok = x509.match_pattern("*.pureg.test", "api.pureg.test")
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && bc.len() == 2 && cr == 15 && got == 1 && out[0] == 42 && fv == 8.0 && host_ok {
 		os.print("EMBED_OK\n")
 		return
 	}

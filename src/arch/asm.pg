@@ -1101,6 +1101,178 @@ fn void sar_rr(Asm a, int dst, int cnt){
 	b8(a, 0xD3)
 	b8(a, 0xF8 + (dst & 7))
 }
+
+// ==================================================================
+// SSE2 标量浮点编码：
+//   x64（mode==64）：IEEE-754 64 位双精度（*sd / movq / cvt*sd*）
+//   x86（mode==32）：IEEE-754 32 位单精度（*ss / movd / cvt*ss*）
+// 浮点值统一按位存放在通用寄存器 / 栈槽 / 数组元素里（x64 8B / x86 4B），
+// 运算时移入 xmm0 / xmm1，算完移回 rax，因此不影响调用约定与协程切换。
+// ==================================================================
+
+// movq xmm, r64 (x64) / movd xmm, r32 (x86)
+fn void sse_mov_xmm_gpr(Asm a, int xmm, int gpr){
+	b8(a, 0x66)
+	if is64(a) { rex(a, 1, xmm, gpr) }
+	b8(a, 0x0F)
+	b8(a, 0x6E)
+	b8(a, 0xC0 + ((xmm & 7) << 3) + (gpr & 7))
+}
+
+// movq r64, xmm (x64) / movd r32, xmm (x86)
+fn void sse_mov_gpr_xmm(Asm a, int gpr, int xmm){
+	b8(a, 0x66)
+	if is64(a) { rex(a, 1, xmm, gpr) }
+	b8(a, 0x0F)
+	b8(a, 0x7E)
+	b8(a, 0xC0 + ((xmm & 7) << 3) + (gpr & 7))
+}
+
+// op: 0x58 add / 0x5C sub / 0x59 mul / 0x5E div / 0x51 sqrt
+fn void sse_bin(Asm a, int op, int dst, int src){
+	if is64(a) {
+		b8(a, 0xF2)
+		rex(a, 0, dst, src)
+	} else {
+		b8(a, 0xF3)
+	}
+	b8(a, 0x0F)
+	b8(a, op)
+	b8(a, 0xC0 + ((dst & 7) << 3) + (src & 7))
+}
+
+fn void sse_add(Asm a, int dst, int src){ sse_bin(a, 0x58, dst, src) }
+fn void sse_sub(Asm a, int dst, int src){ sse_bin(a, 0x5C, dst, src) }
+fn void sse_mul(Asm a, int dst, int src){ sse_bin(a, 0x59, dst, src) }
+fn void sse_div(Asm a, int dst, int src){ sse_bin(a, 0x5E, dst, src) }
+fn void sse_sqrt(Asm a, int dst, int src){ sse_bin(a, 0x51, dst, src) }
+
+// ucomisd (x64) / ucomiss (x86)：设置 ZF/PF/CF（NaN 时三者全 1）
+fn void sse_ucomi(Asm a, int lhs, int rhs){
+	if is64(a) {
+		b8(a, 0x66)
+		rex(a, 0, lhs, rhs)
+	}
+	b8(a, 0x0F)
+	b8(a, 0x2E)
+	b8(a, 0xC0 + ((lhs & 7) << 3) + (rhs & 7))
+}
+
+// cvtsi2sd xmm, r64 (x64) / cvtsi2ss xmm, r32 (x86)
+fn void sse_cvtsi2f(Asm a, int xmm, int gpr){
+	if is64(a) {
+		b8(a, 0xF2)
+		rex(a, 1, xmm, gpr)
+	} else {
+		b8(a, 0xF3)
+	}
+	b8(a, 0x0F)
+	b8(a, 0x2A)
+	b8(a, 0xC0 + ((xmm & 7) << 3) + (gpr & 7))
+}
+
+// cvttsd2si r64, xmm (x64) / cvttss2si r32, xmm (x86)：向零截断
+fn void sse_cvttf2si(Asm a, int gpr, int xmm){
+	if is64(a) {
+		b8(a, 0xF2)
+		rex(a, 1, gpr, xmm)
+	} else {
+		b8(a, 0xF3)
+	}
+	b8(a, 0x0F)
+	b8(a, 0x2C)
+	b8(a, 0xC0 + ((gpr & 7) << 3) + (xmm & 7))
+}
+
+// 就地把通用寄存器里的整数转成 IEEE-754 浮点位模式（借用 xmm0）
+fn void sse_int_to_float_r(Asm a, int reg){
+	sse_cvtsi2f(a, 0, reg)
+	sse_mov_gpr_xmm(a, reg, 0)
+}
+
+// 就地把通用寄存器里的浮点位模式向零截断为整数（借用 xmm0）
+fn void sse_float_to_int_r(Asm a, int reg){
+	sse_mov_xmm_gpr(a, 0, reg)
+	sse_cvttf2si(a, reg, 0)
+}
+
+// 浮点取负：直接翻转最高符号位（借用 rcx）
+fn void sse_neg_rax(Asm a){
+	if is64(a) {
+		mov_imm64(a, RCX, 0x80000000, 0)
+	} else {
+		mov_ri(a, RCX, 0x80000000)
+	}
+	xor_rr(a, RAX, RCX)
+}
+
+// 浮点算术：rax = op(rax, rcx)
+fn void sse_arith_rax_rcx(Asm a, string op){
+	sse_mov_xmm_gpr(a, 0, RAX)
+	sse_mov_xmm_gpr(a, 1, RCX)
+	if op == "+" { sse_add(a, 0, 1) }
+	else if op == "-" { sse_sub(a, 0, 1) }
+	else if op == "*" { sse_mul(a, 0, 1) }
+	else if op == "/" { sse_div(a, 0, 1) }
+	sse_mov_gpr_xmm(a, RAX, 0)
+}
+
+// 浮点比较：rax = (rax op rcx) ? 1 : 0（严格遵循 IEEE-754 NaN 语义）
+fn void sse_cmp_rax_rcx(Asm a, string op){
+	sse_mov_xmm_gpr(a, 0, RAX)
+	sse_mov_xmm_gpr(a, 1, RCX)
+	if op == "<" {
+		sse_ucomi(a, 1, 0)
+		b8(a, 0x0F) b8(a, 0x97) b8(a, 0xC0)   // seta al
+		b8(a, 0x0F) b8(a, 0xB6) b8(a, 0xC0)   // movzx eax, al
+		return
+	}
+	if op == "<=" {
+		sse_ucomi(a, 1, 0)
+		b8(a, 0x0F) b8(a, 0x93) b8(a, 0xC0)   // setae al
+		b8(a, 0x0F) b8(a, 0xB6) b8(a, 0xC0)
+		return
+	}
+	if op == ">" {
+		sse_ucomi(a, 0, 1)
+		b8(a, 0x0F) b8(a, 0x97) b8(a, 0xC0)   // seta al
+		b8(a, 0x0F) b8(a, 0xB6) b8(a, 0xC0)
+		return
+	}
+	if op == ">=" {
+		sse_ucomi(a, 0, 1)
+		b8(a, 0x0F) b8(a, 0x93) b8(a, 0xC0)   // setae al
+		b8(a, 0x0F) b8(a, 0xB6) b8(a, 0xC0)
+		return
+	}
+	if op == "==" {
+		// ZF=1 && PF=0（NaN 时 PF=1，返回 0）
+		sse_ucomi(a, 0, 1)
+		b8(a, 0x0F) b8(a, 0x94) b8(a, 0xC0)   // sete al
+		b8(a, 0x0F) b8(a, 0x9B) b8(a, 0xC1)   // setnp cl
+		b8(a, 0x20) b8(a, 0xC8)               // and al, cl
+		b8(a, 0x0F) b8(a, 0xB6) b8(a, 0xC0)   // movzx eax, al
+		return
+	}
+	if op == "!=" {
+		// ZF=0 || PF=1（NaN 时 PF=1，返回 1）
+		sse_ucomi(a, 0, 1)
+		b8(a, 0x0F) b8(a, 0x95) b8(a, 0xC0)   // setne al
+		b8(a, 0x0F) b8(a, 0x9A) b8(a, 0xC1)   // setp cl
+		b8(a, 0x08) b8(a, 0xC8)               // or al, cl
+		b8(a, 0x0F) b8(a, 0xB6) b8(a, 0xC0)   // movzx eax, al
+		return
+	}
+}
+
+// 装载 IEEE-754 浮点常量到 rax：64 位模式装 (hi, lo)，32 位模式装 bits32
+fn void sse_mov_fconst(Asm a, int reg, int hi64, int lo64, int bits32){
+	if is64(a) {
+		mov_imm64(a, reg, hi64, lo64)
+	} else {
+		mov_ri(a, reg, bits32)
+	}
+}
 // 容器结构体的显式构造。
 // C 后端产出的编译器里 Type.new() 只分配内存，
 // 数组字段留 0，必须手动初始化。

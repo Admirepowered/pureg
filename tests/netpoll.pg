@@ -1,0 +1,185 @@
+// tests/netpoll.pg — 调度器网络 I/O（poll netpoller）协作式多路复用测试
+//
+// 刻意设 sched.set_workers(1)（仅 1 个工作线程）：
+//   3 个服务端任务同时阻塞在空闲 TCP 连接的 sched.recv 上，
+//   同一单核 worker 仍可立刻调度计算 / channel 任务并按数据到达顺序唤醒各连接。
+
+import conc.sched
+import conc.chan
+import conc.sync
+
+var FAILS: int = 0
+var PORT: int = 0
+var LFD: int = -1
+var ORDER: int[:] = []
+var ORD_LOCK: int[:] = [0]
+var SFD: int[:] = [0, 0, 0]
+var ACCEPTED: int[:] = [0]
+var COMPUTE_DONE: int[:] = [0]
+var ECHO_OK: int[:] = [0]
+var ECHO_LOCK: int[:] = [0]
+
+fn void check(bool ok, string msg){
+	if !ok {
+		os.print("FAIL: " + msg + "\n")
+		FAILS = FAILS + 1
+	}
+}
+
+fn int ip_loopback(){
+	// 127.0.0.1 网络字节序 = 0x0100007F
+	return 0x0100007F
+}
+
+fn void record_order(int id){
+	var p = os.addr(ORD_LOCK, 0)
+	sync.lock_at(p)
+	ORDER.push(id)
+	sync.unlock_at(p)
+}
+
+fn void srv_reader(int idx){
+	var fd = SFD[idx]
+	var n = sched.recv(fd, 5000)
+	if n > 0 {
+		var msg = os.recvbuf()
+		// 从消息 "msg-<id>" 取客户端编号，避免依赖 accept 顺序
+		if msg.len() >= 5 {
+			record_order(msg.at(4) - 48)
+		}
+		os.send(fd, "ECHO:" + msg)
+	}
+	os.close(fd)
+}
+
+fn void accept_loop(int count){
+	var i = 0
+	while i < count {
+		var cfd = sched.accept(LFD, 5000)
+		if cfd >= 0 {
+			SFD[i] = cfd
+			os.atomicAdd(os.addr(ACCEPTED, 0), 1)
+			sched.go(srv_reader, i)
+		}
+		i = i + 1
+	}
+}
+
+fn void compute_task(int arg){
+	// 3 个连接都还在等待数据时，单 worker 必须能跑完纯计算 + yield 任务
+	var sum = 0
+	var i = 1
+	while i <= 100 {
+		sum = sum + i
+		if i % 25 == 0 { sched.yield() }
+		i = i + 1
+	}
+	if sum == 5050 {
+		os.store(os.addr(COMPUTE_DONE, 0), 1)
+	}
+}
+
+fn void client_task(int arg){
+	var id = arg
+	var fd = os.socket()
+	if fd < 0 { return }
+	if os.connectIP(fd, ip_loopback(), PORT) != 0 {
+		os.close(fd)
+		return
+	}
+	// 确认写就绪（快速路径或 netpoller）
+	var wr = sched.wait_write(fd, 2000)
+	if (wr & sched.POLL_WRITE) == 0 {
+		os.close(fd)
+		return
+	}
+	// 等全部 3 个服务端 reader 挂起且计算任务跑完后，按 3 -> 1 -> 2 顺序发送
+	while os.load(os.addr(COMPUTE_DONE, 0)) == 0 {
+		sched.sleep_ms(10)
+	}
+	if id == 3 {
+		sched.sleep_ms(20)
+	} else if id == 1 {
+		sched.sleep_ms(70)
+	} else {
+		sched.sleep_ms(120)
+	}
+	var want = "msg-" + id.str()
+	os.send(fd, want)
+	var n = sched.recv(fd, 5000)
+	if n > 0 {
+		var got = os.recvbuf()
+		if got == "ECHO:" + want {
+			var p = os.addr(ECHO_LOCK, 0)
+			sync.lock_at(p)
+			ECHO_OK[0] = ECHO_OK[0] + 1
+			sync.unlock_at(p)
+		}
+	}
+	os.close(fd)
+}
+
+var TIMEOUT_RV: int[:] = [-99]
+var TIMEOUT_ELAPSED: int[:] = [0]
+
+fn void timeout_task(int fd){
+	var t0 = os.nowMs()
+	var rv = sched.recv(fd, 60)
+	var dt = os.nowMs() - t0
+	os.store(os.addr(TIMEOUT_RV, 0), rv)
+	os.store(os.addr(TIMEOUT_ELAPSED, 0), dt)
+}
+
+fn void main(){
+	// 单 worker：彻底验证挂起在网络 I/O 上的任务不会阻塞工作线程
+	sched.set_workers(1)
+
+	LFD = os.listen(0)
+	check(LFD >= 0, "os.listen(0)")
+	PORT = os.localPort(LFD)
+	check(PORT > 0 && PORT < 65536, "os.localPort=" + PORT.str())
+
+	// 1) 启动 accept 任务与 3 个并发客户端
+	sched.go(accept_loop, 3)
+	sched.go(client_task, 1)
+	sched.go(client_task, 2)
+	sched.go(client_task, 3)
+
+	// 等待 3 条连接都建立并挂起读等待
+	var wait0 = os.nowMs()
+	while os.load(os.addr(ACCEPTED, 0)) < 3 && os.nowMs() - wait0 < 3000 {
+		os.sleepMs(5)
+	}
+	check(os.load(os.addr(ACCEPTED, 0)) == 3, "all 3 accepted")
+	// 给 reader 协程一点时间进入 netpoll 挂起状态，再投递计算任务
+	os.sleepMs(20)
+	check(sched.netpoll_pending() >= 3, "netpoll_pending >= 3, got=" + sched.netpoll_pending().str())
+
+	sched.go(compute_task, 0)
+	sched.wait_all()
+
+	check(os.load(os.addr(COMPUTE_DONE, 0)) == 1, "compute task ran while sockets parked on 1 worker")
+	check(ECHO_OK[0] == 3, "3 concurrent echoes ok, got=" + ECHO_OK[0].str())
+	check(ORDER.len() == 3, "order len == 3")
+	if ORDER.len() == 3 {
+		check(ORDER[0] == 3 && ORDER[1] == 1 && ORDER[2] == 2,
+			"wake order 3,1,2 got=" + ORDER[0].str() + "," + ORDER[1].str() + "," + ORDER[2].str())
+	}
+
+	// 2) 超时测试：空闲连接上 sched.recv(fd, 60) 应返回 -2（超时）
+	var cfd = os.socket()
+	check(os.connectIP(cfd, ip_loopback(), PORT) == 0, "connect for timeout test")
+	var sfd = os.accept(LFD)
+	check(sfd >= 0, "accept for timeout test")
+	sched.go(timeout_task, sfd)
+	sched.wait_all()
+	check(os.load(os.addr(TIMEOUT_RV, 0)) == -2, "timeout returns -2, got=" + os.load(os.addr(TIMEOUT_RV, 0)).str())
+	check(os.load(os.addr(TIMEOUT_ELAPSED, 0)) >= 35, "timeout elapsed >= 35ms, got=" + os.load(os.addr(TIMEOUT_ELAPSED, 0)).str())
+
+	os.close(cfd)
+	os.close(sfd)
+	os.close(LFD)
+
+	os.print("netpoll: fails=" + FAILS.str() + "\n")
+	if FAILS != 0 { os.exit(1) }
+}

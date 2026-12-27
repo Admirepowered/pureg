@@ -403,8 +403,9 @@ fn void lex(string src){
 			}
 			var w = src.sub(a, i)
 			if isf {
+				// 浮点字面量以原始文本为准由后端纯整数转 IEEE-754（见 flit_*），
+				// 不依赖宿主编译器的浮点精度或旧版引导编译器的 toFloat。
 				tok_push(TOK_FLOAT, w, line)
-				toks.items[ntoks - 1].fval = w.toFloat()
 			} else {
 				tok_push(TOK_INT, w, line)
 				toks.items[ntoks - 1].ival = w.toInt()
@@ -584,6 +585,332 @@ fn int lit_hi(string s){
 }
 
 // ==================================================================
+// 纯整数精确十进制 -> IEEE-754 浮点位模式转换
+//
+// 采用 15 位 limb 大整数（BASE = 32768），乘法/加减全过程不超过 32 位有符号整数，
+// 因此 x86-32 / x64 / Linux 三端宿主编译出的浮点常量逐比特完全一致，
+// 且严格遵循 IEEE-754 round-to-nearest-ties-to-even。
+// ==================================================================
+
+fn void fbn_norm(int[:] a){
+	while a.len() > 1 {
+		if a[a.len() - 1] != 0 { break }
+		a.truncate(a.len() - 1)
+	}
+	if a.len() == 0 { a.push(0) }
+}
+
+fn void fbn_mul(int[:] a, int m){
+	var carry = 0
+	var i = 0
+	while i < a.len() {
+		var v = a[i] * m + carry
+		a[i] = v & 32767
+		carry = v >>> 15
+		i = i + 1
+	}
+	while carry > 0 {
+		a.push(carry & 32767)
+		carry = carry >>> 15
+	}
+	fbn_norm(a)
+}
+
+fn void fbn_add_small(int[:] a, int d){
+	var c = d
+	var i = 0
+	while c > 0 {
+		if i >= a.len() { a.push(0) }
+		var v = a[i] + c
+		a[i] = v & 32767
+		c = v >>> 15
+		i = i + 1
+	}
+}
+
+fn int fbn_cmp(int[:] a, int[:] b){
+	if a.len() != b.len() {
+		if a.len() > b.len() { return 1 }
+		return -1
+	}
+	var i = a.len() - 1
+	while i >= 0 {
+		if a[i] != b[i] {
+			if a[i] > b[i] { return 1 }
+			return -1
+		}
+		i = i - 1
+	}
+	return 0
+}
+
+fn void fbn_sub(int[:] a, int[:] b){
+	var borrow = 0
+	var i = 0
+	while i < a.len() {
+		var bi = 0
+		if i < b.len() { bi = b[i] }
+		var v = a[i] - bi - borrow
+		if v < 0 {
+			v = v + 32768
+			borrow = 1
+		} else {
+			borrow = 0
+		}
+		a[i] = v
+		i = i + 1
+	}
+	fbn_norm(a)
+}
+
+fn void fbn_shl(int[:] a, int bits){
+	var words = bits / 15
+	var rem = bits % 15
+	if rem > 0 { fbn_mul(a, 1 << rem) }
+	if words > 0 {
+		var oldn = a.len()
+		var k = 0
+		while k < words { a.push(0)  k = k + 1 }
+		var i = oldn - 1
+		while i >= 0 {
+			a[i + words] = a[i]
+			i = i - 1
+		}
+		k = 0
+		while k < words { a[k] = 0  k = k + 1 }
+	}
+	fbn_norm(a)
+}
+
+fn int fbn_bitlen(int[:] a){
+	fbn_norm(a)
+	if a.len() == 1 && a[0] == 0 { return 0 }
+	var top = a[a.len() - 1]
+	var b = 0
+	while top > 0 {
+		top = top >>> 1
+		b = b + 1
+	}
+	return (a.len() - 1) * 15 + b
+}
+
+// 返回 [hi64, lo64]（is64=true）或 [bits32, 0]（is64=false）
+fn int[:] flit_parse(string s, bool is64){
+	var res: int[:] = [0, 0]
+	var P = 24
+	var BIAS = 127
+	var MAXE = 255
+	if is64 {
+		P = 53
+		BIAS = 1023
+		MAXE = 2047
+	}
+	var i = 0
+	var n = s.len()
+	var neg = 0
+	if i < n && s.at(i) == 45 { neg = 1  i = i + 1 }
+	else if i < n && s.at(i) == 43 { i = i + 1 }
+	var digits: int[:] = []
+	var seen_dot = false
+	var exp10 = 0
+	while i < n {
+		var c = s.at(i)
+		if c >= 48 && c <= 57 {
+			digits.push(c - 48)
+			if seen_dot { exp10 = exp10 - 1 }
+			i = i + 1
+		} else if c == 46 && !seen_dot {
+			seen_dot = true
+			i = i + 1
+		} else {
+			break
+		}
+	}
+	if i < n && (s.at(i) == 101 || s.at(i) == 69) {
+		i = i + 1
+		var esign = 1
+		if i < n && s.at(i) == 45 { esign = -1  i = i + 1 }
+		else if i < n && s.at(i) == 43 { i = i + 1 }
+		var ev = 0
+		while i < n {
+			var ce = s.at(i)
+			if ce < 48 || ce > 57 { break }
+			if ev < 10000 { ev = ev * 10 + (ce - 48) }
+			i = i + 1
+		}
+		exp10 = exp10 + esign * ev
+	}
+	var l = 0
+	while l < digits.len() {
+		if digits[l] != 0 { break }
+		l = l + 1
+	}
+	var r = digits.len()
+	while r > l {
+		if digits[r - 1] != 0 { break }
+		r = r - 1
+		exp10 = exp10 + 1
+	}
+	var sign_bit = neg << 31
+	if l >= r {
+		res[0] = sign_bit
+		res[1] = 0
+		return res
+	}
+	if r - l > 800 {
+		exp10 = exp10 + (r - l) - 800
+		r = l + 800
+	}
+	if exp10 > 350 {
+		if is64 { res[0] = sign_bit | (MAXE << 20) } else { res[0] = sign_bit | (MAXE << 23) }
+		return res
+	}
+	if exp10 < -380 {
+		res[0] = sign_bit
+		return res
+	}
+	var num: int[:] = [0]
+	var k = l
+	while k < r {
+		fbn_mul(num, 10)
+		fbn_add_small(num, digits[k])
+		k = k + 1
+	}
+	var den: int[:] = [1]
+	if exp10 > 0 {
+		k = 0
+		while k < exp10 { fbn_mul(num, 10)  k = k + 1 }
+	} else if exp10 < 0 {
+		k = 0
+		while k < 0 - exp10 { fbn_mul(den, 10)  k = k + 1 }
+	}
+	var exp2 = fbn_bitlen(num) - fbn_bitlen(den)
+	if exp2 > 0 { fbn_shl(den, exp2) }
+	else if exp2 < 0 { fbn_shl(num, 0 - exp2) }
+	if fbn_cmp(num, den) < 0 {
+		fbn_mul(num, 2)
+		exp2 = exp2 - 1
+	} else {
+		var den2: int[:] = []
+		k = 0
+		while k < den.len() { den2.push(den[k])  k = k + 1 }
+		fbn_mul(den2, 2)
+		if fbn_cmp(num, den2) >= 0 {
+			den = den2
+			exp2 = exp2 + 1
+		}
+	}
+	var bexp = exp2 + BIAS
+	if bexp >= MAXE {
+		if is64 { res[0] = sign_bit | (MAXE << 20) } else { res[0] = sign_bit | (MAXE << 23) }
+		return res
+	}
+	var nbits = P
+	var shift = 0
+	if bexp <= 0 {
+		shift = 1 - bexp
+		if shift > P + 2 {
+			res[0] = sign_bit
+			return res
+		}
+		nbits = P - shift
+		bexp = 0
+	}
+	// 用 m0(16位) / m1(16位) / m2(21位) 存 53 位尾数，避免 32 位宿主移位符号扩展
+	var m0 = 0
+	var m1 = 0
+	var m2 = 0
+	var rnd = 0
+	if nbits < 0 {
+		if shift == P + 1 && fbn_cmp(num, den) >= 0 {
+			rnd = 1
+			fbn_sub(num, den)
+		}
+	} else {
+		k = 0
+		while k < nbits {
+			var bit = 0
+			if fbn_cmp(num, den) >= 0 {
+				bit = 1
+				fbn_sub(num, den)
+			}
+			fbn_mul(num, 2)
+			var c0 = (m0 >>> 15) & 1
+			var c1 = (m1 >>> 15) & 1
+			m0 = ((m0 << 1) | bit) & 0xFFFF
+			m1 = ((m1 << 1) | c0) & 0xFFFF
+			m2 = (m2 << 1) | c1
+			k = k + 1
+		}
+		if fbn_cmp(num, den) >= 0 {
+			rnd = 1
+			fbn_sub(num, den)
+		}
+	}
+	var sticky = 1
+	if num.len() == 1 && num[0] == 0 { sticky = 0 }
+	if rnd == 1 && (sticky == 1 || (m0 & 1) == 1) {
+		m0 = m0 + 1
+		if m0 >= 65536 {
+			m0 = 0
+			m1 = m1 + 1
+			if m1 >= 65536 {
+				m1 = 0
+				m2 = m2 + 1
+			}
+		}
+		if is64 {
+			if bexp == 0 && m2 == (1 << 20) { bexp = 1 }
+			else if bexp > 0 && m2 == (1 << 21) {
+				var b2 = m2 & 1
+				var b1 = m1 & 1
+				m2 = m2 >>> 1
+				m1 = (b2 << 15) | (m1 >>> 1)
+				m0 = (b1 << 15) | (m0 >>> 1)
+				bexp = bexp + 1
+			}
+		} else {
+			var mant32 = (m1 << 16) | m0
+			if bexp == 0 && mant32 == (1 << 23) { bexp = 1 }
+			else if bexp > 0 && mant32 == (1 << 24) {
+				mant32 = mant32 >>> 1
+				m0 = mant32 & 0xFFFF
+				m1 = (mant32 >>> 16) & 0xFFFF
+				bexp = bexp + 1
+			}
+		}
+	}
+	if bexp >= MAXE {
+		if is64 { res[0] = sign_bit | (MAXE << 20) } else { res[0] = sign_bit | (MAXE << 23) }
+		return res
+	}
+	if is64 {
+		res[0] = sign_bit | (bexp << 20) | (m2 & 0xFFFFF)
+		res[1] = (m1 << 16) | m0
+	} else {
+		var mf = ((m1 << 16) | m0) & 0x7FFFFF
+		res[0] = sign_bit | (bexp << 23) | mf
+		res[1] = 0
+	}
+	return res
+}
+
+public fn int flit_hi64(string s){
+	var r = flit_parse(s, true)
+	return r[0]
+}
+
+public fn int flit_lo64(string s){
+	var r = flit_parse(s, true)
+	return r[1]
+}
+
+public fn int flit_bits32(string s){
+	var r = flit_parse(s, false)
+	return r[0]
+}
+
+// ==================================================================
 // 语法
 // ==================================================================
 fn int cur_kind(){ return toks.items[tp].kind }
@@ -694,8 +1021,8 @@ fn Node parse_primary(){
 		return n
 	}
 	if k == TOK_FLOAT {
-		var n = mknode(N_FLOAT)
-		n.fval = toks.items[tp].fval
+		// sval 留着原始小数文本，后端据此精确编码 IEEE-754 位模式
+		var n = mknode1(N_FLOAT, cur_text())
 		n.line = ln
 		tp = tp + 1
 		return n
@@ -994,12 +1321,27 @@ fn Node parse_stmt(){
 	var e = parse_expr()
 	var ln = cur_line()
 	if is_punct("=") || is_punct("+=") || is_punct("-=") || is_punct("*=") || is_punct("/=") {
-		var a = mknode(N_ASSIGN)
-		a.sval = cur_text()
-		a.line = ln
+		var op = cur_text()
 		tp = tp + 1
-		addk(a, e)
-		addk(a, parse_expr())
+		var rhs = parse_expr()
+		var a = mknode(N_ASSIGN)
+		a.line = ln
+		if op == "=" {
+			a.sval = "="
+			addk(a, e)
+			addk(a, rhs)
+		} else if e.kind == N_IDENT {
+			// 对简单变量就地脱糖成 x = x op rhs，自动兼容 int 与 float
+			a.sval = "="
+			var lhs_copy = mknode1(N_IDENT, e.sval)
+			lhs_copy.line = ln
+			addk(a, e)
+			addk(a, bin_node(op.sub(0, 1), lhs_copy, rhs))
+		} else {
+			a.sval = op
+			addk(a, e)
+			addk(a, rhs)
+		}
 		return a
 	}
 	if is_punct("++") || is_punct("--") {
@@ -1329,6 +1671,7 @@ fn string builtin_os_ret(string name){
 	if name == "sb" { return "sb" }
 	if name == "writeBytes" { return "bool" }
 	if name == "printInt" { return "void" }
+	if name == "printFloat" { return "void" }
 	if name == "printChar" { return "void" }
 	// 网络（Linux 后端实现；Windows 侧同样需要 TCP）
 	if name == "socket" { return "int" }
@@ -1343,6 +1686,11 @@ fn string builtin_os_ret(string name){
 	if name == "connectIP" { return "int" }
 	if name == "sendBytes" { return "int" }
 	if name == "poll" { return "int" }
+	if name == "pollFd" { return "int" }
+	if name == "listen" { return "int" }
+	if name == "localPort" { return "int" }
+	if name == "accept" { return "int" }
+	if name == "verifyCertChain" { return "int" }
 	if name == "rand" { return "int" }
 	if name == "time" { return "int" }
 	// UDP（Linux 上由 PureG 标准库 net.dns 自己发 DNS 查询）
@@ -1409,6 +1757,7 @@ fn string method_ret(string recv, string m){
 	if recv == "float" {
 		if m == "str" { return "string" }
 		if m == "int" { return "int" }
+		if m == "sqrt" { return "float" }
 		return ""
 	}
 	if recv == "bool" {
@@ -1603,6 +1952,7 @@ fn string check_expr(Node e, string hint){
 			}
 			i = i + 1
 		}
+		if el == "int" && hint == "float[:]" { el = "float" }
 		e.tname = arr_of(el)
 		return e.tname
 	}
@@ -2266,6 +2616,20 @@ fn void check_function(string mod, Node fnode){
 		i = i + 1
 	}
 	scope_restore(mark)
+}
+
+// 函数签名查询（供后端做 int -> float 隐式参数/返回值提升）
+public fn string fn_param_type(string mod, string name, int idx){
+	if !has_fn(mod, name) { return "" }
+	var f = find_fn(mod, name)
+	if idx < 0 || idx >= f.ptypes.items.len() { return "" }
+	return f.ptypes.items[idx]
+}
+
+public fn string fn_ret_type(string mod, string name){
+	if !has_fn(mod, name) { return "" }
+	var f = find_fn(mod, name)
+	return f.ret
 }
 
 // 结构体查询（供后端计算字段偏移）

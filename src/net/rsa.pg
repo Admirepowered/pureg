@@ -1,0 +1,399 @@
+// ===================================================================
+// rsa —— RSA 验签（RSASSA-PKCS1-v1_5 与 RSASSA-PSS，32 位 / 64 位通用）
+//
+// 大整数采用 15 位小端 limb（BASE = 32768 = 2^15），CIOS Montgomery 模乘：
+//   单项乘加最大 32767 + 32767*32767 + 32767 = 1,073,741,823 < 2^30，
+//   在 32 位有符号 int（x86）与 64 位 int（x64 / Linux）上均绝不溢出，
+//   且全程无大整数除法；支持 512..4096 位 RSA 模数。
+//
+// 支持摘要：SHA-256 (256) / SHA-384 (384) / SHA-512 (512)。
+// ===================================================================
+import bytes
+import sha256
+import sha512
+
+var LIMB_BITS: int = 15
+var LIMB_BASE: int = 32768
+var LIMB_MASK: int = 0x7FFF
+
+// 去掉大端字节数组前导 0（保留至少 1 字节）
+fn int[:] strip_zeros(int[:] b){
+	var i = 0
+	while i < b.len() - 1 {
+		if b[i] != 0 { break }
+		i = i + 1
+	}
+	return bytes.slice(b, i, b.len() - i)
+}
+
+// 大端字节串 -> k 个 15 位小端 limb
+fn int[:] be_to_limbs(int[:] b, int k){
+	var out = bytes.new_bytes(k)
+	var bit = 0
+	var total = b.len() * 8
+	var maxbits = k * 15
+	if total > maxbits { total = maxbits }
+	while bit < total {
+		var byte_idx = b.len() - 1 - (bit >>> 3)
+		var bv = (b[byte_idx] >>> (bit & 7)) & 1
+		if bv != 0 {
+			var li = bit / 15
+			var lb = bit % 15
+			out[li] = out[li] | (1 << lb)
+		}
+		bit = bit + 1
+	}
+	return out
+}
+
+// k 个 15 位小端 limb -> 固定 nbytes 字节的大端字节串
+fn int[:] limbs_to_be(int[:] limbs, int nbytes){
+	var out = bytes.new_bytes(nbytes)
+	var total = nbytes * 8
+	var maxbits = limbs.len() * 15
+	if total > maxbits { total = maxbits }
+	var bit = 0
+	while bit < total {
+		var li = bit / 15
+		var lb = bit % 15
+		if ((limbs[li] >>> lb) & 1) != 0 {
+			var byte_idx = nbytes - 1 - (bit >>> 3)
+			out[byte_idx] = out[byte_idx] | (1 << (bit & 7))
+		}
+		bit = bit + 1
+	}
+	return out
+}
+
+// a >= b ?（均长度 k）
+fn bool limbs_ge(int[:] a, int[:] b, int k){
+	var i = k - 1
+	while i >= 0 {
+		if a[i] > b[i] { return true }
+		if a[i] < b[i] { return false }
+		i = i - 1
+	}
+	return true
+}
+
+// a -= b（原地，调用方保证 a >= b）
+fn void limbs_sub_inplace(int[:] a, int[:] b, int k){
+	var br = 0
+	var i = 0
+	while i < k {
+		var d = a[i] - b[i] - br
+		if d < 0 {
+			d = d + LIMB_BASE
+			br = 1
+		} else {
+			br = 0
+		}
+		a[i] = d
+		i = i + 1
+	}
+}
+
+// 求 (-n0^-1) mod 2^15（n0 为奇数）
+fn int mont_n0inv(int n0){
+	var inv = 1
+	var i = 0
+	while i < 15 {
+		var t = (2 - ((n0 * inv) & LIMB_MASK)) & LIMB_MASK
+		inv = (inv * t) & LIMB_MASK
+		i = i + 1
+	}
+	return (LIMB_BASE - inv) & LIMB_MASK
+}
+
+// CIOS Montgomery 模乘：out = a * b * R^-1 mod n（R = 2^(15*k)）
+fn int[:] mont_mul(int[:] a, int[:] b, int[:] n, int k, int n0inv){
+	var t = bytes.new_bytes(k + 2)
+	var i = 0
+	while i < k {
+		var ai = a[i]
+		var carry = 0
+		var j = 0
+		while j < k {
+			var u = t[j] + ai * b[j] + carry
+			t[j] = u & LIMB_MASK
+			carry = u >>> 15
+			j = j + 1
+		}
+		var u2 = t[k] + carry
+		t[k] = u2 & LIMB_MASK
+		t[k + 1] = u2 >>> 15
+
+		var m = (t[0] * n0inv) & LIMB_MASK
+		var u3 = t[0] + m * n[0]
+		carry = u3 >>> 15
+		j = 1
+		while j < k {
+			var u4 = t[j] + m * n[j] + carry
+			t[j - 1] = u4 & LIMB_MASK
+			carry = u4 >>> 15
+			j = j + 1
+		}
+		var u5 = t[k] + carry
+		t[k - 1] = u5 & LIMB_MASK
+		t[k] = t[k + 1] + (u5 >>> 15)
+		t[k + 1] = 0
+		i = i + 1
+	}
+	var res = bytes.slice(t, 0, k)
+	if t[k] > 0 {
+		limbs_sub_inplace(res, n, k)
+	} else if limbs_ge(res, n, k) {
+		limbs_sub_inplace(res, n, k)
+	}
+	return res
+}
+
+// 计算 R^2 mod n，其中 R = 2^(15*k)
+fn int[:] mont_r2(int[:] n, int k){
+	var r = bytes.new_bytes(k)
+	r[0] = 1
+	var steps = k * 30
+	var s = 0
+	while s < steps {
+		var carry = 0
+		var i = 0
+		while i < k {
+			var v = (r[i] << 1) + carry
+			r[i] = v & LIMB_MASK
+			carry = v >>> 15
+			i = i + 1
+		}
+		if carry > 0 {
+			limbs_sub_inplace(r, n, k)
+		} else if limbs_ge(r, n, k) {
+			limbs_sub_inplace(r, n, k)
+		}
+		s = s + 1
+	}
+	return r
+}
+
+// 大端模幂：base^exp mod mod，输出与剥离前导零后的 mod 等长；失败返回空数组
+public fn int[:] modexp(int[:] base_in, int[:] exp_in, int[:] mod_in){
+	var n_be = strip_zeros(mod_in)
+	var nbytes = n_be.len()
+	if nbytes < 1 { return bytes.new_bytes(0) }
+	// RSA 模数必为奇数
+	if (n_be[nbytes - 1] & 1) == 0 { return bytes.new_bytes(0) }
+	var e_be = strip_zeros(exp_in)
+	if e_be.len() == 0 { return bytes.new_bytes(0) }
+	var b_be = strip_zeros(base_in)
+	if b_be.len() > nbytes { return bytes.new_bytes(0) }
+
+	var k = (nbytes * 8 + 14) / 15
+	var n = be_to_limbs(n_be, k)
+	var b = be_to_limbs(b_be, k)
+	if limbs_ge(b, n, k) { return bytes.new_bytes(0) }
+
+	var n0inv = mont_n0inv(n[0])
+	var r2 = mont_r2(n, k)
+	var one = bytes.new_bytes(k)
+	one[0] = 1
+
+	// 转入 Montgomery 域
+	var base_m = mont_mul(b, r2, n, k, n0inv)
+	var acc = mont_mul(one, r2, n, k, n0inv)
+
+	// 从最高非零位开始平方-乘
+	var started = false
+	var bi = 0
+	while bi < e_be.len() {
+		var bv = e_be[bi]
+		var bit = 7
+		while bit >= 0 {
+			if started {
+				acc = mont_mul(acc, acc, n, k, n0inv)
+			}
+			if ((bv >>> bit) & 1) != 0 {
+				if !started {
+					acc = bytes.clone(base_m)
+					started = true
+				} else {
+					acc = mont_mul(acc, base_m, n, k, n0inv)
+				}
+			}
+			bit = bit - 1
+		}
+		bi = bi + 1
+	}
+	if !started {
+		return limbs_to_be(one, nbytes)
+	}
+	// 转出 Montgomery 域
+	var out_l = mont_mul(acc, one, n, k, n0inv)
+	return limbs_to_be(out_l, nbytes)
+}
+
+// 计算摘要（256 / 384 / 512）
+fn int[:] do_hash(int alg, int[:] msg){
+	if alg == 256 { return sha256.sha256(msg) }
+	if alg == 384 { return sha512.sha384(msg) }
+	if alg == 512 { return sha512.sha512(msg) }
+	return bytes.new_bytes(0)
+}
+
+fn int hash_len(int alg){
+	if alg == 256 { return 32 }
+	if alg == 384 { return 48 }
+	if alg == 512 { return 64 }
+	return 0
+}
+
+// DigestInfo DER 前缀（RFC 8017 §9.2）
+fn int[:] digest_info_prefix(int alg){
+	if alg == 256 {
+		var p: int[:] = [
+			0x30, 0x31, 0x30, 0x0D, 0x06, 0x09,
+			0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+			0x05, 0x00, 0x04, 0x20
+		]
+		return p
+	}
+	if alg == 384 {
+		var p: int[:] = [
+			0x30, 0x41, 0x30, 0x0D, 0x06, 0x09,
+			0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02,
+			0x05, 0x00, 0x04, 0x30
+		]
+		return p
+	}
+	if alg == 512 {
+		var p: int[:] = [
+			0x30, 0x51, 0x30, 0x0D, 0x06, 0x09,
+			0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03,
+			0x05, 0x00, 0x04, 0x40
+		]
+		return p
+	}
+	return bytes.new_bytes(0)
+}
+
+// RSASSA-PKCS1-v1_5 验签（严格检查 00 01 FF...FF 00 DigestInfo Hash）
+public fn bool verify_pkcs1(int[:] n_in, int[:] e_in, int[:] sig, int[:] msg, int hash_alg){
+	var n = strip_zeros(n_in)
+	var k = n.len()
+	if k < 64 { return false }
+	if sig.len() != k { return false }
+	var h = do_hash(hash_alg, msg)
+	var prefix = digest_info_prefix(hash_alg)
+	if h.len() == 0 || prefix.len() == 0 { return false }
+
+	var tlen = prefix.len() + h.len()
+	if k < tlen + 11 { return false }
+
+	var em = modexp(sig, e_in, n)
+	if em.len() != k { return false }
+
+	// 严格校验规范填充：0x00 || 0x01 || 0xFF*(k - tlen - 3) || 0x00 || prefix || h
+	if em[0] != 0x00 { return false }
+	if em[1] != 0x01 { return false }
+	var ps_end = k - tlen - 1
+	var i = 2
+	while i < ps_end {
+		if em[i] != 0xFF { return false }
+		i = i + 1
+	}
+	if em[ps_end] != 0x00 { return false }
+	var off = ps_end + 1
+	if !bytes.eq_n(em, off, prefix, 0, prefix.len()) { return false }
+	off = off + prefix.len()
+	return bytes.eq_n(em, off, h, 0, h.len())
+}
+
+// MGF1（RFC 8017 附录 B.2.1）
+fn int[:] mgf1(int alg, int[:] seed, int mask_len){
+	var out = bytes.new_bytes(0)
+	var ctr = 0
+	var cbuf = bytes.new_bytes(4)
+	while out.len() < mask_len {
+		bytes.put32(cbuf, 0, ctr)
+		var inp = bytes.cat(seed, cbuf)
+		var d = do_hash(alg, inp)
+		var take = d.len()
+		if out.len() + take > mask_len { take = mask_len - out.len() }
+		bytes.push_bytes(out, d, 0, take)
+		ctr = ctr + 1
+	}
+	return out
+}
+
+// 计算剥离前导零后的大端整数有效比特数
+fn int bit_length(int[:] b){
+	if b.len() == 0 { return 0 }
+	var top = b[0]
+	var bits = (b.len() - 1) * 8
+	while top > 0 {
+		bits = bits + 1
+		top = top >>> 1
+	}
+	return bits
+}
+
+// RSASSA-PSS 验签（RFC 8017 §8.1.2 / §9.1.2）
+//   salt_len < 0 时默认等于摘要长度（TLS 1.3 标准要求）
+public fn bool verify_pss(int[:] n_in, int[:] e_in, int[:] sig, int[:] msg, int hash_alg, int salt_len){
+	var n = strip_zeros(n_in)
+	var k = n.len()
+	if k < 64 { return false }
+	if sig.len() != k { return false }
+	var hlen = hash_len(hash_alg)
+	if hlen == 0 { return false }
+	var slen = salt_len
+	if slen < 0 { slen = hlen }
+
+	var mod_bits = bit_length(n)
+	var em_bits = mod_bits - 1
+	var em_len = (em_bits + 7) / 8
+	if em_len < hlen + slen + 2 { return false }
+
+	var em_raw = modexp(sig, e_in, n)
+	if em_raw.len() != k { return false }
+	var em = em_raw
+	if em_len < k {
+		// 最高字节必须为 0
+		if em_raw[0] != 0 { return false }
+		em = bytes.slice(em_raw, k - em_len, em_len)
+	}
+
+	if em[em_len - 1] != 0xBC { return false }
+	var db_len = em_len - hlen - 1
+	var masked_db = bytes.slice(em, 0, db_len)
+	var h_val = bytes.slice(em, db_len, hlen)
+
+	// 最高多余比特位必须为 0
+	var top_unused = 8 * em_len - em_bits
+	if top_unused > 0 {
+		var mask_hi = (0xFF << (8 - top_unused)) & 0xFF
+		if (masked_db[0] & mask_hi) != 0 { return false }
+	}
+
+	var db_mask = mgf1(hash_alg, h_val, db_len)
+	var db = bytes.clone(masked_db)
+	bytes.xor_into(db, db_mask, db_len)
+	if top_unused > 0 {
+		db[0] = db[0] & ((0xFF >>> top_unused) & 0xFF)
+	}
+
+	// 检查 DB = 0x00*(db_len - slen - 1) || 0x01 || salt
+	var sep_pos = db_len - slen - 1
+	var i = 0
+	while i < sep_pos {
+		if db[i] != 0 { return false }
+		i = i + 1
+	}
+	if db[sep_pos] != 0x01 { return false }
+	var salt = bytes.slice(db, sep_pos + 1, slen)
+
+	// M' = 0x00*8 || Hash(msg) || salt
+	var mhash = do_hash(hash_alg, msg)
+	var mprime = bytes.new_bytes(8)
+	bytes.push_bytes(mprime, mhash, 0, hlen)
+	bytes.push_bytes(mprime, salt, 0, slen)
+	var h_prime = do_hash(hash_alg, mprime)
+	return bytes.eq_consttime(h_val, h_prime)
+}

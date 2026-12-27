@@ -5,7 +5,7 @@
 #   pwsh release/ci-windows.ps1 -BinDir dist     # 用已有二进制，跳过下载
 #
 # 环境变量：
-#   RELEASE_TAG          默认 v0.1.8
+#   RELEASE_TAG          默认 v0.2.0
 #   GITHUB_REPOSITORY    默认 Admirepowered/pureg
 #
 # 验证内容：
@@ -28,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
-$tag  = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v0.1.8' }
+$tag  = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v0.2.0' }
 $repo = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'Admirepowered/pureg' }
 
 $work = Join-Path $env:TEMP ("pureg-ci-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -316,7 +316,9 @@ fn void main(){
 	var out: int[:] = [0]
 	var got = chan.recv(ch, out)
 	sched.wait_all()
-	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && cr == 15 && got == 1 && out[0] == 42 {
+	var fv = (1.5 + 2.5) * 2.0
+	var host_ok = x509.match_pattern("*.pureg.test", "api.pureg.test")
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && cr == 15 && got == 1 && out[0] == 42 && fv == 8.0 && host_ok {
 		os.print("EMBED_OK\n")
 		return
 	}
@@ -351,14 +353,14 @@ try {
 }
 
 # --------------------------------------------------------------------
-# 4.7 并发（协程 / 线程 / 调度器，x86 + x64）
+# 4.7 浮点 / X.509 / 并发与网络调度（x86 + x64）
 # --------------------------------------------------------------------
 Write-Host ""
-Write-Host "== 并发测试（co / thread / sched，x86 + x64）==" -ForegroundColor Cyan
+Write-Host "== 浮点 / X.509 / 并发与网络调度测试（x86 + x64）==" -ForegroundColor Cyan
 
 foreach ($t in @('x86', 'x64')) {
     $exe = if ($t -eq 'x86') { $x86 } else { $x64 }
-    foreach ($c in @('co', 'thread', 'sched')) {
+    foreach ($c in @('float_t', 'x509_t', 'co', 'thread', 'sched', 'netpoll')) {
         $cExe = Join-Path $work "$c-$t.exe"
         Remove-Item $cExe -Force -ErrorAction SilentlyContinue
         $rc1 = Invoke-Captured -FilePath $exe -Arguments @("--target=$t", '-o', $cExe, "tests/$c.pg") -Tag "conc-build-$c-$t"

@@ -238,6 +238,7 @@ fn int lglob_find(string sym){
 // 而代码里写的是裸名，所以要按「当前模块」拼出来再查；
 // 跨模块写 mod.name 时直接用那个模块名。
 var LCUR_MOD: string = ""
+var LCUR_RET: string = ""
 
 fn int lglob_lookup(string name){
 	var i = 0
@@ -355,6 +356,42 @@ fn void lgen_print_int(LCtx c){
 fn void plat_linux_rt_write(LCtx c){
 	lrt.lrt_emit_write(c.a)
 }
+
+// 浮点打印：栈上 64B 缓冲，输出十进制 + 换行到指定 fd（1=stdout, 2=stderr）
+fn void lgen_print_float_fd(LCtx c, int fd){
+	var a = c.a
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RDI)
+	asm.sub_ri(a, asm.RSP, 64)
+	asm.mov_rr(a, asm.RDI, asm.RSP)
+	lrt.lrt_emit_ftoa_into(a)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+	asm.mov_ri(a, asm.RCX, 0)
+	var lc = asm.asm_label(a)
+	var ld = asm.asm_label(a)
+	asm.asm_bind(a, lc)
+	asm.mov_rr(a, asm.RDX, asm.RBX)
+	asm.add_rr(a, asm.RDX, asm.RCX)
+	asm.movzx_mem(a, asm.RAX, asm.RDX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, ld, 0)
+	asm.inc_r(a, asm.RCX)
+	asm.jmp_rel32(a, lc, 0)
+	asm.asm_bind(a, ld)
+	asm.mov_bmi(a, asm.RDX, 0, 10)
+	asm.inc_r(a, asm.RCX)
+	asm.mov_rr(a, asm.RDX, asm.RCX)
+	asm.mov_rr(a, asm.RSI, asm.RBX)
+	asm.mov_ri(a, asm.RDI, fd)
+	lrt.lrt_emit_write(a)
+	asm.add_ri(a, asm.RSP, 64)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RBX)
+}
+
+fn void lgen_print_float(LCtx c){
+	lgen_print_float_fd(c, 1)
+}
 // 函数地址引用：pgc.check_expr 把裸函数名 / mod.fn 的 csym 标成 "f_<mod>.<name>"，
 // 类型是 int。这里按标记取函数标签的地址。
 fn bool lis_fnref(pgc.Node e){
@@ -401,6 +438,10 @@ fn void lgen_expr(LCtx c, pgc.Node e){
 	if k == pgc.N_INT {
 		// 以字面量文本为准拆出 64 位值（见 pgc.lit_lo / lit_hi）
 		asm.mov_imm64(a, asm.RAX, pgc.lit_hi(e.sval), pgc.lit_lo(e.sval))
+		return
+	}
+	if k == pgc.N_FLOAT {
+		asm.mov_imm64(a, asm.RAX, pgc.flit_hi64(e.sval), pgc.flit_lo64(e.sval))
 		return
 	}
 	if k == pgc.N_BOOL {
@@ -493,7 +534,11 @@ fn void lgen_expr(LCtx c, pgc.Node e){
 		asm.mov_mr(a, asm.RBP, alA, asm.RAX)
 		var j = 0
 		while j < pgc.nkids(e) {
-			lgen_expr(c, pgc.node_kid(e, j))
+			var aln = pgc.node_kid(e, j)
+			lgen_expr(c, aln)
+			if e.tname == "float[:]" && aln.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 			asm.push_r(a, asm.RAX)
 			asm.mov_rm(a, asm.RAX, asm.RBP, alA)
 			asm.mov_rm(a, asm.RCX, asm.RSP, 0)
@@ -581,11 +626,24 @@ fn void lgen_bin(LCtx c, pgc.Node e){
 		}
 	}
 
-	lgen_expr(c, pgc.node_kid(e, 0))
+	var lnode = pgc.node_kid(e, 0)
+	var rnode = pgc.node_kid(e, 1)
+	lgen_expr(c, lnode)
 	asm.push_r(a, asm.RAX)
-	lgen_expr(c, pgc.node_kid(e, 1))
+	lgen_expr(c, rnode)
 	asm.mov_rr(a, asm.RCX, asm.RAX)
 	asm.pop_r(a, asm.RAX)
+
+	if (lnode.tname == "float" || rnode.tname == "float") && lnode.tname != "string" && rnode.tname != "string" {
+		if lnode.tname == "int" { asm.sse_int_to_float_r(a, asm.RAX) }
+		if rnode.tname == "int" { asm.sse_int_to_float_r(a, asm.RCX) }
+		if op == "+" || op == "-" || op == "*" || op == "/" {
+			asm.sse_arith_rax_rcx(a, op)
+		} else {
+			asm.sse_cmp_rax_rcx(a, op)
+		}
+		return
+	}
 
 	// 字符串 + 做强转不进整数加法：要走拼接。
 	// 这两个值已经求好（rax = 左，rcx = 右），
@@ -693,8 +751,16 @@ fn void lgen_bin(LCtx c, pgc.Node e){
 
 fn void lgen_un(LCtx c, pgc.Node e){
 	var a = c.a
-	lgen_expr(c, pgc.node_kid(e, 0))
-	if e.sval == "-" { asm.neg_r(a, asm.RAX) return }
+	var uarg = pgc.node_kid(e, 0)
+	lgen_expr(c, uarg)
+	if e.sval == "-" {
+		if uarg.tname == "float" {
+			asm.sse_neg_rax(a)
+			return
+		}
+		asm.neg_r(a, asm.RAX)
+		return
+	}
 	if e.sval == "!" {
 		var lbl = asm.asm_label(a)
 		var done = asm.asm_label(a)
@@ -933,14 +999,30 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				lgen_print_int(c)
 				return
 			}
+			if m == "printFloat" {
+				var lfa = pgc.node_kid(e, 1)
+				lgen_expr(c, lfa)
+				if lfa.tname == "int" { asm.sse_int_to_float_r(a, asm.RAX) }
+				lgen_print_float(c)
+				return
+			}
 			if m == "print" {
-				lgen_expr(c, pgc.node_kid(e, 1))
+				var lpa = pgc.node_kid(e, 1)
+				lgen_expr(c, lpa)
+				if lpa.tname == "float" {
+					lgen_print_float(c)
+					return
+				}
 				lgen_print_str(c)
 				return
 			}
 			if m == "write" {
 				// 写 stdout 不换行。此前没有这个分支，os.write 是静默空操作。
-				lgen_expr(c, pgc.node_kid(e, 1))
+				var lwa = pgc.node_kid(e, 1)
+				lgen_expr(c, lwa)
+				if lwa.tname == "float" {
+					lrt.lrt_emit_ftoa(a)
+				}
 				lgen_print_str(c)
 				asm.mov_ri(a, asm.RAX, 0)
 				return
@@ -951,7 +1033,13 @@ fn void lgen_call(LCtx c, pgc.Node e){
 			}
 			if m == "eprint" {
 				// 写 stderr（fd=2）
-				lgen_expr(c, pgc.node_kid(e, 1))
+				var lea = pgc.node_kid(e, 1)
+				lgen_expr(c, lea)
+				if lea.tname == "float" {
+					lgen_print_float_fd(c, 2)
+					asm.mov_ri(a, asm.RAX, 0)
+					return
+				}
 				asm.push_r(a, asm.RBX)
 				asm.mov_rr(a, asm.RBX, asm.RAX)
 				asm.mov_ri(a, asm.RCX, 0)
@@ -1312,6 +1400,50 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				lslot_release(poMark)
 				return
 			}
+			if m == "pollFd" {
+				var pfMark = lslot_mark()
+				var pfFD = lslot_add("$pfFD")
+				var pfEV = lslot_add("$pfEV")
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_mr(a, asm.RBP, pfFD, asm.RAX)
+				lgen_expr(c, pgc.node_kid(e, 2))
+				asm.mov_mr(a, asm.RBP, pfEV, asm.RAX)
+				lgen_expr(c, pgc.node_kid(e, 3))
+				asm.mov_rr(a, asm.RDX, asm.RAX)
+				asm.mov_rm(a, asm.RCX, asm.RBP, pfEV)
+				asm.mov_rm(a, asm.RAX, asm.RBP, pfFD)
+				lrt.lrt_emit_poll_fd(a)
+				lslot_release(pfMark)
+				return
+			}
+			if m == "listen" {
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				lrt.lrt_emit_listen(a)
+				return
+			}
+			if m == "localPort" {
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				lrt.lrt_emit_local_port(a)
+				return
+			}
+			if m == "accept" {
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				lrt.lrt_emit_accept(a)
+				return
+			}
+			if m == "verifyCertChain" {
+				// Linux 无原生 Win32 CryptoAPI：返回 -1 让 net.x509 走系统 CA PEM 束校验
+				// （裸机返回 0 拒绝）
+				if LBARE {
+					asm.mov_ri(a, asm.RAX, 0)
+				} else {
+					asm.mov_ri(a, asm.RAX, -1)
+				}
+				return
+			}
 			if m == "rand" {
 				// rand() -> [0, 2^31) 的密码学安全随机整数，失败返回 -1
 				lrt.lrt_emit_rand(a)
@@ -1461,6 +1593,40 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				lslot_release(pcMark)
 				return
 			}
+			if (sm == "pushInt" || sm == "pushFloat") && argc == 1 {
+				var pifMark = lslot_mark()
+				var pifS = lslot_add("$pifS")
+				var pifP = lslot_add("$pifP")
+				lgen_expr(c, pgc.node_kid(callee, 0))
+				asm.mov_mr(a, asm.RBP, pifS, asm.RAX)
+				var pifArg = pgc.node_kid(e, 1)
+				lgen_expr(c, pifArg)
+				if sm == "pushFloat" {
+					if pifArg.tname == "int" { asm.sse_int_to_float_r(a, asm.RAX) }
+					lrt.lrt_emit_ftoa(a)
+				} else {
+					lgen_int_to_str(c, asm.RAX)
+				}
+				asm.mov_mr(a, asm.RBP, pifP, asm.RAX)
+				var pifLoop = asm.asm_label(a)
+				var pifDone = asm.asm_label(a)
+				asm.asm_bind(a, pifLoop)
+				asm.mov_rm(a, asm.RSI, asm.RBP, pifP)
+				asm.movzx_mem(a, asm.RAX, asm.RSI)
+				asm.test_rr(a, asm.RAX, asm.RAX)
+				asm.jcc(a, asm.CC_E, pifDone, 0)
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				asm.mov_rm(a, asm.RAX, asm.RBP, pifS)
+				lgen_sb_push_byte(c)
+				asm.mov_rm(a, asm.RSI, asm.RBP, pifP)
+				asm.inc_r(a, asm.RSI)
+				asm.mov_mr(a, asm.RBP, pifP, asm.RSI)
+				asm.jmp_rel32(a, pifLoop, 0)
+				asm.asm_bind(a, pifDone)
+				asm.mov_ri(a, asm.RAX, 0)
+				lslot_release(pifMark)
+				return
+			}
 			if sm == "len" && argc == 0 {
 				// 头里的 len 字段就是字节数（通用 len 对非数组会去数到 NUL）
 				lgen_expr(c, pgc.node_kid(callee, 0))
@@ -1518,9 +1684,14 @@ fn void lgen_call(LCtx c, pgc.Node e){
 		var pMark = lslot_mark()
 		var pA = lslot_add("$pushA")
 		var pV = lslot_add("$pushV")
-		lgen_expr(c, pgc.node_kid(callee, 0))
+		var pRecv = pgc.node_kid(callee, 0)
+		var pArg = pgc.node_kid(e, 1)
+		lgen_expr(c, pRecv)
 		asm.mov_mr(a, asm.RBP, pA, asm.RAX)
-		lgen_expr(c, pgc.node_kid(e, 1))
+		lgen_expr(c, pArg)
+		if pRecv.tname == "float[:]" && pArg.tname == "int" {
+			asm.sse_int_to_float_r(a, asm.RAX)
+		}
 		asm.mov_mr(a, asm.RBP, pV, asm.RAX)
 		// 必要时扩容
 		asm.mov_rm(a, asm.RBX, asm.RBP, pA)
@@ -1766,10 +1937,42 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				lgen_sb_to_str(c, asm.RAX)
 				return
 			}
-			lgen_expr(c, recv)
-				lgen_int_to_str(c, asm.RAX)
+			if recv.tname == "string" {
+				lgen_expr(c, recv)
 				return
 			}
+			if recv.tname == "float" {
+				lgen_expr(c, recv)
+				lrt.lrt_emit_ftoa(a)
+				return
+			}
+			lgen_expr(c, recv)
+			lgen_int_to_str(c, asm.RAX)
+			return
+		}
+		if mm == "float" && argc == 0 && recv.tname == "int" {
+			lgen_expr(c, recv)
+			asm.sse_int_to_float_r(a, asm.RAX)
+			return
+		}
+		if mm == "int" && argc == 0 && recv.tname == "float" {
+			lgen_expr(c, recv)
+			asm.sse_float_to_int_r(a, asm.RAX)
+			return
+		}
+		if mm == "sqrt" && argc == 0 && recv.tname == "float" {
+			lgen_expr(c, recv)
+			asm.sse_mov_xmm_gpr(a, 0, asm.RAX)
+			asm.sse_sqrt(a, 0, 0)
+			asm.sse_mov_gpr_xmm(a, asm.RAX, 0)
+			return
+		}
+		if mm == "toFloat" && argc == 0 && recv.tname == "string" {
+			lgen_expr(c, recv)
+			asm.mov_rr(a, asm.RDI, asm.RAX)
+			lrt.lrt_emit_str_to_float(a)
+			return
+		}
 		if mm == "trim" && argc == 0 {
 				lgen_expr(c, recv)
 				lgen_trim(c, asm.RAX)
@@ -1906,7 +2109,10 @@ fn void lgen_call(LCtx c, pgc.Node e){
 		mod = pgc.node_kid(callee, 0).sval
 	}
 	var lbl = lfn_label(mod, name)
-	if lbl < 0 { lbl = lfn_label(c.cur_mod, name) }
+	if lbl < 0 {
+		mod = c.cur_mod
+		lbl = lfn_label(mod, name)
+	}
 	if lbl < 0 {
 		asm.mov_ri(a, asm.RAX, 0)
 		return
@@ -1916,7 +2122,11 @@ fn void lgen_call(LCtx c, pgc.Node e){
 	// 装寄存器时要从高地址往低读：arg_i 在 [rsp + (argc-1-i)*8]。
 	var i = 1
 	while i <= argc {
-		lgen_expr(c, pgc.node_kid(e, i))
+		var la = pgc.node_kid(e, i)
+		lgen_expr(c, la)
+		if pgc.fn_param_type(mod, name, i - 1) == "float" && la.tname == "int" {
+			asm.sse_int_to_float_r(a, asm.RAX)
+		}
 		asm.push_r(a, asm.RAX)
 		i = i + 1
 	}
@@ -2098,7 +2308,11 @@ fn void lgen_stmt(LCtx c, pgc.Node s){
 		var nm = s.sval
 		var off = lslot_add(nm)
 		if pgc.nkids(s) > 0 {
-			lgen_expr(c, pgc.node_kid(s, 0))
+			var linit = pgc.node_kid(s, 0)
+			lgen_expr(c, linit)
+			if s.tname == "float" && linit.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 		} else {
 			asm.mov_ri(a, asm.RAX, 0)
 		}
@@ -2107,13 +2321,17 @@ fn void lgen_stmt(LCtx c, pgc.Node s){
 	}
 	if k == pgc.N_ASSIGN {
 		var lhs = pgc.node_kid(s, 0)
+		var rhs = pgc.node_kid(s, 1)
 		// 字段赋值：先算基址，再算右值
 		if pgc.node_kind(lhs) == pgc.N_FIELDACC {
 			var faMark = lslot_mark()
 			var faB = lslot_add("$faB")
 			lgen_expr(c, pgc.node_kid(lhs, 0))
 			asm.mov_mr(a, asm.RBP, faB, asm.RAX)
-			lgen_expr(c, pgc.node_kid(s, 1))
+			lgen_expr(c, rhs)
+			if lhs.tname == "float" && rhs.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 			asm.mov_rr(a, asm.RCX, asm.RAX)
 			asm.mov_rm(a, asm.RAX, asm.RBP, faB)
 			var ffo = lfield_off(lfield_base_ty(lhs), lhs.sval)
@@ -2130,7 +2348,10 @@ fn void lgen_stmt(LCtx c, pgc.Node s){
 			asm.mov_mr(a, asm.RBP, iaH, asm.RAX)
 			lgen_expr(c, pgc.node_kid(lhs, 1))
 			asm.mov_mr(a, asm.RBP, iaI, asm.RAX)
-			lgen_expr(c, pgc.node_kid(s, 1))
+			lgen_expr(c, rhs)
+			if lhs.tname == "float" && rhs.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 			asm.mov_rr(a, asm.RCX, asm.RAX)
 			asm.mov_rm(a, asm.RAX, asm.RBP, iaH)
 			asm.mov_rm(a, asm.RDX, asm.RBP, iaI)
@@ -2141,7 +2362,10 @@ fn void lgen_stmt(LCtx c, pgc.Node s){
 			lslot_release(iaMark)
 			return
 		}
-		lgen_expr(c, pgc.node_kid(s, 1))
+		lgen_expr(c, rhs)
+		if lhs.tname == "float" && rhs.tname == "int" {
+			asm.sse_int_to_float_r(a, asm.RAX)
+		}
 		if pgc.node_kind(lhs) == pgc.N_IDENT {
 			var off = lslot_find(lhs.sval)
 			if off != 0x7FFFFFFF {
@@ -2161,7 +2385,11 @@ fn void lgen_stmt(LCtx c, pgc.Node s){
 	}
 	if k == pgc.N_RET {
 		if pgc.nkids(s) > 0 {
-			lgen_expr(c, pgc.node_kid(s, 0))
+			var lre = pgc.node_kid(s, 0)
+			lgen_expr(c, lre)
+			if LCUR_RET == "float" && lre.tname == "int" {
+				asm.sse_int_to_float_r(a, asm.RAX)
+			}
 		} else {
 			asm.mov_ri(a, asm.RAX, 0)
 		}
@@ -2242,6 +2470,7 @@ fn void lgen_function(LCtx c, pgc.Node fnode, string mod){
 	lslot_reset()
 	c.cur_mod = mod
 	LCUR_MOD = mod
+	LCUR_RET = fnode.tname
 
 	var lbl = lfn_label(mod, fnode.sval)
 	if lbl >= 0 { asm.asm_bind(a, lbl) }
@@ -2396,7 +2625,11 @@ fn int build_common(string entry, string out_path){
 					// 依赖当前模块名查找，必须同步这两个后端状态。
 					c.cur_mod = mg2.name
 					LCUR_MOD = mg2.name
-					lgen_expr(c, pgc.node_kid(dg2, 0))
+					var lginit = pgc.node_kid(dg2, 0)
+					lgen_expr(c, lginit)
+					if dg2.tname == "float" && lginit.tname == "int" {
+						asm.sse_int_to_float_r(a, asm.RAX)
+					}
 					asm.mov_ea_r(a, lglobal_addr(pgc.node_csym_of(mg2.name, dg2.sval)), asm.RAX)
 				}
 			ig2 = ig2 + 1

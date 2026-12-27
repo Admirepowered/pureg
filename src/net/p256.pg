@@ -612,3 +612,325 @@ public fn int[:] pubkey(int[:] priv){
 	bytes.push_bytes(out, yb, 0, 32)
 	return out
 }
+
+// ===================================================================
+// ECDSA P-256 验签（FIPS 186-4 / RFC 6979 / X.509 / TLS 1.2 & 1.3）
+// ===================================================================
+var P256_N: int[:] = []
+var P256_N_INV_EXP: int[:] = []
+var P256_B: int[:] = []
+var P256_ECDSA_READY: int[:] = [0]
+
+fn void build_ecdsa_consts(){
+	var st = os.addr(P256_ECDSA_READY, 0)
+	if os.load(st) == 2 { return }
+	if !os.atomicCas(st, 0, 1) {
+		while os.load(st) != 2 {
+			os.futexWait(st, 1)
+		}
+		return
+	}
+	// 阶 n = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551（小端）
+	push_le32(P256_N, 0xFC632551)
+	push_le32(P256_N, 0xF3B9CAC2)
+	push_le32(P256_N, 0xA7179E84)
+	push_le32(P256_N, 0xBCE6FAAD)
+	push_le32(P256_N, 0xFFFFFFFF)
+	push_le32(P256_N, 0xFFFFFFFF)
+	push_le32(P256_N, 0x00000000)
+	push_le32(P256_N, 0xFFFFFFFF)
+
+	// n - 2（费马小定理求逆用）
+	var i = 0
+	while i < 32 { P256_N_INV_EXP.push(P256_N[i])  i = i + 1 }
+	P256_N_INV_EXP[0] = 0x4F
+
+	// 曲线常数 b = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+	push_le32(P256_B, 0x27D2604B)
+	push_le32(P256_B, 0x3BCE3C3E)
+	push_le32(P256_B, 0xCC53B0F6)
+	push_le32(P256_B, 0x651D06B0)
+	push_le32(P256_B, 0x769886BC)
+	push_le32(P256_B, 0xB3EBBD55)
+	push_le32(P256_B, 0xAA3A93E7)
+	push_le32(P256_B, 0x5AC635D8)
+
+	os.store(st, 2)
+	os.futexWake(st, -1)
+}
+
+fn bool ge_n(int[:] a){
+	var i = 31
+	while i >= 0 {
+		if a[i] > P256_N[i] { return true }
+		if a[i] < P256_N[i] { return false }
+		i = i - 1
+	}
+	return true
+}
+
+fn void sub_n(int[:] a){
+	var br = 0
+	var i = 0
+	while i < 32 {
+		var t = a[i] - P256_N[i] - br
+		if t < 0 {
+			t = t + 256
+			br = 1
+		} else {
+			br = 0
+		}
+		a[i] = t
+		i = i + 1
+	}
+}
+
+fn void n_add_inplace(int[:] a, int[:] b){
+	var c = 0
+	var i = 0
+	while i < 32 {
+		var t = a[i] + b[i] + c
+		a[i] = t & 0xFF
+		c = t >>> 8
+		i = i + 1
+	}
+	if c > 0 {
+		sub_n(a)
+	} else if ge_n(a) {
+		sub_n(a)
+	}
+}
+
+fn void n_double_inplace(int[:] a){
+	var c = 0
+	var i = 0
+	while i < 32 {
+		var t = (a[i] << 1) + c
+		a[i] = t & 0xFF
+		c = t >>> 8
+		i = i + 1
+	}
+	if c > 0 {
+		sub_n(a)
+	} else if ge_n(a) {
+		sub_n(a)
+	}
+}
+
+// out = (a * b) mod n（32 字节小端）
+fn void n_mul(int[:] a, int[:] b, int[:] out){
+	var r: int[:] = []
+	make32(r)
+	var bit = 255
+	while bit >= 0 {
+		n_double_inplace(r)
+		var bi = bit >>> 3
+		if ((b[bi] >>> (bit & 7)) & 1) != 0 {
+			n_add_inplace(r, a)
+		}
+		bit = bit - 1
+	}
+	copy32(out, r)
+}
+
+fn void n_inv(int[:] a, int[:] out){
+	var r: int[:] = []
+	make32(r)
+	r[0] = 1
+	var base: int[:] = []
+	make32(base)
+	copy32(base, a)
+	var bit = 255
+	while bit >= 0 {
+		var t: int[:] = []
+		make32(t)
+		n_mul(r, r, t)
+		copy32(r, t)
+		var bi = bit >>> 3
+		if ((P256_N_INV_EXP[bi] >>> (bit & 7)) & 1) != 0 {
+			var t2: int[:] = []
+			make32(t2)
+			n_mul(r, base, t2)
+			copy32(r, t2)
+		}
+		bit = bit - 1
+	}
+	copy32(out, r)
+}
+
+// 校验点 (px, py) 是否在 P-256 曲线 y^2 = x^3 - 3x + b (mod p) 上
+fn bool on_curve(int[:] px, int[:] py){
+	build_p()
+	build_ecdsa_consts()
+	if ge_p(px) || ge_p(py) { return false }
+	var lhs: int[:] = []  var x2: int[:] = []  var x3: int[:] = []
+	var x3t: int[:] = []  var rhs: int[:] = []
+	make32(lhs) make32(x2) make32(x3) make32(x3t) make32(rhs)
+	f_mul(py, py, lhs)
+	f_mul(px, px, x2)
+	f_mul(x2, px, x3)
+	f_add(px, px, x3t)
+	f_add(x3t, px, x3t)
+	f_sub(x3, x3t, rhs)
+	f_add(rhs, P256_B, rhs)
+	var i = 0
+	while i < 32 {
+		if lhs[i] != rhs[i] { return false }
+		i = i + 1
+	}
+	return true
+}
+
+// 标量乘任意点 -> Jacobian 坐标 (oX, oY, oZ)
+fn void scalar_mul_jac(int[:] k_le, int[:] px, int[:] py, int[:] oX, int[:] oY, int[:] oZ){
+	var accX: int[:] = []  var accY: int[:] = []  var accZ: int[:] = []
+	make32(accX) make32(accY) make32(accZ)
+	accY[0] = 1
+	var has = false
+	var qX: int[:] = []  var qY: int[:] = []  var qZ: int[:] = []
+	make32(qX) make32(qY) make32(qZ)
+	copy32(qX, px)
+	copy32(qY, py)
+	qZ[0] = 1
+
+	var bit = 255
+	while bit >= 0 {
+		if has {
+			var nX: int[:] = []  var nY: int[:] = []  var nZ: int[:] = []
+			make32(nX) make32(nY) make32(nZ)
+			jdouble(accX, accY, accZ, nX, nY, nZ)
+			copy32(accX, nX)  copy32(accY, nY)  copy32(accZ, nZ)
+		}
+		var bi = bit >>> 3
+		if ((k_le[bi] >>> (bit & 7)) & 1) != 0 {
+			if !has {
+				copy32(accX, qX)  copy32(accY, qY)  copy32(accZ, qZ)
+				has = true
+			} else {
+				var nX: int[:] = []  var nY: int[:] = []  var nZ: int[:] = []
+				make32(nX) make32(nY) make32(nZ)
+				jadd(accX, accY, accZ, qX, qY, qZ, nX, nY, nZ)
+				copy32(accX, nX)  copy32(accY, nY)  copy32(accZ, nZ)
+			}
+		}
+		bit = bit - 1
+	}
+	copy32(oX, accX)
+	copy32(oY, accY)
+	copy32(oZ, accZ)
+}
+
+// 把变长大端整数字节（<= 32 字节）右对齐拷贝为 32 字节小端
+fn bool be_var_to_le32(int[:] b, int[:] out){
+	var i = 0
+	while i < b.len() {
+		if b[i] != 0 { break }
+		i = i + 1
+	}
+	var len = b.len() - i
+	if len > 32 { return false }
+	var j = 0
+	while j < 32 { out[j] = 0  j = j + 1 }
+	j = 0
+	while j < len {
+		out[j] = b[b.len() - 1 - j] & 0xFF
+		j = j + 1
+	}
+	return true
+}
+
+// ECDSA P-256 验签：pub65(0x04||X||Y), hash(>=32 字节取前 32 字节), r_be, s_be
+public fn bool ecdsa_verify_rs(int[:] pub65, int[:] hash, int[:] r_be, int[:] s_be){
+	build_p()
+	build_base()
+	build_ecdsa_consts()
+	if pub65.len() != 65 { return false }
+	if pub65[0] != 4 { return false }
+	if hash.len() < 32 { return false }
+
+	var qx: int[:] = []  var qy: int[:] = []
+	make32(qx) make32(qy)
+	from_bytes(bytes.slice(pub65, 1, 32), qx)
+	from_bytes(bytes.slice(pub65, 33, 32), qy)
+	if !on_curve(qx, qy) { return false }
+
+	var r: int[:] = []  var s: int[:] = []  var z: int[:] = []
+	make32(r) make32(s) make32(z)
+	if !be_var_to_le32(r_be, r) { return false }
+	if !be_var_to_le32(s_be, s) { return false }
+	if is_zero(r) || ge_n(r) { return false }
+	if is_zero(s) || ge_n(s) { return false }
+
+	from_bytes(bytes.slice(hash, 0, 32), z)
+	if ge_n(z) { sub_n(z) }
+
+	var w: int[:] = []  var u1: int[:] = []  var u2: int[:] = []
+	make32(w) make32(u1) make32(u2)
+	n_inv(s, w)
+	n_mul(z, w, u1)
+	n_mul(r, w, u2)
+
+	var x1: int[:] = []  var y1: int[:] = []  var z1: int[:] = []
+	var x2: int[:] = []  var y2: int[:] = []  var z2: int[:] = []
+	var rx: int[:] = []  var ry: int[:] = []  var rz: int[:] = []
+	make32(x1) make32(y1) make32(z1)
+	make32(x2) make32(y2) make32(z2)
+	make32(rx) make32(ry) make32(rz)
+
+	scalar_mul_jac(u1, P256_GX, P256_GY, x1, y1, z1)
+	scalar_mul_jac(u2, qx, qy, x2, y2, z2)
+
+	if is_zero(z1) {
+		copy32(rx, x2)  copy32(ry, y2)  copy32(rz, z2)
+	} else if is_zero(z2) {
+		copy32(rx, x1)  copy32(ry, y1)  copy32(rz, z1)
+	} else {
+		jadd(x1, y1, z1, x2, y2, z2, rx, ry, rz)
+	}
+	if is_zero(rz) { return false }
+
+	var zi: int[:] = []  var zi2: int[:] = []  var ax: int[:] = []
+	make32(zi) make32(zi2) make32(ax)
+	f_inv(rz, zi)
+	f_mul(zi, zi, zi2)
+	f_mul(rx, zi2, ax)
+	if ge_n(ax) { sub_n(ax) }
+
+	var i = 0
+	while i < 32 {
+		if ax[i] != r[i] { return false }
+		i = i + 1
+	}
+	return true
+}
+
+// 解析 ASN.1 DER 编码的 ECDSA 签名（SEQUENCE { INTEGER r, INTEGER s }）并验签
+public fn bool ecdsa_verify_der(int[:] pub65, int[:] hash, int[:] sig_der){
+	var n = sig_der.len()
+	if n < 8 { return false }
+	if sig_der[0] != 0x30 { return false }
+	var pos = 1
+	var seq_len = sig_der[pos]
+	pos = pos + 1
+	if (seq_len & 0x80) != 0 {
+		var nb = seq_len & 0x7F
+		if nb != 1 || pos >= n { return false }
+		seq_len = sig_der[pos]
+		pos = pos + 1
+	}
+	if pos + seq_len != n { return false }
+	if pos + 2 > n { return false }
+	if sig_der[pos] != 0x02 { return false }
+	var rl = sig_der[pos + 1]
+	pos = pos + 2
+	if rl < 1 || pos + rl > n { return false }
+	var r_be = bytes.slice(sig_der, pos, rl)
+	pos = pos + rl
+	if pos + 2 > n { return false }
+	if sig_der[pos] != 0x02 { return false }
+	var sl = sig_der[pos + 1]
+	pos = pos + 2
+	if sl < 1 || pos + sl != n { return false }
+	var s_be = bytes.slice(sig_der, pos, sl)
+	return ecdsa_verify_rs(pub65, hash, r_be, s_be)
+}

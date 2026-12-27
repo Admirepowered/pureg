@@ -1,0 +1,297 @@
+// ===================================================================
+// plat/win/rt_cert.pg — Windows 系统证书链校验（crypt32.dll）
+//
+// 提供 os.verifyCertChain(host, chain_sb) 的 Windows 原生实现（x86 / x64 通用）：
+//   - chain_sb 是紧凑字节缓冲，按 [len3_be, der0..., len3_be, der1...] 顺序拼装
+//   - 叶证书创建 CERT_CONTEXT，其余中间证书放入 CERT_STORE_PROV_MEMORY
+//   - 调用 CertGetCertificateChain + CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL)
+//     走 Windows 系统根证书信任库，同时校验证书链、有效期、主机名（SAN/CN/通配符）与 EKU
+//   - 返回 1 = 通过，0 = 失败
+// ===================================================================
+
+import arch.asm
+import arch.pe
+
+var CRYPT32_DLL: string = "crypt32.dll"
+
+var RC_CREATE_CTX: int = -1
+var RC_OPEN_STORE: int = -1
+var RC_ADD_CERT: int = -1
+var RC_GET_CHAIN: int = -1
+var RC_VERIFY_POL: int = -1
+var RC_FREE_CHAIN: int = -1
+var RC_FREE_CTX: int = -1
+var RC_CLOSE_STORE: int = -1
+
+public fn void rt_cert_imports(PeImage p){
+	RC_CREATE_CTX = pe.pe_import_from(p, CRYPT32_DLL, "CertCreateCertificateContext")
+	RC_OPEN_STORE = pe.pe_import_from(p, CRYPT32_DLL, "CertOpenStore")
+	RC_ADD_CERT = pe.pe_import_from(p, CRYPT32_DLL, "CertAddEncodedCertificateToStore")
+	RC_GET_CHAIN = pe.pe_import_from(p, CRYPT32_DLL, "CertGetCertificateChain")
+	RC_VERIFY_POL = pe.pe_import_from(p, CRYPT32_DLL, "CertVerifyCertificateChainPolicy")
+	RC_FREE_CHAIN = pe.pe_import_from(p, CRYPT32_DLL, "CertFreeCertificateChain")
+	RC_FREE_CTX = pe.pe_import_from(p, CRYPT32_DLL, "CertFreeCertificateContext")
+	RC_CLOSE_STORE = pe.pe_import_from(p, CRYPT32_DLL, "CertCloseStore")
+}
+
+// in:  rcx = host (ASCII NUL 串), rdx = chain_sb 句柄（[len:4][cap:4][ptr:4/8]）
+// out: rax = 1 校验通过 / 0 校验失败
+// 仅使用低 8 个 GPR，全程用独立 rbp 帧与栈上结构，线程安全且 x86 / x64 通用。
+public fn void rt_cert_emit_verify_chain(Asm a, PeImage p){
+	var l_cleanup = asm.asm_label(a)
+	var l_utf_lp = asm.asm_label(a)
+	var l_utf_done = asm.asm_label(a)
+	var l_mid_lp = asm.asm_label(a)
+	var l_mid_done = asm.asm_label(a)
+	var l_no_chain = asm.asm_label(a)
+	var l_no_store = asm.asm_label(a)
+	var l_no_leaf = asm.asm_label(a)
+
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RBP)
+	asm.mov_rr(a, asm.RBP, asm.RSP)
+	asm.sub_ri(a, asm.RSP, 720)
+
+	// 清零控制槽与 4 个 CryptoAPI 结构体（[rbp-192 .. rbp-1] = 192 字节 = 48 dword）
+	asm.lea(a, asm.RDI, asm.RBP, -192)
+	asm.mov_ri(a, asm.RAX, 0)
+	var l_z = asm.asm_label(a)
+	var l_zd = asm.asm_label(a)
+	asm.asm_bind(a, l_z)
+	asm.cmp_ri(a, asm.RAX, 192)
+	asm.jcc(a, asm.CC_GE, l_zd, 0)
+	asm.mov_rr(a, asm.RBX, asm.RDI)
+	asm.add_rr(a, asm.RBX, asm.RAX)
+	asm.mov_mi(a, asm.RBX, 0, 0)
+	asm.add_ri(a, asm.RAX, 4)
+	asm.jmp_rel32(a, l_z, 0)
+	asm.asm_bind(a, l_zd)
+
+	// 保存入参并做基本合法性检查
+	asm.mov_mr(a, asm.RBP, -8, asm.RCX)          // host
+	asm.test_rr(a, asm.RCX, asm.RCX)
+	asm.jcc(a, asm.CC_E, l_cleanup, 0)
+	asm.movzx_mem(a, asm.RAX, asm.RCX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, l_cleanup, 0)
+	asm.test_rr(a, asm.RDX, asm.RDX)
+	asm.jcc(a, asm.CC_E, l_cleanup, 0)
+
+	asm.mov_rm32(a, asm.RAX, asm.RDX, 0)         // sb.len
+	asm.mov_rm(a, asm.RBX, asm.RDX, 8)           // sb.ptr
+	asm.cmp_ri(a, asm.RAX, 4)
+	asm.jcc(a, asm.CC_L, l_cleanup, 0)
+	asm.test_rr(a, asm.RBX, asm.RBX)
+	asm.jcc(a, asm.CC_E, l_cleanup, 0)
+	asm.mov_mr(a, asm.RBP, -16, asm.RBX)         // data_ptr
+	asm.mov_mr(a, asm.RBP, -24, asm.RAX)         // data_len
+
+	// host ASCII -> UTF-16LE（[rbp-704]，最多 255 字符 + NUL）
+	asm.mov_rm(a, asm.RSI, asm.RBP, -8)
+	asm.lea(a, asm.RDI, asm.RBP, -704)
+	asm.xor_rr(a, asm.RCX, asm.RCX)
+	asm.asm_bind(a, l_utf_lp)
+	asm.cmp_ri(a, asm.RCX, 255)
+	asm.jcc(a, asm.CC_GE, l_utf_done, 0)
+	asm.mov_rr(a, asm.RAX, asm.RSI)
+	asm.add_rr(a, asm.RAX, asm.RCX)
+	asm.movzx_mem(a, asm.RAX, asm.RAX)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, l_utf_done, 0)
+	asm.mov_br(a, asm.RDI, 0, asm.RAX)
+	asm.mov_bmi(a, asm.RDI, 1, 0)
+	asm.add_ri(a, asm.RDI, 2)
+	asm.inc_r(a, asm.RCX)
+	asm.jmp_rel32(a, l_utf_lp, 0)
+	asm.asm_bind(a, l_utf_done)
+	asm.mov_bmi(a, asm.RDI, 0, 0)
+	asm.mov_bmi(a, asm.RDI, 1, 0)
+
+	// 解析第 0 张（叶证书）：len3_be + der
+	asm.mov_rm(a, asm.RBX, asm.RBP, -16)         // data_ptr
+	asm.movzx_mem(a, asm.RSI, asm.RBX)
+	asm.shl_ri(a, asm.RSI, 16)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.inc_r(a, asm.RAX)
+	asm.movzx_mem(a, asm.RAX, asm.RAX)
+	asm.shl_ri(a, asm.RAX, 8)
+	asm.or_rr(a, asm.RSI, asm.RAX)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.add_ri(a, asm.RAX, 2)
+	asm.movzx_mem(a, asm.RAX, asm.RAX)
+	asm.or_rr(a, asm.RSI, asm.RAX)               // rsi = clen
+	asm.cmp_ri(a, asm.RSI, 1)
+	asm.jcc(a, asm.CC_L, l_cleanup, 0)
+	asm.mov_rr(a, asm.RAX, asm.RSI)
+	asm.add_ri(a, asm.RAX, 3)
+	asm.mov_rm(a, asm.RCX, asm.RBP, -24)         // data_len
+	asm.cmp_rr(a, asm.RAX, asm.RCX)
+	asm.jcc(a, asm.CC_G, l_cleanup, 0)
+	asm.mov_mr(a, asm.RBP, -32, asm.RAX)         // pos = 3 + clen
+
+	// CertCreateCertificateContext(X509_ASN_ENCODING|PKCS_7_ASN_ENCODING, ptr+3, clen)
+	asm.add_ri(a, asm.RBX, 3)
+	asm.win_arg_i(a, 0x00010001)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_arg_r(a, asm.RSI)
+	asm.win_call(a, pe.pe_iat_addr(p, RC_CREATE_CTX), 3)
+	asm.mov_mr(a, asm.RBP, -40, asm.RAX)         // pLeaf
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, l_cleanup, 0)
+
+	// CertOpenStore(CERT_STORE_PROV_MEMORY=2, 0, 0, 0, 0)
+	asm.win_arg_i(a, 2)
+	asm.win_arg_i(a, 0)
+	asm.win_arg_i(a, 0)
+	asm.win_arg_i(a, 0)
+	asm.win_arg_i(a, 0)
+	asm.win_call(a, pe.pe_iat_addr(p, RC_OPEN_STORE), 5)
+	asm.mov_mr(a, asm.RBP, -48, asm.RAX)         // hStore
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, l_cleanup, 0)
+
+	// 将链中后续中间证书逐一加入内存证书库
+	asm.asm_bind(a, l_mid_lp)
+	asm.mov_rm(a, asm.RAX, asm.RBP, -32)         // pos
+	asm.add_ri(a, asm.RAX, 3)
+	asm.mov_rm(a, asm.RCX, asm.RBP, -24)         // data_len
+	asm.cmp_rr(a, asm.RAX, asm.RCX)
+	asm.jcc(a, asm.CC_G, l_mid_done, 0)
+
+	asm.mov_rm(a, asm.RBX, asm.RBP, -16)         // data_ptr
+	asm.mov_rm(a, asm.RCX, asm.RBP, -32)         // pos
+	asm.add_rr(a, asm.RBX, asm.RCX)              // rbx = data_ptr + pos
+	asm.movzx_mem(a, asm.RSI, asm.RBX)
+	asm.shl_ri(a, asm.RSI, 16)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.inc_r(a, asm.RAX)
+	asm.movzx_mem(a, asm.RAX, asm.RAX)
+	asm.shl_ri(a, asm.RAX, 8)
+	asm.or_rr(a, asm.RSI, asm.RAX)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.add_ri(a, asm.RAX, 2)
+	asm.movzx_mem(a, asm.RAX, asm.RAX)
+	asm.or_rr(a, asm.RSI, asm.RAX)               // rsi = clen
+	asm.cmp_ri(a, asm.RSI, 1)
+	asm.jcc(a, asm.CC_L, l_mid_done, 0)
+
+	asm.mov_rm(a, asm.RAX, asm.RBP, -32)
+	asm.add_ri(a, asm.RAX, 3)
+	asm.add_rr(a, asm.RAX, asm.RSI)
+	asm.mov_rm(a, asm.RCX, asm.RBP, -24)
+	asm.cmp_rr(a, asm.RAX, asm.RCX)
+	asm.jcc(a, asm.CC_G, l_mid_done, 0)
+	asm.mov_mr(a, asm.RBP, -32, asm.RAX)         // pos += 3 + clen
+
+	asm.lea(a, asm.RDI, asm.RBX, 3)              // rdi = cert DER ptr
+	asm.mov_rm(a, asm.RBX, asm.RBP, -48)         // rbx = hStore
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_arg_i(a, 0x00010001)
+	asm.win_arg_r(a, asm.RDI)
+	asm.win_arg_r(a, asm.RSI)
+	asm.win_arg_i(a, 2)                          // CERT_STORE_ADD_USE_EXISTING
+	asm.win_arg_i(a, 0)
+	asm.win_call(a, pe.pe_iat_addr(p, RC_ADD_CERT), 6)
+	asm.jmp_rel32(a, l_mid_lp, 0)
+	asm.asm_bind(a, l_mid_done)
+
+	// CERT_CHAIN_PARA：x64=32B / x86=16B（其余字段已清零）
+	var cp_sz = 16
+	if asm.is64(a) { cp_sz = 32 }
+	asm.mov_mi(a, asm.RBP, -96, cp_sz)
+
+	// CertGetCertificateChain(NULL, pLeaf, NULL, hStore, &chainPara, 0, NULL, &pChain)
+	asm.mov_rm(a, asm.RBX, asm.RBP, -40)
+	asm.mov_rm(a, asm.RSI, asm.RBP, -48)
+	asm.lea(a, asm.RDI, asm.RBP, -96)
+	asm.lea(a, asm.RDX, asm.RBP, -56)
+	asm.win_arg_i(a, 0)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_arg_i(a, 0)
+	asm.win_arg_r(a, asm.RSI)
+	asm.win_arg_r(a, asm.RDI)
+	asm.win_arg_i(a, 0)
+	asm.win_arg_i(a, 0)
+	asm.win_arg_r(a, asm.RDX)
+	asm.win_call(a, pe.pe_iat_addr(p, RC_GET_CHAIN), 8)
+	asm.sext_rax(a)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, l_cleanup, 0)
+	asm.mov_rm(a, asm.RBX, asm.RBP, -56)
+	asm.test_rr(a, asm.RBX, asm.RBX)
+	asm.jcc(a, asm.CC_E, l_cleanup, 0)
+
+	// SSL_EXTRA_CERT_CHAIN_POLICY_PARA：x64=24B(pwsz@+16) / x86=16B(pwsz@+12)
+	var ssl_sz = 16
+	var ssl_host_off = 12
+	var pol_sz = 12
+	var stat_sz = 20
+	if asm.is64(a) {
+		ssl_sz = 24
+		ssl_host_off = 16
+		pol_sz = 16
+		stat_sz = 24
+	}
+	asm.mov_mi(a, asm.RBP, -128, ssl_sz)
+	asm.mov_mi(a, asm.RBP, -124, 2)              // AUTHTYPE_SERVER = 2
+	asm.lea(a, asm.RAX, asm.RBP, -704)           // host_utf16
+	asm.mov_mr(a, asm.RBP, -128 + ssl_host_off, asm.RAX)
+
+	// CERT_CHAIN_POLICY_PARA：pvExtraPolicyPara 在 +8（x86/x64 一致）
+	asm.mov_mi(a, asm.RBP, -160, pol_sz)
+	asm.lea(a, asm.RAX, asm.RBP, -128)
+	asm.mov_mr(a, asm.RBP, -152, asm.RAX)
+
+	// CERT_CHAIN_POLICY_STATUS：dwError 在 +4
+	asm.mov_mi(a, asm.RBP, -192, stat_sz)
+
+	// CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL=4, pChain, &polPara, &polStatus)
+	asm.mov_rm(a, asm.RBX, asm.RBP, -56)
+	asm.lea(a, asm.RSI, asm.RBP, -160)
+	asm.lea(a, asm.RDI, asm.RBP, -192)
+	asm.win_arg_i(a, 4)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_arg_r(a, asm.RSI)
+	asm.win_arg_r(a, asm.RDI)
+	asm.win_call(a, pe.pe_iat_addr(p, RC_VERIFY_POL), 4)
+	asm.sext_rax(a)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, l_cleanup, 0)
+
+	asm.mov_rm32(a, asm.RAX, asm.RBP, -188)      // policyStatus.dwError
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_NE, l_cleanup, 0)
+	asm.mov_mi(a, asm.RBP, -64, 1)               // result = 1
+
+	asm.asm_bind(a, l_cleanup)
+	asm.mov_rm(a, asm.RBX, asm.RBP, -56)
+	asm.test_rr(a, asm.RBX, asm.RBX)
+	asm.jcc(a, asm.CC_E, l_no_chain, 0)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_call(a, pe.pe_iat_addr(p, RC_FREE_CHAIN), 1)
+	asm.asm_bind(a, l_no_chain)
+
+	asm.mov_rm(a, asm.RBX, asm.RBP, -48)
+	asm.test_rr(a, asm.RBX, asm.RBX)
+	asm.jcc(a, asm.CC_E, l_no_store, 0)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_arg_i(a, 0)
+	asm.win_call(a, pe.pe_iat_addr(p, RC_CLOSE_STORE), 2)
+	asm.asm_bind(a, l_no_store)
+
+	asm.mov_rm(a, asm.RBX, asm.RBP, -40)
+	asm.test_rr(a, asm.RBX, asm.RBX)
+	asm.jcc(a, asm.CC_E, l_no_leaf, 0)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_call(a, pe.pe_iat_addr(p, RC_FREE_CTX), 1)
+	asm.asm_bind(a, l_no_leaf)
+
+	asm.mov_rm32(a, asm.RAX, asm.RBP, -64)
+	asm.mov_rr(a, asm.RSP, asm.RBP)
+	asm.pop_r(a, asm.RBP)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}

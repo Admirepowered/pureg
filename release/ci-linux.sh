@@ -7,7 +7,7 @@
 #   ./release/ci-linux.sh dist/pureg-linux.elf   # 用指定二进制，跳过下载
 #
 # 环境变量：
-#   RELEASE_TAG          默认 v0.1.8
+#   RELEASE_TAG          默认 v0.2.0
 #   GITHUB_REPOSITORY    默认 Admirepowered/pureg
 #
 # 验证内容：
@@ -19,7 +19,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-TAG="${RELEASE_TAG:-v0.1.8}"
+TAG="${RELEASE_TAG:-v0.2.0}"
 REPO="${GITHUB_REPOSITORY:-Admirepowered/pureg}"
 BIN="${1:-}"
 
@@ -161,7 +161,9 @@ fn void main(){
 	var out: int[:] = [0]
 	var got = chan.recv(ch, out)
 	sched.wait_all()
-	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && cr == 15 && got == 1 && out[0] == 42 {
+	var fv = (1.5 + 2.5) * 2.0
+	var host_ok = x509.match_pattern("*.pureg.test", "api.pureg.test")
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && cr == 15 && got == 1 && out[0] == 42 && fv == 8.0 && host_ok {
 		os.print("EMBED_OK\n")
 		return
 	}
@@ -179,10 +181,10 @@ if [ "$EOUT" != "EMBED_OK" ]; then
 fi
 echo "  OK"
 
-# ---------- 2.8 并发（协程 / 线程 / 调度器） ----------
+# ---------- 2.8 浮点 / X.509 / 并发与网络调度 ----------
 echo
-echo "== 并发测试（co / thread / sched）=="
-for c in co thread sched; do
+echo "== 浮点 / X.509 / 并发与网络调度测试 =="
+for c in float_t x509_t co thread sched netpoll; do
   "$NEW_BIN" --target=linux -o "$WORK/$c.elf" "tests/$c.pg"
   chmod +x "$WORK/$c.elf"
   set +e

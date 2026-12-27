@@ -1,0 +1,113 @@
+// tests/x509_t.pg — X.509 证书解析、主机名匹配、RSA PKCS#1 / PSS、ECDSA P-256 与证书链校验测试
+
+import net.bytes
+import net.x509
+
+var FAILS: int = 0
+
+fn void check(bool ok, string msg){
+	if !ok {
+		os.print("FAIL: " + msg + "\n")
+		FAILS = FAILS + 1
+	}
+}
+
+fn string ca_b64(){
+	return "MIIDGzCCAgOgAwIBAgIUX46On/RX5W2O9OK8dIfBJL7jU0UwDQYJKoZIhvcNAQELBQAwHTEbMBkGA1UEAwwSUHVyZUcgVGVzdCBSb290IENBMB4XDTI2MTIyNzExMDMzNVoXDTM2MTIyNDExMDMzNVowHTEbMBkGA1UEAwwSUHVyZUcgVGVzdCBSb290IENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvhIDqO97EhtRcWtLBaufiwJTGb9axPbtKhFIKcVmJPw3W5DPc89YRs00ofmVCHpJtxBxssWwM9sUWYELhRgF5C1wIGrJ88NerqEJQWmB/qd8i2yLQZ3YQ8hS+z688J5A8hOKH794d8EDxC94QAtkeywkJmfvfTqFPjfMqDfgVWqn81pWY+IRZ0ewXwB6nWS40XM5shcz8JL8Su8qhSSW2CR/Qo1AT57+A4ylQ5nget6klMQVrfmKOkliTcDG7k3BoB+c/fQWpEYpgrDK+5KN+sVftz3dlL2PBS5/wECwmjm5whulWxXIqEeAj2IPtyXIrF5H+5DNrVrsOYN9KxT88wIDAQABo1MwUTAdBgNVHQ4EFgQUPS786nXdxrHBubIVUVjxkVebl8wwHwYDVR0jBBgwFoAUPS786nXdxrHBubIVUVjxkVebl8wwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAqUh3II4UfIElep5uGUjIAPwNQEGt2fVD8P4nQbGUYNzYCGH8XUAOsMiRbOzxwAaSRpw06a2MolAVywdhXFkYERiOQbQRO1JIdsV6VLoZNTdTHI8sLa2DNPg+dB0nPuzNi9NTMkfeSBdSLlNdcNOxJ3V+K+ffBepTUXpMPCptqvezXSfFE15/aq6InFZDNPt+gmL/3Am7M7cLe/ZcY4eZu1uF03gEXMlsEhnnwkktA3SLVdTtKGzLHBjdp6oR8+jT/tjnYMiSqYfav1vhuHGaOVP1jrA9bcmROGcgp/TDa7X8BvPuGkACVmcC3BRI8RBpEte4wazxR8Xdi7iU8d1CXQ=="
+}
+
+fn string leaf_b64(){
+	return "MIIDQTCCAimgAwIBAgIUNrE8QdfhrBZXLogDXdie59ZaBdkwDQYJKoZIhvcNAQELBQAwHTEbMBkGA1UEAwwSUHVyZUcgVGVzdCBSb290IENBMB4XDTI2MTIyNzExMDMzNVoXDTM2MTIyNDExMDMzNVowGzEZMBcGA1UEAwwQYXBwLmV4YW1wbGUudGVzdDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALfaeFAgmP5kOHTo6ZIWNfZZZyonItynRU2D5gFc86HYjR9GtCTz9QajzCfVtMMKv75cl4XgiLAK2MkUMgTccGm2NPjZ1CrkTzDXrfgUJcI5l4MrHxsGsFMeXgwTe4EC/6TBCmRcpsIMOU/nygwiADAKNq2IAdzR9xHUgcgmrxQay/g88yn01oXRkXMkBnh79lP5rm4gjnodUUSNicJDleYmMNZ3jkttexzgwHR3f5gWYvxEVviJEGs2UKhOEF+/I94dexufjl/yRc4iouzF15QkVcmZjsoa0aLGuIMlL79LsFMmoSlzcTsLopd0UbkJu/9TMwIC93i6iMp91uHrpkECAwEAAaN7MHkwCQYDVR0TBAIwADAsBgNVHREEJTAjgg4qLmV4YW1wbGUudGVzdIILcHVyZWcubG9jYWyHBH8AAAEwHQYDVR0OBBYEFHVhA8ckDh/DTM92kkZD9E+3JXDGMB8GA1UdIwQYMBaAFD0u/Op13caxwbmyFVFY8ZFXm5fMMA0GCSqGSIb3DQEBCwUAA4IBAQB9EptL93kBrmMeA+1uCw/tRdy8qH3u8w9sNbV/FzkBj4o2wrOxQ50k/1tgjrlNjN8LoHD1NWTA6Yw72iTt3KP2iCaOlTO7yBww1X6/KSDakf+EJSBMU7bjruBp8R+bTUmOgBqMdALj5E+fOh65CQApy6bIUk/xgzhb23nwMRehNaswG+LoA5tH0SVebX2a9To10MKpCq4mtbEZYEA3W9jUC3ELFWSVNRRM4bRzeabR0Cfum3yW5l7Lcl7/bncqFY8EbNHaaB5LKCwN8Zf87EtYNSO7oMPf49qsaJFMdeycplDxtsIqjgTwuGiHAA1efYrOZi1s4X08qniISGKT7ZSo"
+}
+
+fn string ec_b64(){
+	return "MIIBnjCCAUWgAwIBAgIUL8YusC22Ne/krgpSyRFPAxq+MD8wCgYIKoZIzj0EAwIwGDEWMBQGA1UEAwwNZWMucHVyZWcudGVzdDAeFw0yNjEyMjcxMTAzMzVaFw0zNjEyMjQxMTAzMzVaMBgxFjAUBgNVBAMMDWVjLnB1cmVnLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATPt4LE+b7FBA9ktleCWjibld6A4hq18ZX1wGCCx0H8Jv0KlFtd6vd0j9LyYCPZ7+E56/p97qUWmC+KBLTh9eZbo20wazAdBgNVHQ4EFgQUQIkfeEtUrjxwCJmqrXmJGkrALIswHwYDVR0jBBgwFoAUQIkfeEtUrjxwCJmqrXmJGkrALIswDwYDVR0TAQH/BAUwAwEB/zAYBgNVHREEETAPgg1lYy5wdXJlZy50ZXN0MAoGCCqGSM49BAMCA0cAMEQCIE+8ob5fgDY6/S5aRb4Rayc1Qlwyacq/dX8bpour7tQrAiBUly8vfADSq5zN0DO1V5O8V8M6tm6qmIRXIAK6kpCjKg=="
+}
+
+fn string pss_sig_b64(){
+	return "KXutP/PkiMWEtjAN9hxwRPHUcIxy5mQIFV0JnkhOyh6row9k8BKFsIm1F055O9mNm7QyB1YPF4zi8IM7dqkSGZJnqtW6SR3j3b3Jg9tI3jbHbK6GzRywnrdYBcgo8HBSo+1tGE2GwtpYvPMDVrRauVtSGnJG1TN+fMmAXSY0BFg/PU4N8rU1/QiNWwKPIhz6zS6eHi9l8LtTsUAKfm4Miu4C3ZOLMQJr2RZBmTRNvnvzbRdTiqv5JQOdrOuyx00G2EymtmrXaPKt/CjklgpQrB1EeASUwu15sYwMSiiFos2AmRPbjHayQuVK18bmlluRUQlkiPjGslVV7fB+lJhmgA=="
+}
+
+fn string ec_sig_b64(){
+	return "MEUCIFCjyBwDxGHt7bUhevkyCsX7kCQez6P4wkc3O+0Wo6YCAiEA7rYkXs2hquVIcCUQqbKoLTJLAm0gFVky+gdxyajk7qo="
+}
+
+fn void main(){
+	var ca_s = ca_b64()
+	var leaf_s = leaf_b64()
+	var ec_s = ec_b64()
+	var pss_s = pss_sig_b64()
+	var ecs_s = ec_sig_b64()
+
+	var ca_der = x509.base64_decode(ca_s, 0, ca_s.len())
+	var leaf_der = x509.base64_decode(leaf_s, 0, leaf_s.len())
+	var ec_der = x509.base64_decode(ec_s, 0, ec_s.len())
+	var pss_sig = x509.base64_decode(pss_s, 0, pss_s.len())
+	var ec_sig = x509.base64_decode(ecs_s, 0, ecs_s.len())
+
+	// 1) X.509 解析
+	var ca = x509.parse_cert(ca_der)
+	var leaf = x509.parse_cert(leaf_der)
+	var ec = x509.parse_cert(ec_der)
+	check(ca.ok && ca.is_ca && ca.key_type == x509.KEY_RSA, "parse RSA CA")
+	check(leaf.ok && !leaf.is_ca && leaf.key_type == x509.KEY_RSA, "parse RSA leaf")
+	check(ec.ok && ec.is_ca && ec.key_type == x509.KEY_EC_P256 && ec.ec_pub.len() == 65, "parse EC P-256 cert")
+	check(leaf.cn == "app.example.test", "leaf CN=" + leaf.cn)
+	check(leaf.san_dns.len() == 2 && leaf.san_ips.len() == 1, "leaf SAN counts")
+
+	// 2) 主机名 / 通配符 / IPv4 匹配（RFC 6125）
+	check(x509.match_host(leaf, "api.example.test"), "wildcard match")
+	check(x509.match_host(leaf, "API.EXAMPLE.TEST."), "case + trailing dot match")
+	check(x509.match_host(leaf, "pureg.local"), "exact SAN match")
+	check(x509.match_host(leaf, "127.0.0.1"), "IPv4 SAN match")
+	check(!x509.match_host(leaf, "example.test"), "wildcard must not match apex")
+	check(!x509.match_host(leaf, "a.b.example.test"), "wildcard must not match multi-label")
+	check(!x509.match_host(leaf, "127.0.0.2"), "wrong IPv4 rejected")
+	check(!x509.match_host(leaf, "evil.other.test"), "wrong host rejected")
+
+	// 3) RSA PKCS#1 v1.5 证书签名校验 + 篡改拒绝
+	check(x509.verify_cert_sig(leaf, ca), "RSA PKCS1 leaf signed by CA")
+	check(x509.verify_cert_sig(ca, ca), "RSA PKCS1 CA self-signed")
+	var bad_leaf_der = bytes.clone(leaf_der)
+	bad_leaf_der[bad_leaf_der.len() - 1] = bad_leaf_der[bad_leaf_der.len() - 1] ^ 0x01
+	var bad_leaf = x509.parse_cert(bad_leaf_der)
+	check(!x509.verify_cert_sig(bad_leaf, ca), "tampered RSA cert sig rejected")
+
+	// 4) RSA-PSS SHA-256（TLS 1.3 CertificateVerify 同款 scheme 0x0804）
+	var msg = bytes.from_str("pureg-pss-test-vector")
+	check(x509.verify_tls_sig(leaf, 0x0804, msg, pss_sig), "RSA-PSS SHA-256 valid")
+	var bad_msg = bytes.from_str("pureg-pss-test-vectoX")
+	check(!x509.verify_tls_sig(leaf, 0x0804, bad_msg, pss_sig), "RSA-PSS wrong msg rejected")
+	var bad_pss = bytes.clone(pss_sig)
+	bad_pss[10] = bad_pss[10] ^ 0x80
+	check(!x509.verify_tls_sig(leaf, 0x0804, msg, bad_pss), "RSA-PSS tampered sig rejected")
+
+	// 5) ECDSA P-256 SHA-256 证书签名 + TLS 签名（scheme 0x0403）
+	check(x509.verify_cert_sig(ec, ec), "ECDSA P-256 cert self-signed")
+	check(x509.verify_tls_sig(ec, 0x0403, msg, ec_sig), "ECDSA P-256 sig valid")
+	check(!x509.verify_tls_sig(ec, 0x0403, bad_msg, ec_sig), "ECDSA P-256 wrong msg rejected")
+	var bad_ec = bytes.clone(ec_sig)
+	bad_ec[bad_ec.len() - 1] = bad_ec[bad_ec.len() - 1] ^ 0x04
+	check(!x509.verify_tls_sig(ec, 0x0403, msg, bad_ec), "ECDSA P-256 tampered sig rejected")
+
+	// 6) PEM 解析与 PureG 完整证书链校验（verify_chain_with_roots）
+	var pem = "-----BEGIN CERTIFICATE-----\n" + ca_s + "\n-----END CERTIFICATE-----\n"
+	var roots = x509.parse_pem_bundle(pem)
+	check(roots.items.len() == 1, "parse_pem_bundle count==1")
+
+	var chain = x509.cert_list_new()
+	x509.cert_list_push(chain, leaf_der)
+	var valid_ts = 1800000000          // 2027-01-15（在 2026..2036 有效期内）
+	check(x509.verify_chain_with_roots("api.example.test", chain, roots, valid_ts), "chain valid with trusted root")
+	check(!x509.verify_chain_with_roots("wrong.other.test", chain, roots, valid_ts), "chain rejects wrong host")
+	check(!x509.verify_chain_with_roots("api.example.test", chain, roots, 1700000000), "chain rejects not-yet-valid")
+	check(!x509.verify_chain_with_roots("api.example.test", chain, roots, 2145000000), "chain rejects expired")
+	var empty_roots = ParsedCertList.new()
+	check(!x509.verify_chain_with_roots("api.example.test", chain, empty_roots, valid_ts), "chain rejects untrusted root")
+
+	// 7) 走系统根证书库：未安装的自建 CA 必须被 Windows crypt32 / Linux 系统 CA 拒绝
+	check(!x509.verify_chain("api.example.test", chain), "system trust store rejects untrusted test CA")
+
+	os.print("x509_t: fails=" + FAILS.str() + "\n")
+	if FAILS != 0 { os.exit(1) }
+}

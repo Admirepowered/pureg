@@ -5,7 +5,7 @@
 # 引导编译器来源（按顺序）：
 #   1. --boot <路径> 指定
 #   2. 仓库里已有的 build/pg-linux.elf
-#   3. 从 GitHub Release 下载（RELEASE_TAG，默认 v0.1.8）
+#   3. 从 GitHub Release 下载（RELEASE_TAG，默认 v0.2.0）
 # 之后反复自举直到连续两代哈希相同（fixpoint），产物放 build/pg-linux.elf。
 #
 # 用法：
@@ -22,7 +22,7 @@ cd "$ROOT"
 BOOT=""
 TEST=0
 CLEAN=0
-TAG="${RELEASE_TAG:-v0.1.8}"
+TAG="${RELEASE_TAG:-v0.2.0}"
 REPO="${GITHUB_REPOSITORY:-Admirepowered/pureg}"
 
 while [ $# -gt 0 ]; do
@@ -136,7 +136,7 @@ if [ "$TEST" = "1" ]; then
   mkdir -p build/rt
   # 说明：net_hash / net_aes 含超长数组字面量与巨型字符串常量，
   # Linux 目标编译器目前编它们会段错误（既有问题），暂不列入。
-  for t in lpi asm_t i64 sb x25519_t hkdf_t p256_t p256e co thread sched; do
+  for t in lpi asm_t i64 float_t sb x25519_t hkdf_t p256_t p256e x509_t co thread sched netpoll; do
     out="build/rt/$t.elf"
     rm -f "$out"
     if ! ./build/pg-linux.elf --target=linux -o "$out" "tests/$t.pg" >/dev/null 2>&1; then
@@ -177,7 +177,9 @@ fn void main(){
 	var out: int[:] = [0]
 	var got = chan.recv(ch, out)
 	sched.wait_all()
-	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && bc.len() == 2 && cr == 15 && got == 1 && out[0] == 42 {
+	var fv = (1.5 + 2.5) * 2.0
+	var host_ok = x509.match_pattern("*.pureg.test", "api.pureg.test")
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && bc.len() == 2 && cr == 15 && got == 1 && out[0] == 42 && fv == 8.0 && host_ok {
 		os.print("EMBED_OK\n")
 		return
 	}

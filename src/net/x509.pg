@@ -1,0 +1,909 @@
+// ===================================================================
+// x509 —— X.509 v3 证书解析、主机名匹配与系统根证书链校验
+//
+// 证书链信任根策略（走系统根证书库）：
+//   - Windows（x64 / x86）：优先调用 os.verifyCertChain(host, chain_sb)，
+//     底层直接走 Windows crypt32.dll（CertGetCertificateChain +
+//     CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL)），
+//     使用系统根证书存储、原生校验链/有效期/主机名/EKU。
+//   - Linux（ELF64）：os.verifyCertChain 返回 -1，本模块自动加载系统
+//     CA PEM 束（/etc/ssl/certs/ca-certificates.crt 等），以 PureG
+//     完成 X.509 链、BasicConstraints、有效期、主机名与 RSA / ECDSA P-256 签名校验。
+//   - 也提供公开的 verify_chain_with_roots(host, certs, roots, now_unix)，
+//     供单元测试与自定义 CA 场景在三端通用验证。
+// ===================================================================
+import bytes
+import sha256
+import sha512
+import rsa
+import p256
+
+// 签名算法编号
+var ALG_UNKNOWN: int = 0
+var ALG_RSA_SHA256: int = 1
+var ALG_RSA_SHA384: int = 2
+var ALG_RSA_SHA512: int = 3
+var ALG_RSA_PSS_SHA256: int = 4
+var ALG_RSA_PSS_SHA384: int = 5
+var ALG_RSA_PSS_SHA512: int = 6
+var ALG_ECDSA_SHA256: int = 7
+var ALG_ECDSA_SHA384: int = 8
+
+// 公钥类型
+var KEY_UNKNOWN: int = 0
+var KEY_RSA: int = 1
+var KEY_EC_P256: int = 2
+
+struct DerNode {
+	public bool ok
+	public int tag
+	public int start_off
+	public int body_off
+	public int body_len
+	public int end_off
+}
+
+struct BytesItem {
+	public int[:] data
+}
+
+struct CertList {
+	public BytesItem[:] items
+}
+
+struct Cert {
+	public bool ok
+	public int[:] der
+	public int[:] tbs
+	public int sig_alg
+	public int pss_salt_len
+	public int[:] sig_bytes
+	public int[:] issuer_der
+	public int[:] subject_der
+	// 有效期采用 (YYYYMMDD, HHMMSS) 表示，避免 32 位 x86 在 2038 年后溢出
+	public int nb_day
+	public int nb_sec
+	public int na_day
+	public int na_sec
+	public int key_type
+	public int[:] rsa_n
+	public int[:] rsa_e
+	public int[:] ec_pub
+	public bool is_ca
+	public int path_len
+	public string[:] san_dns
+	public string[:] san_ips
+	public string cn
+}
+
+struct ParsedCertList {
+	public Cert[:] items
+}
+
+var X509_ERR: string = ""
+
+public fn string last_error(){
+	return X509_ERR
+}
+
+fn void set_err(string m){
+	X509_ERR = m
+}
+
+public fn CertList cert_list_new(){
+	var cl = CertList.new()
+	return cl
+}
+
+public fn void cert_list_push(CertList cl, int[:] der){
+	var it = BytesItem.new()
+	it.data = der
+	cl.items.push(it)
+}
+
+// ===================================================================
+// ASN.1 DER TLV 读取器
+// ===================================================================
+public fn DerNode der_read(int[:] buf, int pos, int limit){
+	var nd = DerNode.new()
+	nd.ok = false
+	if pos < 0 || pos + 2 > limit || limit > buf.len() { return nd }
+	nd.start_off = pos
+	nd.tag = buf[pos]
+	var l0 = buf[pos + 1]
+	var off = pos + 2
+	var blen = 0
+	if (l0 & 0x80) == 0 {
+		blen = l0
+	} else {
+		var nb = l0 & 0x7F
+		if nb < 1 || nb > 4 { return nd }
+		if off + nb > limit { return nd }
+		var i = 0
+		while i < nb {
+			blen = (blen << 8) | buf[off + i]
+			i = i + 1
+		}
+		off = off + nb
+	}
+	if blen < 0 || off + blen > limit { return nd }
+	nd.body_off = off
+	nd.body_len = blen
+	nd.end_off = off + blen
+	nd.ok = true
+	return nd
+}
+
+fn bool oid_eq(int[:] buf, int off, int len, int[:] want){
+	if len != want.len() { return false }
+	return bytes.eq_n(buf, off, want, 0, len)
+}
+
+// 常见签名算法与扩展 OID 的 DER 值字节
+fn int parse_sig_alg(int[:] buf, int off, int end){
+	var oid = der_read(buf, off, end)
+	if !oid.ok || oid.tag != 0x06 { return ALG_UNKNOWN }
+	var o = oid.body_off
+	var l = oid.body_len
+
+	// 1.2.840.113549.1.1.11 sha256WithRSAEncryption
+	var o_r256: int[:] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]
+	if oid_eq(buf, o, l, o_r256) { return ALG_RSA_SHA256 }
+	// 1.2.840.113549.1.1.12 sha384WithRSAEncryption
+	var o_r384: int[:] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C]
+	if oid_eq(buf, o, l, o_r384) { return ALG_RSA_SHA384 }
+	// 1.2.840.113549.1.1.13 sha512WithRSAEncryption
+	var o_r512: int[:] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D]
+	if oid_eq(buf, o, l, o_r512) { return ALG_RSA_SHA512 }
+	// 1.2.840.10045.4.3.2 ecdsa-with-SHA256
+	var o_e256: int[:] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]
+	if oid_eq(buf, o, l, o_e256) { return ALG_ECDSA_SHA256 }
+	// 1.2.840.10045.4.3.3 ecdsa-with-SHA384
+	var o_e384: int[:] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]
+	if oid_eq(buf, o, l, o_e384) { return ALG_ECDSA_SHA384 }
+	// 1.2.840.113549.1.1.10 id-RSASSA-PSS
+	var o_pss: int[:] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A]
+	if oid_eq(buf, o, l, o_pss) {
+		var p = der_read(buf, oid.end_off, end)
+		if !p.ok || p.tag != 0x30 { return ALG_RSA_PSS_SHA256 }
+		var cur = p.body_off
+		var lim = p.end_off
+		while cur < lim {
+			var it = der_read(buf, cur, lim)
+			if !it.ok { break }
+			if it.tag == 0xA0 {
+				var hs = der_read(buf, it.body_off, it.end_off)
+				if hs.ok && hs.tag == 0x30 {
+					var ho = der_read(buf, hs.body_off, hs.end_off)
+					if ho.ok && ho.tag == 0x06 {
+						var h256: int[:] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
+						var h384: int[:] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]
+						var h512: int[:] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]
+						if oid_eq(buf, ho.body_off, ho.body_len, h256) { return ALG_RSA_PSS_SHA256 }
+						if oid_eq(buf, ho.body_off, ho.body_len, h384) { return ALG_RSA_PSS_SHA384 }
+						if oid_eq(buf, ho.body_off, ho.body_len, h512) { return ALG_RSA_PSS_SHA512 }
+					}
+				}
+			}
+			cur = it.end_off
+		}
+		return ALG_RSA_PSS_SHA256
+	}
+	return ALG_UNKNOWN
+}
+
+fn int parse_dec2(int[:] b, int off){
+	return (b[off] - 48) * 10 + (b[off + 1] - 48)
+}
+
+// 解析 UTCTime(0x17: YYMMDDHHMMSSZ) / GeneralizedTime(0x18: YYYYMMDDHHMMSSZ)
+fn bool parse_asn1_time(int[:] buf, DerNode nd, int[:] out2){
+	var o = nd.body_off
+	var l = nd.body_len
+	if nd.tag == 0x17 {
+		if l < 13 { return false }
+		var yy = parse_dec2(buf, o)
+		var yr = 2000 + yy
+		if yy >= 50 { yr = 1900 + yy }
+		var mo = parse_dec2(buf, o + 2)
+		var dd = parse_dec2(buf, o + 4)
+		var hh = parse_dec2(buf, o + 6)
+		var mi = parse_dec2(buf, o + 8)
+		var ss = parse_dec2(buf, o + 10)
+		out2[0] = yr * 10000 + mo * 100 + dd
+		out2[1] = hh * 10000 + mi * 100 + ss
+		return true
+	}
+	if nd.tag == 0x18 {
+		if l < 15 { return false }
+		var yr = parse_dec2(buf, o) * 100 + parse_dec2(buf, o + 2)
+		var mo = parse_dec2(buf, o + 4)
+		var dd = parse_dec2(buf, o + 6)
+		var hh = parse_dec2(buf, o + 8)
+		var mi = parse_dec2(buf, o + 10)
+		var ss = parse_dec2(buf, o + 12)
+		out2[0] = yr * 10000 + mo * 100 + dd
+		out2[1] = hh * 10000 + mi * 100 + ss
+		return true
+	}
+	return false
+}
+
+// Unix 时间戳 -> UTC (YYYYMMDD, HHMMSS)（Howard Hinnant civil_from_days，无浮点、32/64 位通用）
+public fn void unix_to_utc(int ts, int[:] out2){
+	var days = ts / 86400
+	var rem = ts % 86400
+	if rem < 0 {
+		rem = rem + 86400
+		days = days - 1
+	}
+	var z = days + 719468
+	var era = z / 146097
+	if z < 0 { era = (z - 146096) / 146097 }
+	var doe = z - era * 146097
+	var yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+	var y = yoe + era * 400
+	var doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+	var mp = (5 * doy + 2) / 153
+	var d = doy - (153 * mp + 2) / 5 + 1
+	var m = mp + 3
+	if mp >= 10 { m = mp - 9 }
+	if m <= 2 { y = y + 1 }
+	var hh = rem / 3600
+	var mi = (rem % 3600) / 60
+	var ss = rem % 60
+	out2[0] = y * 10000 + m * 100 + d
+	out2[1] = hh * 10000 + mi * 100 + ss
+}
+
+fn int cmp_date(int d1, int s1, int d2, int s2){
+	if d1 < d2 { return -1 }
+	if d1 > d2 { return 1 }
+	if s1 < s2 { return -1 }
+	if s1 > s2 { return 1 }
+	return 0
+}
+
+// 从 Subject Name SEQUENCE 中提取 CommonName (OID 2.5.4.3 = 55 04 03)
+fn string extract_cn(int[:] buf, int off, int end){
+	var o_cn: int[:] = [0x55, 0x04, 0x03]
+	var cur = off
+	while cur < end {
+		var rdn = der_read(buf, cur, end)
+		if !rdn.ok { break }
+		var p = rdn.body_off
+		while p < rdn.end_off {
+			var atv = der_read(buf, p, rdn.end_off)
+			if !atv.ok { break }
+			if atv.tag == 0x30 {
+				var oid = der_read(buf, atv.body_off, atv.end_off)
+				if oid.ok && oid.tag == 0x06 {
+					if oid_eq(buf, oid.body_off, oid.body_len, o_cn) {
+						var val = der_read(buf, oid.end_off, atv.end_off)
+						if val.ok {
+							return bytes.to_str_n(buf, val.body_off, val.body_len)
+						}
+					}
+				}
+			}
+			p = atv.end_off
+		}
+		cur = rdn.end_off
+	}
+	return ""
+}
+
+// 解析 SubjectPublicKeyInfo（RSA 或 ECDSA P-256）
+fn void parse_spki(int[:] buf, int off, int end, Cert c){
+	var alg = der_read(buf, off, end)
+	if !alg.ok || alg.tag != 0x30 { return }
+	var oid = der_read(buf, alg.body_off, alg.end_off)
+	if !oid.ok || oid.tag != 0x06 { return }
+	var bs = der_read(buf, alg.end_off, end)
+	if !bs.ok || bs.tag != 0x03 || bs.body_len < 2 { return }
+	if buf[bs.body_off] != 0 { return }
+	var ko = bs.body_off + 1
+	var ke = bs.end_off
+
+	// 1.2.840.113549.1.1.1 rsaEncryption
+	var o_rsa: int[:] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+	if oid_eq(buf, oid.body_off, oid.body_len, o_rsa) {
+		var seq = der_read(buf, ko, ke)
+		if !seq.ok || seq.tag != 0x30 { return }
+		var n_nd = der_read(buf, seq.body_off, seq.end_off)
+		if !n_nd.ok || n_nd.tag != 0x02 { return }
+		var e_nd = der_read(buf, n_nd.end_off, seq.end_off)
+		if !e_nd.ok || e_nd.tag != 0x02 { return }
+		c.key_type = KEY_RSA
+		c.rsa_n = bytes.slice(buf, n_nd.body_off, n_nd.body_len)
+		c.rsa_e = bytes.slice(buf, e_nd.body_off, e_nd.body_len)
+		return
+	}
+
+	// 1.2.840.10045.2.1 id-ecPublicKey + 1.2.840.10045.3.1.7 prime256v1
+	var o_ec: int[:] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
+	var o_p256: int[:] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+	if oid_eq(buf, oid.body_off, oid.body_len, o_ec) {
+		var curve = der_read(buf, oid.end_off, alg.end_off)
+		if curve.ok && curve.tag == 0x06 {
+			if oid_eq(buf, curve.body_off, curve.body_len, o_p256) {
+				if ke - ko == 65 {
+					if buf[ko] == 4 {
+						c.key_type = KEY_EC_P256
+						c.ec_pub = bytes.slice(buf, ko, 65)
+					}
+				}
+			}
+		}
+	}
+}
+
+// 解析 X.509 v3 Extensions（BasicConstraints + SubjectAltName）
+fn void parse_extensions(int[:] buf, int off, int end, Cert c){
+	var seq = der_read(buf, off, end)
+	if !seq.ok || seq.tag != 0x30 { return }
+	var o_bc: int[:] = [0x55, 0x1D, 0x13]       // 2.5.29.19 BasicConstraints
+	var o_san: int[:] = [0x55, 0x1D, 0x11]      // 2.5.29.17 SubjectAltName
+
+	var cur = seq.body_off
+	while cur < seq.end_off {
+		var ext = der_read(buf, cur, seq.end_off)
+		if !ext.ok || ext.tag != 0x30 { break }
+		var oid = der_read(buf, ext.body_off, ext.end_off)
+		if oid.ok && oid.tag == 0x06 {
+			var nx = der_read(buf, oid.end_off, ext.end_off)
+			if nx.ok && nx.tag == 0x01 {
+				// 跳过 critical BOOLEAN
+				nx = der_read(buf, nx.end_off, ext.end_off)
+			}
+			if nx.ok && nx.tag == 0x04 {
+				if oid_eq(buf, oid.body_off, oid.body_len, o_bc) {
+					var bc = der_read(buf, nx.body_off, nx.end_off)
+					if bc.ok && bc.tag == 0x30 && bc.body_len > 0 {
+						var b1 = der_read(buf, bc.body_off, bc.end_off)
+						if b1.ok && b1.tag == 0x01 && b1.body_len == 1 {
+							if buf[b1.body_off] != 0 { c.is_ca = true }
+							var b2 = der_read(buf, b1.end_off, bc.end_off)
+							if b2.ok && b2.tag == 0x02 && b2.body_len >= 1 && b2.body_len <= 2 {
+								var pl = 0
+								var pi = 0
+								while pi < b2.body_len {
+									pl = (pl << 8) | buf[b2.body_off + pi]
+									pi = pi + 1
+								}
+								c.path_len = pl
+							}
+						}
+					}
+				} else if oid_eq(buf, oid.body_off, oid.body_len, o_san) {
+					var san = der_read(buf, nx.body_off, nx.end_off)
+					if san.ok && san.tag == 0x30 {
+						var sp = san.body_off
+						while sp < san.end_off {
+							var gn = der_read(buf, sp, san.end_off)
+							if !gn.ok { break }
+							if gn.tag == 0x82 {
+								// dNSName
+								c.san_dns.push(bytes.to_str_n(buf, gn.body_off, gn.body_len))
+							} else if gn.tag == 0x87 && gn.body_len == 4 {
+								// iPAddress (IPv4)
+								var ip_s = buf[gn.body_off].str() + "." + buf[gn.body_off + 1].str() + "." +
+									buf[gn.body_off + 2].str() + "." + buf[gn.body_off + 3].str()
+								c.san_ips.push(ip_s)
+							}
+							sp = gn.end_off
+						}
+					}
+				}
+			}
+		}
+		cur = ext.end_off
+	}
+}
+
+// 解析单张 DER 编码的 X.509 证书
+public fn Cert parse_cert(int[:] der){
+	var c = Cert.new()
+	c.ok = false
+	c.key_type = KEY_UNKNOWN
+	c.sig_alg = ALG_UNKNOWN
+	c.pss_salt_len = -1
+	c.is_ca = false
+	c.path_len = -1
+	c.cn = ""
+	c.der = der
+
+	var top = der_read(der, 0, der.len())
+	if !top.ok || top.tag != 0x30 { return c }
+
+	var tbs = der_read(der, top.body_off, top.end_off)
+	if !tbs.ok || tbs.tag != 0x30 { return c }
+	c.tbs = bytes.slice(der, tbs.start_off, tbs.end_off - tbs.start_off)
+
+	var sig_alg_nd = der_read(der, tbs.end_off, top.end_off)
+	if !sig_alg_nd.ok || sig_alg_nd.tag != 0x30 { return c }
+	c.sig_alg = parse_sig_alg(der, sig_alg_nd.body_off, sig_alg_nd.end_off)
+
+	var sig_val = der_read(der, sig_alg_nd.end_off, top.end_off)
+	if !sig_val.ok || sig_val.tag != 0x03 || sig_val.body_len < 2 { return c }
+	if der[sig_val.body_off] != 0 { return c }
+	c.sig_bytes = bytes.slice(der, sig_val.body_off + 1, sig_val.body_len - 1)
+
+	// 解析 TBSCertificate 各字段
+	var cur = tbs.body_off
+	var lim = tbs.end_off
+	var nd = der_read(der, cur, lim)
+	if !nd.ok { return c }
+	// 可选 version [0] EXPLICIT
+	if nd.tag == 0xA0 {
+		cur = nd.end_off
+		nd = der_read(der, cur, lim)
+		if !nd.ok { return c }
+	}
+	// serialNumber INTEGER
+	if nd.tag != 0x02 { return c }
+	// signature AlgorithmIdentifier
+	nd = der_read(der, nd.end_off, lim)
+	if !nd.ok || nd.tag != 0x30 { return c }
+	// issuer Name
+	var iss = der_read(der, nd.end_off, lim)
+	if !iss.ok || iss.tag != 0x30 { return c }
+	c.issuer_der = bytes.slice(der, iss.start_off, iss.end_off - iss.start_off)
+	// validity SEQUENCE { notBefore, notAfter }
+	var val = der_read(der, iss.end_off, lim)
+	if !val.ok || val.tag != 0x30 { return c }
+	var nb = der_read(der, val.body_off, val.end_off)
+	if !nb.ok { return c }
+	var na = der_read(der, nb.end_off, val.end_off)
+	if !na.ok { return c }
+	var tmp = bytes.new_bytes(2)
+	if !parse_asn1_time(der, nb, tmp) { return c }
+	c.nb_day = tmp[0]
+	c.nb_sec = tmp[1]
+	if !parse_asn1_time(der, na, tmp) { return c }
+	c.na_day = tmp[0]
+	c.na_sec = tmp[1]
+
+	// subject Name
+	var subj = der_read(der, val.end_off, lim)
+	if !subj.ok || subj.tag != 0x30 { return c }
+	c.subject_der = bytes.slice(der, subj.start_off, subj.end_off - subj.start_off)
+	c.cn = extract_cn(der, subj.body_off, subj.end_off)
+
+	// subjectPublicKeyInfo
+	var spki = der_read(der, subj.end_off, lim)
+	if !spki.ok || spki.tag != 0x30 { return c }
+	parse_spki(der, spki.body_off, spki.end_off, c)
+
+	// 可选字段：issuerUniqueID [1] / subjectUniqueID [2] / extensions [3]
+	cur = spki.end_off
+	while cur < lim {
+		var opt = der_read(der, cur, lim)
+		if !opt.ok { break }
+		if opt.tag == 0xA3 {
+			parse_extensions(der, opt.body_off, opt.end_off, c)
+		}
+		cur = opt.end_off
+	}
+
+	c.ok = true
+	return c
+}
+
+// ===================================================================
+// 主机名匹配（RFC 6125：大小写不敏感、左端单级通配符、IPv4 SAN）
+// ===================================================================
+fn string ascii_lower(string s){
+	var sb = os.sb()
+	var i = 0
+	while i < s.len() {
+		var ch = s.at(i)
+		if ch >= 65 && ch <= 90 { ch = ch + 32 }
+		sb.pushChar(ch)
+		i = i + 1
+	}
+	return sb.str()
+}
+
+fn string strip_trail_dot(string s){
+	if s.len() > 0 {
+		if s.at(s.len() - 1) == 46 {
+			return s.sub(0, s.len() - 1)
+		}
+	}
+	return s
+}
+
+public fn bool match_pattern(string pat_in, string host_in){
+	var pat = strip_trail_dot(ascii_lower(pat_in))
+	var host = strip_trail_dot(ascii_lower(host_in))
+	if pat.len() == 0 || host.len() == 0 { return false }
+	if pat == host { return true }
+	// 仅允许最左侧完整标签通配符：*.example.com
+	if pat.len() >= 3 {
+		if pat.at(0) == 42 && pat.at(1) == 46 {
+			var rest = pat.sub(1, pat.len())         // ".example.com"
+			// rest 里必须还含至少一个点（禁止 *.com 这类过宽通配）
+			var has_dot = false
+			var ri = 1
+			while ri < rest.len() {
+				if rest.at(ri) == 46 { has_dot = true  break }
+				ri = ri + 1
+			}
+			if !has_dot { return false }
+			if host.len() <= rest.len() { return false }
+			var pre_len = host.len() - rest.len()
+			if host.sub(pre_len, host.len()) != rest { return false }
+			// 通配符只匹配单个非空标签（不能含 '.'）
+			var k = 0
+			while k < pre_len {
+				if host.at(k) == 46 { return false }
+				k = k + 1
+			}
+			return true
+		}
+	}
+	return false
+}
+
+public fn bool match_host(Cert c, string host){
+	if !c.ok || host.len() == 0 { return false }
+	var is_ip = bytes.parse_ip(host) != -1
+	if is_ip {
+		var i = 0
+		while i < c.san_ips.len() {
+			if c.san_ips[i] == host { return true }
+			i = i + 1
+		}
+		if c.san_dns.len() == 0 && c.san_ips.len() == 0 {
+			return c.cn == host
+		}
+		return false
+	}
+	if c.san_dns.len() > 0 {
+		var i = 0
+		while i < c.san_dns.len() {
+			if match_pattern(c.san_dns[i], host) { return true }
+			i = i + 1
+		}
+		return false
+	}
+	if c.san_ips.len() > 0 { return false }
+	return match_pattern(c.cn, host)
+}
+
+// ===================================================================
+// 签名校验：证书签名 + TLS 握手签名（CertificateVerify / ServerKeyExchange）
+// ===================================================================
+public fn bool verify_cert_sig(Cert child, Cert issuer){
+	if !child.ok || !issuer.ok { return false }
+	var alg = child.sig_alg
+	if issuer.key_type == KEY_RSA {
+		if alg == ALG_RSA_SHA256 {
+			return rsa.verify_pkcs1(issuer.rsa_n, issuer.rsa_e, child.sig_bytes, child.tbs, 256)
+		}
+		if alg == ALG_RSA_SHA384 {
+			return rsa.verify_pkcs1(issuer.rsa_n, issuer.rsa_e, child.sig_bytes, child.tbs, 384)
+		}
+		if alg == ALG_RSA_SHA512 {
+			return rsa.verify_pkcs1(issuer.rsa_n, issuer.rsa_e, child.sig_bytes, child.tbs, 512)
+		}
+		if alg == ALG_RSA_PSS_SHA256 {
+			return rsa.verify_pss(issuer.rsa_n, issuer.rsa_e, child.sig_bytes, child.tbs, 256, child.pss_salt_len)
+		}
+		if alg == ALG_RSA_PSS_SHA384 {
+			return rsa.verify_pss(issuer.rsa_n, issuer.rsa_e, child.sig_bytes, child.tbs, 384, child.pss_salt_len)
+		}
+		if alg == ALG_RSA_PSS_SHA512 {
+			return rsa.verify_pss(issuer.rsa_n, issuer.rsa_e, child.sig_bytes, child.tbs, 512, child.pss_salt_len)
+		}
+		return false
+	}
+	if issuer.key_type == KEY_EC_P256 {
+		if alg == ALG_ECDSA_SHA256 {
+			var h = sha256.sha256(child.tbs)
+			return p256.ecdsa_verify_der(issuer.ec_pub, h, child.sig_bytes)
+		}
+		if alg == ALG_ECDSA_SHA384 {
+			var h384 = sha512.sha384(child.tbs)
+			return p256.ecdsa_verify_der(issuer.ec_pub, h384, child.sig_bytes)
+		}
+		return false
+	}
+	return false
+}
+
+// TLS 握手签名校验（scheme 为 RFC 8446 / 5246 的 16 位 SignatureScheme）
+public fn bool verify_tls_sig(Cert leaf, int scheme, int[:] content, int[:] sig){
+	if !leaf.ok { return false }
+	// RSA PKCS#1 v1.5（TLS 1.2 ServerKeyExchange）
+	if scheme == 0x0401 {
+		if leaf.key_type != KEY_RSA { return false }
+		return rsa.verify_pkcs1(leaf.rsa_n, leaf.rsa_e, sig, content, 256)
+	}
+	if scheme == 0x0501 {
+		if leaf.key_type != KEY_RSA { return false }
+		return rsa.verify_pkcs1(leaf.rsa_n, leaf.rsa_e, sig, content, 384)
+	}
+	if scheme == 0x0601 {
+		if leaf.key_type != KEY_RSA { return false }
+		return rsa.verify_pkcs1(leaf.rsa_n, leaf.rsa_e, sig, content, 512)
+	}
+	// RSA-PSS（TLS 1.3 CertificateVerify / TLS 1.2）
+	if scheme == 0x0804 {
+		if leaf.key_type != KEY_RSA { return false }
+		return rsa.verify_pss(leaf.rsa_n, leaf.rsa_e, sig, content, 256, 32)
+	}
+	if scheme == 0x0805 {
+		if leaf.key_type != KEY_RSA { return false }
+		return rsa.verify_pss(leaf.rsa_n, leaf.rsa_e, sig, content, 384, 48)
+	}
+	if scheme == 0x0806 {
+		if leaf.key_type != KEY_RSA { return false }
+		return rsa.verify_pss(leaf.rsa_n, leaf.rsa_e, sig, content, 512, 64)
+	}
+	// ECDSA P-256 + SHA-256（TLS 1.2 & 1.3）
+	if scheme == 0x0403 {
+		if leaf.key_type != KEY_EC_P256 { return false }
+		var h = sha256.sha256(content)
+		return p256.ecdsa_verify_der(leaf.ec_pub, h, sig)
+	}
+	return false
+}
+
+// ===================================================================
+// PEM Base64 解码与 Linux 系统根证书束加载
+// ===================================================================
+fn int b64_val(int c){
+	if c >= 65 && c <= 90 { return c - 65 }
+	if c >= 97 && c <= 122 { return c - 71 }
+	if c >= 48 && c <= 57 { return c + 4 }
+	if c == 43 { return 62 }
+	if c == 47 { return 63 }
+	return -1
+}
+
+public fn int[:] base64_decode(string s, int start, int end){
+	var out = bytes.new_bytes(0)
+	var acc = 0
+	var bits = 0
+	var i = start
+	while i < end {
+		var ch = s.at(i)
+		if ch == 61 { break }           // '='
+		var v = b64_val(ch)
+		if v >= 0 {
+			acc = (acc << 6) | v
+			bits = bits + 6
+			if bits >= 8 {
+				bits = bits - 8
+				out.push((acc >>> bits) & 0xFF)
+			}
+		}
+		i = i + 1
+	}
+	return out
+}
+
+// 在字符串 s[from..] 中找子串 needle，找不到返回 -1
+fn int find_sub(string s, int from, string needle){
+	var nlen = needle.len()
+	var slen = s.len()
+	if nlen == 0 { return from }
+	if from + nlen > slen { return -1 }
+	var first = needle.at(0)
+	var i = from
+	var lim = slen - nlen
+	while i <= lim {
+		if s.at(i) == first {
+			var j = 1
+			var ok = true
+			while j < nlen {
+				if s.at(i + j) != needle.at(j) {
+					ok = false
+					break
+				}
+				j = j + 1
+			}
+			if ok { return i }
+		}
+		i = i + 1
+	}
+	return -1
+}
+
+// 从 PEM 文本中解析全部 CERTIFICATE 块
+public fn ParsedCertList parse_pem_bundle(string pem){
+	var list = ParsedCertList.new()
+	var beg = "-----BEGIN CERTIFICATE-----"
+	var endm = "-----END CERTIFICATE-----"
+	var pos = 0
+	while true {
+		var b = find_sub(pem, pos, beg)
+		if b < 0 { break }
+		var body_start = b + beg.len()
+		var e = find_sub(pem, body_start, endm)
+		if e < 0 { break }
+		var der = base64_decode(pem, body_start, e)
+		if der.len() > 32 {
+			var c = parse_cert(der)
+			if c.ok {
+				list.items.push(c)
+			}
+		}
+		pos = e + endm.len()
+	}
+	return list
+}
+
+var SYS_ROOTS: ParsedCertList = ParsedCertList.new()
+var SYS_ROOTS_READY: int[:] = [0]
+
+fn void load_system_roots(){
+	var st = os.addr(SYS_ROOTS_READY, 0)
+	if os.load(st) == 2 { return }
+	if !os.atomicCas(st, 0, 1) {
+		while os.load(st) != 2 {
+			os.futexWait(st, 1)
+		}
+		return
+	}
+	var paths: string[:] = [
+		"/etc/ssl/certs/ca-certificates.crt",
+		"/etc/pki/tls/certs/ca-bundle.crt",
+		"/etc/ssl/ca-bundle.pem",
+		"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+		"/etc/ssl/cert.pem"
+	]
+	var i = 0
+	while i < paths.len() {
+		if os.exists(paths[i]) {
+			var pem = os.readFile(paths[i])
+			if pem.len() > 0 {
+				SYS_ROOTS = parse_pem_bundle(pem)
+				if SYS_ROOTS.items.len() > 0 { break }
+			}
+		}
+		i = i + 1
+	}
+	os.store(st, 2)
+	os.futexWake(st, -1)
+}
+
+// ===================================================================
+// 证书链校验（PureG 完整链校验 + 系统根信任入口）
+// ===================================================================
+fn bool cert_valid_at(Cert c, int day, int sec){
+	if cmp_date(day, sec, c.nb_day, c.nb_sec) < 0 { return false }
+	if cmp_date(day, sec, c.na_day, c.na_sec) > 0 { return false }
+	return true
+}
+
+public fn bool verify_chain_with_roots(string host, CertList certs, ParsedCertList roots, int now_unix){
+	X509_ERR = ""
+	if certs.items.len() == 0 {
+		set_err("证书链为空")
+		return false
+	}
+	var leaf = parse_cert(certs.items[0].data)
+	if !leaf.ok {
+		set_err("叶证书解析失败")
+		return false
+	}
+	if !match_host(leaf, host) {
+		set_err("主机名不匹配: " + host)
+		return false
+	}
+	var now2 = bytes.new_bytes(2)
+	unix_to_utc(now_unix, now2)
+	var day = now2[0]
+	var sec = now2[1]
+	if !cert_valid_at(leaf, day, sec) {
+		set_err("叶证书不在有效期内")
+		return false
+	}
+
+	// 解析服务端下发的中间证书
+	var mids = ParsedCertList.new()
+	var i = 1
+	while i < certs.items.len() {
+		var mc = parse_cert(certs.items[i].data)
+		if mc.ok { mids.items.push(mc) }
+		i = i + 1
+	}
+
+	var cur = leaf
+	var depth = 0
+	while depth < 8 {
+		// 1) 检查是否被某个系统根证书直接签发或直接命中信任根
+		var ri = 0
+		while ri < roots.items.len() {
+			var rt = roots.items[ri]
+			if bytes.eq(cur.der, rt.der) {
+				if cert_valid_at(rt, day, sec) { return true }
+			}
+			if bytes.eq(cur.issuer_der, rt.subject_der) {
+				if cert_valid_at(rt, day, sec) {
+					if verify_cert_sig(cur, rt) {
+						return true
+					}
+				}
+			}
+			ri = ri + 1
+		}
+
+		// 2) 在服务端下发的中间证书中查找签发者
+		var found = false
+		var mi = 0
+		while mi < mids.items.len() {
+			var ca = mids.items[mi]
+			if !bytes.eq(ca.der, cur.der) {
+				if bytes.eq(cur.issuer_der, ca.subject_der) {
+					if ca.is_ca && cert_valid_at(ca, day, sec) {
+						var pl_ok = true
+						if ca.path_len >= 0 && depth > ca.path_len { pl_ok = false }
+						if pl_ok {
+							if verify_cert_sig(cur, ca) {
+								cur = ca
+								depth = depth + 1
+								found = true
+								break
+							}
+						}
+					}
+				}
+			}
+			mi = mi + 1
+		}
+		if !found {
+			set_err("无法链接到受信任的系统根证书")
+			return false
+		}
+	}
+	set_err("证书链过深")
+	return false
+}
+
+// 打包证书链为 [len3_be, der0..., len3_be, der1...] 的紧凑 sb 缓冲（供 os.verifyCertChain 使用）
+fn sb pack_chain_sb(CertList certs){
+	var s = os.sb()
+	var i = 0
+	while i < certs.items.len() {
+		var d = certs.items[i].data
+		var n = d.len()
+		s.pushChar((n >>> 16) & 0xFF)
+		s.pushChar((n >>> 8) & 0xFF)
+		s.pushChar(n & 0xFF)
+		var j = 0
+		while j < n {
+			s.pushChar(d[j] & 0xFF)
+			j = j + 1
+		}
+		i = i + 1
+	}
+	return s
+}
+
+// 统一证书链校验入口：
+//   - Windows：走系统 crypt32.dll 根证书库（os.verifyCertChain 返回 1/0）
+//   - Linux：os.verifyCertChain 返回 -1，走系统 CA PEM 束 + PureG 完整校验
+public fn bool verify_chain(string host, CertList certs){
+	X509_ERR = ""
+	if certs.items.len() == 0 {
+		set_err("证书链为空")
+		return false
+	}
+	var packed = pack_chain_sb(certs)
+	var os_rv = os.verifyCertChain(host, packed)
+	if os_rv == 1 { return true }
+	if os_rv == 0 {
+		set_err("系统证书链校验失败: " + host)
+		return false
+	}
+	load_system_roots()
+	if SYS_ROOTS.items.len() == 0 {
+		set_err("未找到系统 CA 根证书文件")
+		return false
+	}
+	return verify_chain_with_roots(host, certs, SYS_ROOTS, os.time())
+}

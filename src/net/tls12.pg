@@ -1,10 +1,11 @@
 // ===================================================================
-// tls12 —— TLS 1.2 客户端（RFC 5246），套件 ECDHE_RSA_AES128_GCM_SHA256
+// tls12 —— TLS 1.2 客户端（RFC 5246），支持 ECDHE_RSA / ECDHE_ECDSA + AES128_GCM_SHA256
 //
 // 为什么需要：www.baidu.com 等站点不支持 TLS 1.3，只能用 1.2。
 //
-// 只做 ECDHE + P-256（百度用的曲线），不做 RSA 密钥交换。
-// 不校验证书链、不验证 ServerKeyExchange 签名（链路加密，但不抗中间人）。
+// 默认通过系统根证书库校验证书链与主机名（见 net.x509），并严格校验
+// ServerKeyExchange 签名（RSA PKCS#1 / RSA-PSS / ECDSA P-256）与服务端 Finished。
+// 自签测试可显式调用 tls12.set_insecure(true) 关闭证书链校验。
 //
 // 关键点：
 //   pre_master_secret = ECDH 共享密钥
@@ -26,8 +27,14 @@ import hmac
 import gcm
 import p256
 import dns
+import x509
 
 var T12_FD: int = -1
+var T12_INSECURE: bool = false
+
+public fn void set_insecure(bool v){
+	T12_INSECURE = v
+}
 var T12_KEY_C: int[:] = []
 var T12_IV_C: int[:] = []
 var T12_KEY_S: int[:] = []
@@ -283,20 +290,16 @@ fn void ext_ec_point_formats(int[:] body){
 }
 
 fn void ext_signature_algorithms(int[:] body){
-	// rsa_pkcs1_sha256(0x0401), sha384, sha512, ecdsa_sha256...
-	var algs: int[:] = []
-	algs.push(0x04)
-	algs.push(0x01)
-	algs.push(0x05)
-	algs.push(0x01)
-	algs.push(0x06)
-	algs.push(0x01)
-	algs.push(0x04)
-	algs.push(0x03)
-	algs.push(0x05)
-	algs.push(0x03)
-	algs.push(0x06)
-	algs.push(0x03)
+	// 仅宣告本客户端已实现验签的算法：RSA PKCS#1 (256/384/512)、RSA-PSS (256/384/512)、ECDSA-P256-SHA256
+	var algs: int[:] = [
+		0x04, 0x01,
+		0x05, 0x01,
+		0x06, 0x01,
+		0x08, 0x04,
+		0x08, 0x05,
+		0x08, 0x06,
+		0x04, 0x03
+	]
 	body.push(0x00)
 	body.push(0x0D)
 	body.push(0x00)
@@ -313,8 +316,8 @@ fn int[:] build_client_hello(string host, int[:] pubkey, int[:] sid, int[:] rnd)
 	bytes.push_bytes(body, rnd, 0, 32)
 	body.push(sid.len() & 0xFF)
 	bytes.push_bytes(body, sid, 0, sid.len())
-	// ECDHE_RSA_AES128_GCM_SHA256 = 0xC02F，外加几个后备
-	var cs: int[:] = [0xC0, 0x2F, 0xC0, 0x2B, 0x00, 0x9C]
+	// ECDHE_RSA_AES128_GCM_SHA256 (0xC02F) + ECDHE_ECDSA_AES128_GCM_SHA256 (0xC02B)
+	var cs: int[:] = [0xC0, 0x2F, 0xC0, 0x2B]
 	body.push(0x00)
 	body.push(cs.len() & 0xFF)
 	bytes.push_bytes(body, cs, 0, cs.len())
@@ -332,6 +335,24 @@ fn int[:] build_client_hello(string host, int[:] pubkey, int[:] sid, int[:] rnd)
 	return hs_wrap(1, body)
 }
 
+// 解析 TLS 1.2 Certificate 握手体（RFC 5246 §7.4.2）
+fn CertList parse_cert_list_tls12(int[:] body){
+	var list = x509.cert_list_new()
+	if body.len() < 3 { return list }
+	var total = (body[0] << 16) | (body[1] << 8) | body[2]
+	var pos = 3
+	var end = pos + total
+	if end > body.len() { return list }
+	while pos + 3 <= end {
+		var clen = (body[pos] << 16) | (body[pos + 1] << 8) | body[pos + 2]
+		pos = pos + 3
+		if clen == 0 || pos + clen > end { return x509.cert_list_new() }
+		x509.cert_list_push(list, bytes.slice(body, pos, clen))
+		pos = pos + clen
+	}
+	return list
+}
+
 // ===================================================================
 // 主流程
 // ===================================================================
@@ -339,6 +360,10 @@ var T12_SRV_RANDOM: int[:] = []
 var T12_CLI_RANDOM: int[:] = []
 
 public fn bool connect(string host, int port, int[:] rnd){
+	return connect_to(host, host, port, rnd)
+}
+
+public fn bool connect_to(string addr_host, string sni_host, int port, int[:] rnd){
 	T12_LAST_ERR = ""
 	T12_TRANSCRIPT = bytes.new_bytes(0)
 	T12_RAW = bytes.new_bytes(0)
@@ -355,9 +380,9 @@ public fn bool connect(string host, int port, int[:] rnd){
 		return false
 	}
 	var ip = 0
-	var lit = bytes.parse_ip(host)
+	var lit = bytes.parse_ip(addr_host)
 	if lit != -1 { ip = lit }
-	if ip == 0 { ip = dns.resolve(host) }
+	if ip == 0 { ip = dns.resolve(addr_host) }
 	if ip == 0 {
 		fail("域名解析失败")
 		return false
@@ -381,7 +406,7 @@ public fn bool connect(string host, int port, int[:] rnd){
 	i = 0
 	while i < 32 { sid[i] = (rnd[i % rnd.len()] + 0x5A) & 0xFF  i = i + 1 }
 
-	var chr = build_client_hello(host, pub, sid, T12_CLI_RANDOM)
+	var chr = build_client_hello(sni_host, pub, sid, T12_CLI_RANDOM)
 	transcript_add(chr)
 	if !rec_send_plain(22, chr) {
 		fail("ClientHello 发送失败")
@@ -410,22 +435,47 @@ public fn bool connect(string host, int port, int[:] rnd){
 	p = p + 1 + sidl
 	var cs = (sh[p] << 8) | sh[p + 1]
 	p = p + 2
-	if cs != 0xC02F {
-		fail("服务器选了 " + cs.str() + "，不是 0xC02F")
+	if cs != 0xC02F && cs != 0xC02B {
+		fail("服务器选了不支持的套件: " + cs.str())
 		return false
 	}
 	p = p + 1     // compression
 
 	// Certificate / ServerKeyExchange / ServerHelloDone
 	var srv_pub: int[:] = bytes.new_bytes(0)
+	var got_cert = false
+	var leaf = Cert.new()
 	while true {
 		if !msg_recv_hs() {
 			fail("读服务端握手失败")
 			return false
 		}
-		if T12_HS_TYPE == 11 { continue }
+		if T12_HS_TYPE == 11 {
+			var certs = parse_cert_list_tls12(T12_HS_BODY)
+			if certs.items.len() == 0 {
+				fail("服务端未提供有效证书")
+				return false
+			}
+			leaf = x509.parse_cert(certs.items[0].data)
+			if !leaf.ok {
+				fail("服务端叶证书解析失败")
+				return false
+			}
+			if !T12_INSECURE {
+				if !x509.verify_chain(sni_host, certs) {
+					fail("证书链校验失败: " + x509.last_error())
+					return false
+				}
+			}
+			got_cert = true
+			continue
+		}
 		if T12_HS_TYPE == 12 {
-			// curve_type(1)=3, named_curve(2), pubkey_len(1), pubkey
+			if !got_cert {
+				fail("收到 ServerKeyExchange 但未收到证书")
+				return false
+			}
+			// curve_type(1)=3, named_curve(2), pubkey_len(1), pubkey, sig_alg(2), sig_len(2), sig
 			 if T12_HS_BODY.len() < 4 {
 			 	fail("SKE 太短")
 			 	return false
@@ -441,11 +491,28 @@ public fn bool connect(string host, int port, int[:] rnd){
 			 	return false
 			 }
 			var pl = T12_HS_BODY[3]
-			 if 4 + pl > T12_HS_BODY.len() {
-			 	fail("SKE 公钥越界")
+			var params_end = 4 + pl
+			 if params_end + 4 > T12_HS_BODY.len() {
+			 	fail("SKE 公钥或签名头越界")
 			 	return false
 			 }
 			srv_pub = bytes.slice(T12_HS_BODY, 4, pl)
+			var scheme = (T12_HS_BODY[params_end] << 8) | T12_HS_BODY[params_end + 1]
+			var slen = (T12_HS_BODY[params_end + 2] << 8) | T12_HS_BODY[params_end + 3]
+			if params_end + 4 + slen > T12_HS_BODY.len() {
+				fail("SKE 签名长度越界")
+				return false
+			}
+			var sig = bytes.slice(T12_HS_BODY, params_end + 4, slen)
+			// 签名内容 = client_random(32) || server_random(32) || ServerECDHParams
+			var signed = bytes.new_bytes(0)
+			bytes.push_bytes(signed, T12_CLI_RANDOM, 0, 32)
+			bytes.push_bytes(signed, T12_SRV_RANDOM, 0, 32)
+			bytes.push_bytes(signed, T12_HS_BODY, 0, params_end)
+			if !x509.verify_tls_sig(leaf, scheme, signed, sig) {
+				fail("ServerKeyExchange 签名校验失败")
+				return false
+			}
 			continue
 		}
 		if T12_HS_TYPE == 14 { break }      // ServerHelloDone
@@ -503,7 +570,6 @@ public fn bool connect(string host, int port, int[:] rnd){
 		return false
 	}
 	T12_SEQ_C = 0
-	T12_RAW_ENC = true      // 之后我们发出的记录要加密
 
 	// Finished：PRF(master, "client finished", SHA256(handshake), 12)
 	var th = sha256.sha256(T12_TRANSCRIPT)
@@ -515,8 +581,7 @@ public fn bool connect(string host, int port, int[:] rnd){
 		return false
 	}
 
-	// 收服务端 CCS（rec_recv 会处理并置 T12_RAW_ENC）
-	// 然后收服务端 Finished（加密）
+	// 收服务端可选 NewSessionTicket（明文）、CCS（触发 T12_RAW_ENC=true）以及加密 Finished
 	var got_fin = false
 	var guard = 0
 	while guard < 8 {
@@ -525,6 +590,31 @@ public fn bool connect(string host, int port, int[:] rnd){
 			return false
 		}
 		if T12_REC_TYPE == 22 {
+			if !T12_RAW_ENC {
+				// CCS 之前可能是 NewSessionTicket(4)，加入 transcript 继续等待 CCS + Finished
+				transcript_add(T12_REC_DATA)
+				guard = guard + 1
+				continue
+			}
+			if T12_REC_DATA.len() < 16 {
+				fail("服务端 Finished 过短")
+				return false
+			}
+			if T12_REC_DATA[0] != 20 {
+				fail("期望服务端 Finished")
+				return false
+			}
+			var flen = (T12_REC_DATA[1] << 16) | (T12_REC_DATA[2] << 8) | T12_REC_DATA[3]
+			if flen != 12 || 4 + flen > T12_REC_DATA.len() {
+				fail("服务端 Finished 长度错误")
+				return false
+			}
+			var th_srv = sha256.sha256(T12_TRANSCRIPT)
+			var expect_svd = hmac.prf(master, "server finished", th_srv, 12)
+			if !bytes.eq_consttime(bytes.slice(T12_REC_DATA, 4, 12), expect_svd) {
+				fail("服务端 Finished 校验失败")
+				return false
+			}
 			got_fin = true
 			break
 		}

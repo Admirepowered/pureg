@@ -12,6 +12,7 @@
 
 import arch.asm
 import arch.elf
+import arch.flt
 
 // 运行时槽（.data 内偏移）
 var LRT_DATA_SIZE: int = 256
@@ -291,8 +292,13 @@ fn void lrt_emit_alloc(Asm a){
 
 var SYS_SOCKET: int = 41
 var SYS_CONNECT: int = 42
+var SYS_ACCEPT: int = 43
 var SYS_SENDTO: int = 44
 var SYS_RECVFROM: int = 45
+var SYS_BIND: int = 49
+var SYS_LISTEN: int = 50
+var SYS_GETSOCKNAME: int = 51
+var SYS_SETSOCKOPT: int = 54
 var SYS_CLOSE: int = 3
 var SYS_POLL: int = 7
 var SYS_GETRANDOM: int = 318
@@ -597,6 +603,188 @@ fn void lrt_emit_poll(Asm a){
 	asm.add_ri(a, asm.RSP, 16)
 }
 
+// pollFd(fd, events, timeout_ms)：
+//   in:  rax = fd, rcx = events (1=IN, 2=OUT, 3=IN|OUT), rdx = timeout_ms
+//   out: rax = 0 超时 / < 0 出错 / > 0 就绪掩码 (1=IN, 2=OUT, 4=ERR|HUP|NVAL)
+public fn void lrt_emit_poll_fd(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, 0)
+		return
+	}
+	var l_no_in = asm.asm_label(a)
+	var l_no_out = asm.asm_label(a)
+	var l_done = asm.asm_label(a)
+	var l_r1 = asm.asm_label(a)
+	var l_r2 = asm.asm_label(a)
+	var l_r3 = asm.asm_label(a)
+
+	asm.sub_ri(a, asm.RSP, 16)
+	asm.mov_rr(a, asm.R10, asm.RDX)               // timeout_ms
+	asm.mov_mr32(a, asm.RSP, 0, asm.RAX)          // fd
+	asm.xor_rr(a, asm.R8, asm.R8)
+	asm.test_ri8(a, asm.RCX, 1)
+	asm.jcc(a, asm.CC_E, l_no_in, 0)
+	asm.add_ri(a, asm.R8, 1)                      // POLLIN
+	asm.asm_bind(a, l_no_in)
+	asm.test_ri8(a, asm.RCX, 2)
+	asm.jcc(a, asm.CC_E, l_no_out, 0)
+	asm.add_ri(a, asm.R8, 4)                      // POLLOUT
+	asm.asm_bind(a, l_no_out)
+	asm.mov_mr32(a, asm.RSP, 4, asm.R8)           // events + revents(0)
+
+	asm.mov_rr(a, asm.RDI, asm.RSP)
+	asm.mov_ri(a, asm.RSI, 1)
+	asm.mov_rr(a, asm.RDX, asm.R10)
+	asm.mov_ri(a, asm.RAX, SYS_POLL)
+	asm.syscall(a)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_LE, l_done, 0)
+
+	asm.mov_rm32(a, asm.RCX, asm.RSP, 4)
+	asm.shr_ri(a, asm.RCX, 16)                    // revents
+	asm.xor_rr(a, asm.RAX, asm.RAX)
+	asm.test_ri8(a, asm.RCX, 1)                   // POLLIN
+	asm.jcc(a, asm.CC_E, l_r1, 0)
+	asm.add_ri(a, asm.RAX, 1)
+	asm.asm_bind(a, l_r1)
+	asm.test_ri8(a, asm.RCX, 4)                   // POLLOUT
+	asm.jcc(a, asm.CC_E, l_r2, 0)
+	asm.add_ri(a, asm.RAX, 2)
+	asm.asm_bind(a, l_r2)
+	asm.test_ri8(a, asm.RCX, 0x38)                // POLLERR|POLLHUP|POLLNVAL
+	asm.jcc(a, asm.CC_E, l_r3, 0)
+	asm.add_ri(a, asm.RAX, 4)
+	asm.asm_bind(a, l_r3)
+
+	asm.asm_bind(a, l_done)
+	asm.add_ri(a, asm.RSP, 16)
+}
+
+// listen(port)：绑定 127.0.0.1:port（SO_REUSEADDR）并 listen(128)
+//   in:  rdi = host-order port (0 = 临时端口)
+//   out: rax = 监听 fd（失败返回 -1）
+public fn void lrt_emit_listen(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, -1)
+		return
+	}
+	var l_close_fail = asm.asm_label(a)
+	var l_fail = asm.asm_label(a)
+	var l_done = asm.asm_label(a)
+
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.R12)
+	asm.mov_rr(a, asm.R12, asm.RDI)               // port
+	asm.sub_ri(a, asm.RSP, 32)
+
+	lrt_emit_socket(a)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+	asm.cmp_ri(a, asm.RBX, 0)
+	asm.jcc(a, asm.CC_L, l_fail, 0)
+
+	// setsockopt(fd, SOL_SOCKET=1, SO_REUSEADDR=2, &1, 4)
+	asm.mov_mi(a, asm.RSP, 16, 1)
+	asm.mov_rr(a, asm.RDI, asm.RBX)
+	asm.mov_ri(a, asm.RSI, 1)
+	asm.mov_ri(a, asm.RDX, 2)
+	asm.lea(a, asm.R10, asm.RSP, 16)
+	asm.mov_ri(a, asm.R8, 4)
+	asm.mov_ri(a, asm.RAX, SYS_SETSOCKOPT)
+	asm.syscall(a)
+
+	// sockaddr_in: 127.0.0.1:port
+	asm.mov_rr(a, asm.RAX, asm.R12)
+	asm.and_ri(a, asm.RAX, 0xFF)
+	asm.shl_ri(a, asm.RAX, 8)
+	asm.mov_rr(a, asm.RCX, asm.R12)
+	asm.shr_ri(a, asm.RCX, 8)
+	asm.and_ri(a, asm.RCX, 0xFF)
+	asm.or_rr(a, asm.RAX, asm.RCX)
+	asm.shl_ri(a, asm.RAX, 16)
+	asm.add_ri(a, asm.RAX, AF_INET)
+	asm.mov_mr32(a, asm.RSP, 0, asm.RAX)
+	asm.mov_mi(a, asm.RSP, 4, 0x0100007F)         // 127.0.0.1
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.mov_mr(a, asm.RSP, 8, asm.RAX)
+
+	asm.mov_rr(a, asm.RDI, asm.RBX)
+	asm.mov_rr(a, asm.RSI, asm.RSP)
+	asm.mov_ri(a, asm.RDX, 16)
+	asm.mov_ri(a, asm.RAX, SYS_BIND)
+	asm.syscall(a)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_L, l_close_fail, 0)
+
+	asm.mov_rr(a, asm.RDI, asm.RBX)
+	asm.mov_ri(a, asm.RSI, 128)
+	asm.mov_ri(a, asm.RAX, SYS_LISTEN)
+	asm.syscall(a)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_L, l_close_fail, 0)
+
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.jmp_rel32(a, l_done, 0)
+
+	asm.asm_bind(a, l_close_fail)
+	asm.mov_rr(a, asm.RDI, asm.RBX)
+	lrt_emit_close(a)
+	asm.asm_bind(a, l_fail)
+	asm.mov_ri(a, asm.RAX, -1)
+
+	asm.asm_bind(a, l_done)
+	asm.add_ri(a, asm.RSP, 32)
+	asm.pop_r(a, asm.R12)
+	asm.pop_r(a, asm.RBX)
+}
+
+// localPort(fd) -> 主机序端口号（失败返回 -1）
+//   in: rdi = fd
+public fn void lrt_emit_local_port(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, -1)
+		return
+	}
+	var l_fail = asm.asm_label(a)
+	var l_done = asm.asm_label(a)
+
+	asm.sub_ri(a, asm.RSP, 32)
+	asm.mov_mi(a, asm.RSP, 16, 16)
+	asm.mov_rr(a, asm.RSI, asm.RSP)
+	asm.lea(a, asm.RDX, asm.RSP, 16)
+	asm.mov_ri(a, asm.RAX, SYS_GETSOCKNAME)
+	asm.syscall(a)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_L, l_fail, 0)
+
+	asm.mov_rm32(a, asm.RAX, asm.RSP, 0)
+	asm.shr_ri(a, asm.RAX, 16)
+	asm.mov_rr(a, asm.RCX, asm.RAX)
+	asm.and_ri(a, asm.RCX, 0xFF)
+	asm.shl_ri(a, asm.RCX, 8)
+	asm.shr_ri(a, asm.RAX, 8)
+	asm.and_ri(a, asm.RAX, 0xFF)
+	asm.or_rr(a, asm.RAX, asm.RCX)
+	asm.jmp_rel32(a, l_done, 0)
+
+	asm.asm_bind(a, l_fail)
+	asm.mov_ri(a, asm.RAX, -1)
+	asm.asm_bind(a, l_done)
+	asm.add_ri(a, asm.RSP, 32)
+}
+
+// accept(fd) -> 客户端 fd（失败返回 -1）
+//   in: rdi = listen_fd
+public fn void lrt_emit_accept(Asm a){
+	if LRT_BARE {
+		asm.mov_ri(a, asm.RAX, -1)
+		return
+	}
+	asm.mov_ri(a, asm.RSI, 0)
+	asm.mov_ri(a, asm.RDX, 0)
+	asm.mov_ri(a, asm.RAX, SYS_ACCEPT)
+	asm.syscall(a)
+}
+
 // ------------------------------------------------------------------
 // 把点分十进制 IP 转成网络字节序的 32 位值
 //   编译期完成：这里只在生成目标代码时算，不是运行时函数
@@ -668,4 +856,30 @@ fn void lrt_emit_write_file_open(Asm a){
 	asm.mov_ri(a, asm.RDX, 0x241)     // O_WRONLY|O_CREAT|O_TRUNC
 	asm.mov_ri(a, asm.R10, 0x1A4)     // 0644
 	asm.syscall(a)
+}
+
+// ==================================================================
+// SSE2 浮点运行时：float.str / string.toFloat
+// ==================================================================
+
+// in: rax = 浮点位模式，rdi = 48 字节缓冲 -> out: rax = rdi
+public fn void lrt_emit_ftoa_into(Asm a){
+	flt.flt_emit_ftoa_into(a)
+}
+
+// in: rax = 浮点位模式 -> out: rax = 新分配的十进制 NUL 串（线程安全）
+public fn void lrt_emit_ftoa(Asm a){
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RAX)
+	asm.mov_ri(a, asm.RAX, 48)
+	lrt_emit_alloc(a)
+	asm.mov_rr(a, asm.RDI, asm.RAX)
+	asm.pop_r(a, asm.RAX)
+	flt.flt_emit_ftoa_into(a)
+	asm.pop_r(a, asm.RDI)
+}
+
+// in: rdi = NUL 串 -> out: rax = 浮点位模式
+public fn void lrt_emit_str_to_float(Asm a){
+	flt.flt_emit_str_to_float(a)
 }
