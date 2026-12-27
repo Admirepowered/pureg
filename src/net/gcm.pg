@@ -22,20 +22,18 @@ public fn int[:] prepare(int[:] key){
 	return rk
 }
 
-// GHASH 的累加器 Y，拆成 4 个 32 位大端字（兼容 x86 32 位与 x64 64 位）
-var Y0: int = 0
-var Y1: int = 0
-var Y2: int = 0
-var Y3: int = 0
+// GHASH 的累加器 Y = 4 个 32 位大端字，放在调用方的 int[:] 里（不用模块全局：
+// 那样多线程同时调用会互相覆盖，协程里也会被同一个线程的另一次调用改掉）。
+// 以下函数都可重入：状态全在参数里。
 
 // Y = (Y ^ (b0, b1, b2, b3)) · H
 // GCM 的位序：第一个字节的最高位是第 0 位，所以从高位往低位扫，
 // H 每步右移一位，移出 1 时异或 R = 0xE1 || 0^120。
-fn void gmul_step(int[:] ctx, int b0, int b1, int b2, int b3){
-	var x0 = (Y0 ^ b0) & 0xFFFFFFFF
-	var x1 = (Y1 ^ b1) & 0xFFFFFFFF
-	var x2 = (Y2 ^ b2) & 0xFFFFFFFF
-	var x3 = (Y3 ^ b3) & 0xFFFFFFFF
+fn void gmul_step(int[:] ctx, int[:] y, int b0, int b1, int b2, int b3){
+	var x0 = (y[0] ^ b0) & 0xFFFFFFFF
+	var x1 = (y[1] ^ b1) & 0xFFFFFFFF
+	var x2 = (y[2] ^ b2) & 0xFFFFFFFF
+	var x3 = (y[3] ^ b3) & 0xFFFFFFFF
 	var z0 = 0
 	var z1 = 0
 	var z2 = 0
@@ -69,18 +67,18 @@ fn void gmul_step(int[:] ctx, int b0, int b1, int b2, int b3){
 		v0 = v0 ^ (0xE1000000 & ((0 - lsb) & 0xFFFFFFFF))
 		i = i + 1
 	}
-	Y0 = z0 & 0xFFFFFFFF
-	Y1 = z1 & 0xFFFFFFFF
-	Y2 = z2 & 0xFFFFFFFF
-	Y3 = z3 & 0xFFFFFFFF
+	y[0] = z0 & 0xFFFFFFFF
+	y[1] = z1 & 0xFFFFFFFF
+	y[2] = z2 & 0xFFFFFFFF
+	y[3] = z3 & 0xFFFFFFFF
 }
 
 // 对 data[off, off+n) 按 16 字节块累乘，末块补 0
-fn void ghash_data(int[:] ctx, int[:] data, int off, int n){
+fn void ghash_data(int[:] ctx, int[:] y, int[:] data, int off, int n){
 	var i = 0
 	var full = n - (n % 16)
 	while i < full {
-		gmul_step(ctx,
+		gmul_step(ctx, y,
 			bytes.get32(data, off + i),
 			bytes.get32(data, off + i + 4),
 			bytes.get32(data, off + i + 8),
@@ -90,7 +88,7 @@ fn void ghash_data(int[:] ctx, int[:] data, int off, int n){
 	if i < n {
 		var last = bytes.new_bytes(16)
 		bytes.copy_into(last, 0, data, off + i, n - i)
-		gmul_step(ctx,
+		gmul_step(ctx, y,
 			bytes.get32(last, 0),
 			bytes.get32(last, 4),
 			bytes.get32(last, 8),
@@ -101,26 +99,27 @@ fn void ghash_data(int[:] ctx, int[:] data, int off, int n){
 // GHASH(H, AAD, C)：Y = 0；对 AAD、C 逐块 Y = (Y ^ X)·H；最后乘长度块
 // 长度块 = AAD 的比特长度（64 位）|| C 的比特长度（64 位）
 fn void ghash(int[:] ctx, int[:] aad, int[:] data, int doff, int dn, int[:] out16){
-	Y0 = 0
-	Y1 = 0
-	Y2 = 0
-	Y3 = 0
-	ghash_data(ctx, aad, 0, aad.len())
-	ghash_data(ctx, data, doff, dn)
+	var y: int[:] = []
+	y.push(0)
+	y.push(0)
+	y.push(0)
+	y.push(0)
+	ghash_data(ctx, y, aad, 0, aad.len())
+	ghash_data(ctx, y, data, doff, dn)
 	var lens = bytes.new_bytes(16)
 	bytes.put32(lens, 0, (aad.len() >>> 29) & 0xFFFFFFFF)
 	bytes.put32(lens, 4, (aad.len() << 3) & 0xFFFFFFFF)
 	bytes.put32(lens, 8, (dn >>> 29) & 0xFFFFFFFF)
 	bytes.put32(lens, 12, (dn << 3) & 0xFFFFFFFF)
-	gmul_step(ctx,
+	gmul_step(ctx, y,
 		bytes.get32(lens, 0),
 		bytes.get32(lens, 4),
 		bytes.get32(lens, 8),
 		bytes.get32(lens, 12))
-	bytes.put32(out16, 0, Y0)
-	bytes.put32(out16, 4, Y1)
-	bytes.put32(out16, 8, Y2)
-	bytes.put32(out16, 12, Y3)
+	bytes.put32(out16, 0, y[0])
+	bytes.put32(out16, 4, y[1])
+	bytes.put32(out16, 8, y[2])
+	bytes.put32(out16, 12, y[3])
 }
 
 // 由 12 字节 IV 得到 J0 = IV || 0x00000001

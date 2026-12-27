@@ -199,32 +199,40 @@ fn void pe_layout(PeImage p){
 // 注意：必须用 idata_layout 算出的 iat_off —— INT 和 IAT 是两段不同的表，
 // 加载器只回填 IAT，call 到 INT 上会拿到未解析的 RVA 直接崩。
 // 节位置取自 pe_layout 的结果，不能用常量：.data 大于 12KB 时 .idata 会后移。
+//
+// 多 DLL 下每组的 IAT 之间还隔着各自的 INT，所以不能用 id * ps 直接算。
+// 这里按 pe_build 写表时的同一规则定位：第 id 项在「它所属 DLL」里排第几，
+// 再加上该 DLL 组之前各组的 INT+IAT 总长。
+// 不能假设同一个 DLL 的导入 id 连续：kernelbase 的 WaitOnAddress 夹在
+// kernel32 的导入中间时，按 [seen, seen+cnt) 分段会把 id 算到别的组里。
 fn int pe_iat_addr(PeImage p, int id){
 	var L = idata_layout(p)
 	var ps = pe_ptr_size(p)
-
-	// 多 DLL 下每组的 IAT 之间还隔着各自的 INT，
-	// 所以不能用 id * ps 直接算；要按 DLL 分组累加。
+	if id < 0 || id >= p.imports.items.len() {
+		return pe_imgbase(p.mode) + p.idata_rva
+	}
+	var dll = p.imports.items[id].dll
 	var dlls = pe_dlls(p)
+
+	// 它在该 DLL 里是第几个
+	var k = 0
+	var i = 0
+	while i < id {
+		if p.imports.items[i].dll == dll { k = k + 1 }
+		i = i + 1
+	}
+
 	var base = L.int_off
-	var seen = 0
 	var d = 0
 	while d < dlls.len() {
-		var cnt = pe_dll_fn_count(p, dlls[d])
-		// 该组的 INT 占 (cnt+1)*ps，IAT 紧随其后
-		var iat_start = base + (cnt + 1) * ps
-		if id >= seen && id < seen + cnt {
-			return pe_imgbase(p.mode) + p.idata_rva + iat_start + (id - seen) * ps
+		if dlls[d] == dll {
+			// 该组的 INT 占 (cnt+1)*ps，IAT 紧随其后
+			return pe_imgbase(p.mode) + p.idata_rva + base + (pe_dll_fn_count(p, dll) + 1) * ps + k * ps
 		}
-		base = base + (cnt + 1) * ps * 2
-		seen = seen + cnt
+		base = base + (pe_dll_fn_count(p, dlls[d]) + 1) * ps * 2
 		d = d + 1
 	}
-	// 兜底：单 DLL 情形
-	if pe_is64(p) {
-		return pe_imgbase(64) + p.idata_rva + L.iat_off + id * 8
-	}
-	return IMAGE_BASE + p.idata_rva + L.iat_off + id * 4
+	return pe_imgbase(p.mode) + p.idata_rva + base + ps
 }
 
 // IAT/INT 每项宽度：x64 是 8 字节

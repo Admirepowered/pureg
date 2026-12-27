@@ -45,6 +45,8 @@ struct RtImports {
 	public int ws2_poll
 	// UTF-8：把控制台输出代码页设为 65001
 	public int set_console_output_cp
+	// WSAStartup 自旋等待用（与 rt_conc 登记的是同一个导入项）
+	public int sleep
 }
 
 // .data 布局（单位：字节）
@@ -60,8 +62,7 @@ var RT_STDOUT: int = 0        // dword  hStdOut
 var RT_STDERR: int = 4        // dword  hStdErr
 var RT_HEAP: int = 8          // dword  hHeap
 var RT_WRITTEN: int = 12      // dword  WriteFile 的 lpNumberOfBytesWritten
-var RT_NUMBUF: int = 16       // 24 字节整数转字符串缓冲，占用 [16, 40)
-var RT_DATA_SIZE: int = 256    // 覆盖所有槽（最高 RT_SCRATCH3=84）
+var RT_DATA_SIZE: int = 256    // 覆盖所有槽
 
 // 当前正在构建的镜像位数。build_target 在开始生成代码前设置它，
 // rt_slot 据此算出正确的 .data 绝对地址。
@@ -92,22 +93,6 @@ fn int rt_data_size(){
 // 槽常量按 x86 的 4 字节粒度编号（RT_STDOUT=0, RT_STDERR=4, ...）。
 // x64 下每个槽实际占 8 字节，所以偏移要乘 2，否则相邻槽会互相覆盖
 // ——表现为 stdout 句柄被 stderr 句柄的高 32 位写坏，输出静默丢失。
-// 实参暂存区：x64 下把实参先落到 .data，再统一装寄存器。
-// 占用槽位 64 起（每个 8 字节），最多 8 个实参。
-// 函数实参暂存区。
-//
-// x64 下把实参先落到 .data，再统一装寄存器。这块区域必须与
-// 「全局变量区」完全分开：全局从 emit.global_base() 起分配，
-// 若这里也从同一偏移开始，传参就会覆盖全局常量
-// （症状：tok_push(TOK_ID, ...) 之后 TOK_ID 变成代码地址）。
-fn int rt_arg_slot(int idx){
-	if RT_MODE == 64 {
-		// 放在 .data 最前段（运行时槽 0..256 之后、全局区 512 之前）
-		return pe.pe_imgbase(RT_MODE) + pe.DATA_RVA + 256 + idx * 8
-	}
-	return rt_slot(RT_TMP5) + 8 + idx * 4
-}
-
 fn int rt_slot(int off){
 	if RT_MODE == 64 {
 		return pe.pe_imgbase(RT_MODE) + pe.DATA_RVA + off * 2
@@ -142,6 +127,7 @@ fn RtImports rt_imports(PeImage p){
 	r.get_file_attributes = pe.pe_import(p, "GetFileAttributesA")
 	r.get_command_line = pe.pe_import(p, "GetCommandLineA")
 	r.set_console_output_cp = pe.pe_import(p, "SetConsoleOutputCP")
+	r.sleep = pe.pe_import(p, "Sleep")
 	return r
 }
 
@@ -210,16 +196,19 @@ fn void rt_emit_alloc(Asm a, PeImage p, RtImports r){
 		// 只在「进入时 rsp % 16 == 8」成立，其余情况会让 HeapAlloc
 		// 内部的 SSE 指令踩到栈 -> 0xC0000005。
 		//
-		// 做法：先把原 rsp 存进一个专用槽，sub 之后强制 and rsp,-16，
-		// 调用结束再从槽里精确恢复。
-		asm.mov_ea_r(a, WIN_ALLOC_RSP, asm.RSP)
+		// 做法：先把原 rsp 放进 r11，sub 48 之后强制 and rsp,-16，
+		// 再把 r11 存进新帧顶部（[rsp+40]，在 32 字节 shadow space 之上，
+		// HeapAlloc 不会碰），调用结束从那里精确恢复。不用 .data 槽：
+		// 多线程下会与另一个线程的分配互相覆盖。
 		asm.mov_r_ea(a, asm.RCX, rt_slot(RT_HEAP))
 		asm.mov_ri(a, asm.RDX, 8)
 		asm.mov_rr(a, asm.R8, asm.RBX)
-		asm.sub_ri(a, asm.RSP, 32)
+		asm.mov_rr(a, asm.R11, asm.RSP)     // 必须在装载参数之后：mov_r_ea 也借用了 r11
+		asm.sub_ri(a, asm.RSP, 48)
 		asm.and_ri(a, asm.RSP, -16)
+		asm.mov_mr(a, asm.RSP, 40, asm.R11)
 		asm.call_ea(a, pe.pe_iat_addr(p, r.heap_alloc))
-		asm.mov_r_ea(a, asm.RSP, WIN_ALLOC_RSP)
+		asm.mov_rm(a, asm.RSP, asm.RSP, 40)
 	} else {
 		// x86 stdcall：参数从右往左压（size, flags, hHeap）
 		asm.push_r(a, asm.RBX)
@@ -234,11 +223,11 @@ fn void rt_emit_alloc(Asm a, PeImage p, RtImports r){
 // ------------------------------------------------------------------
 // rt.print_int：in eax=value，输出十进制 + 换行
 //
-// 缓冲从 buf+23 往前填。指针 ebx 始终指向"下一个要写的格子"，
+// 缓冲放在栈上（32 字节，从 [rsp+24] 往前填），不用 .data 槽：多线程下
+// 各线程的 printInt 会互相覆盖。指针 ebx 始终指向"下一个要写的格子"，
 // 每写一个字符前先 dec。循环结束后 ebx 指向最后一个字符之前一格。
 // ------------------------------------------------------------------
 fn void rt_emit_print_int(Asm a, PeImage p, RtImports r){
-	var buf = rt_slot(RT_NUMBUF)
 	var lbl_digits = asm.asm_label(a)
 	var lbl_loop = asm.asm_label(a)
 	var lbl_write = asm.asm_label(a)
@@ -247,10 +236,10 @@ fn void rt_emit_print_int(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RBX)
 	asm.push_r(a, asm.RSI)
 	asm.push_r(a, asm.RDI)
-	asm.sub_ri(a, asm.RSP, 8)      // 保持 16 字节对齐
+	asm.sub_ri(a, asm.RSP, 40)     // 8 字节垫片（x64 保持对齐）+ 32 字节缓冲
 
 	// ebx = buf + 24（末尾之后），先写换行
-	asm.mov_ri(a, asm.RBX, buf + 24)
+	asm.lea(a, asm.RBX, asm.RSP, 24)
 	asm.dec_r(a, asm.RBX)                           // -> buf+23
 	asm.mov_bmi(a, asm.RBX, 0, 10)                  // '\n'
 
@@ -282,7 +271,7 @@ fn void rt_emit_print_int(Asm a, PeImage p, RtImports r){
 
 	asm.asm_bind(a, lbl_write)
 	// 长度 = (buf + 24) - ebx
-	asm.mov_ri(a, asm.RDX, buf + 24)
+	asm.lea(a, asm.RDX, asm.RSP, 24)
 	asm.sub_rr(a, asm.RDX, asm.RBX)
 	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_STDOUT))
 	asm.push_i(a, 0)
@@ -293,7 +282,7 @@ fn void rt_emit_print_int(Asm a, PeImage p, RtImports r){
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.write_file), 5)
 
 	// 恢复非易失寄存器
-	asm.add_ri(a, asm.RSP, 8)
+	asm.add_ri(a, asm.RSP, 40)
 	asm.pop_r(a, asm.RDI)
 	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
@@ -313,8 +302,8 @@ fn void rt_emit_print_err(Asm a, PeImage p, RtImports r){
 }
 
 // stderr 的整数输出：与 print_int 逻辑相同，只把句柄换成 STDERR 槽。
+// 缓冲同样放在栈上（32 字节）。
 fn void rt_emit_print_int_err(Asm a, PeImage p, RtImports r){
-	var buf = rt_slot(RT_NUMBUF)
 	var lbl_digits = asm.asm_label(a)
 	var lbl_loop = asm.asm_label(a)
 	var lbl_write = asm.asm_label(a)
@@ -322,8 +311,9 @@ fn void rt_emit_print_int_err(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RBX)
 	asm.push_r(a, asm.RSI)
 	asm.push_r(a, asm.RDI)
+	asm.sub_ri(a, asm.RSP, 40)
 
-	asm.mov_ri(a, asm.RBX, buf + 24)
+	asm.lea(a, asm.RBX, asm.RSP, 24)
 	asm.dec_r(a, asm.RBX)
 	asm.mov_bmi(a, asm.RBX, 0, 10)
 
@@ -351,7 +341,7 @@ fn void rt_emit_print_int_err(Asm a, PeImage p, RtImports r){
 	asm.mov_bmi(a, asm.RBX, 0, 45)
 
 	asm.asm_bind(a, lbl_write)
-	asm.mov_ri(a, asm.RDX, buf + 24)
+	asm.lea(a, asm.RDX, asm.RSP, 24)
 	asm.sub_rr(a, asm.RDX, asm.RBX)
 	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_STDERR))
 	asm.push_i(a, 0)
@@ -361,6 +351,7 @@ fn void rt_emit_print_int_err(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RCX)
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.write_file), 5)
 
+	asm.add_ri(a, asm.RSP, 40)
 	asm.pop_r(a, asm.RDI)
 	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
@@ -379,14 +370,9 @@ fn void rt_emit_print_int_err(Asm a, PeImage p, RtImports r){
 // ------------------------------------------------------------------
 var RT_ARGC: int = 48
 var RT_ARGV: int = 52
-var RT_TMP1: int = 56
-var RT_TMP2: int = 60
-var RT_TMP3: int = 64
-var RT_TMP4: int = 68
-var RT_TMP5: int = 72
-var RT_SCRATCH: int = 76      // 通用暂存（避免栈暂存）
-var RT_SCRATCH2: int = 80     // 数组 push 的接收者暂存
-var RT_SCRATCH3: int = 84     // gen_arr_new 的头指针暂存
+// 注意：56..112 原来的 RT_TMP* / RT_SCRATCH* / 随机数 / FILETIME / pollfd 槽已经取消，
+// 这些临时值现在全部放在栈或 TCB 里（多线程安全）。.data 里只剩进程级只读槽
+// （stdout/stderr 句柄、堆句柄、argc/argv）与原子的 WSAStartup 标志。
 
 // eax = index，返回 argv[index]（C 字符串指针）
 fn void rt_emit_arg(Asm a, PeImage p, RtImports r){
@@ -432,7 +418,16 @@ fn void rt_emit_exists(Asm a, PeImage p, RtImports r){
 }
 
 // CreateFileA + GetFileSize + ReadFile + CloseHandle，返回 NUL 结尾缓冲区
+//
+// 句柄 / 大小 / 缓冲区放在被调方保存的寄存器里（rbx/rsi/rdi，自己压栈保护），
+// ReadFile 的字节数放在栈上，不用 .data 槽：多线程下会互相覆盖。
 fn void rt_emit_read_file(Asm a, PeImage p, RtImports r){
+	var slot = 4
+	if asm.is64(a) { slot = 8 }
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+
 	// 打开文件（GENERIC_READ=0x80000000, OPEN_EXISTING=3）
 	asm.push_i(a, 0)                             // hTemplateFile
 	asm.push_i(a, 0x80)                          // FILE_ATTRIBUTE_NORMAL
@@ -442,59 +437,71 @@ fn void rt_emit_read_file(Asm a, PeImage p, RtImports r){
 	asm.push_i(a, 0x80000000)                    // dwDesiredAccess
 	asm.push_r(a, asm.RAX)                       // lpFileName
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.create_file), 7)
-	asm.mov_ea_r(a, rt_slot(RT_TMP1), asm.RAX)   // 保存句柄
+	asm.mov_rr(a, asm.RBX, asm.RAX)              // rbx = 句柄
 	asm.cmp_ri(a, asm.RAX, -1)
 	var fail = asm.asm_label(a)
 	var done = asm.asm_label(a)
 	asm.jcc(a, asm.CC_E, fail, 0)
 
-	// 取大小
+	// 取大小：GetFileSize(hFile, NULL) 共 2 个参数
 	asm.push_i(a, 0)                             // lpFileSizeHigh
-	asm.push_ea(a, rt_slot(RT_TMP1))             // hFile
-	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.get_file_size), 1)
-	asm.mov_ea_r(a, rt_slot(RT_TMP2), asm.RAX)
+	asm.push_r(a, asm.RBX)                       // hFile
+	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.get_file_size), 2)
+	asm.mov_rr(a, asm.RSI, asm.RAX)              // rsi = 大小
 
 	// 分配 size+1
-	asm.mov_rr(a, asm.RAX, asm.RAX)
 	asm.add_ri(a, asm.RAX, 1)
 	rt_emit_alloc(a, p, r)
-	asm.mov_ea_r(a, rt_slot(RT_TMP4), asm.RAX)   // 缓冲区
+	asm.mov_rr(a, asm.RDI, asm.RAX)              // rdi = 缓冲区
 
-	// ReadFile(h, buf, size, &read, 0)
-	asm.push_i(a, 0)
-	asm.push_imm32(a, rt_slot(RT_TMP3))
-	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_TMP2))
+	// ReadFile(h, buf, size, &read, 0)：读到的字节数是栈上的清零槽，lpOverlapped
+	// 压在它下面（第 5 个实参）。调用后 x64 的 win_call_pushed 与 x86 stdcall
+	// 都会消费全部 5 个实参，rsp 统一回到 read 槽。
+	asm.push_i(a, 0)                             // read 槽（清零）
+	asm.push_i(a, 0)                             // lpOverlapped
+	asm.mov_rr(a, asm.RAX, asm.RSP)
+	asm.add_ri(a, asm.RAX, slot)                 // &read
 	asm.push_r(a, asm.RAX)
-	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_TMP4))
-	asm.push_r(a, asm.RAX)
-	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_TMP1))
-	asm.push_r(a, asm.RAX)
+	asm.push_r(a, asm.RSI)                       // size
+	asm.push_r(a, asm.RDI)                       // buf
+	asm.push_r(a, asm.RBX)                       // hFile
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.read_file), 5)
 
 	// 写 NUL
-	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_TMP4))
-	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_TMP3))
-	asm.add_rr(a, asm.RAX, asm.RCX)
+	asm.mov_rm32(a, asm.RAX, asm.RSP, 0)         // read（dword，x64 自动零扩展）
+	asm.add_rr(a, asm.RAX, asm.RDI)
 	asm.mov_bmi(a, asm.RAX, 0, 0)
+	asm.add_ri(a, asm.RSP, slot)                 // 丢掉 read 槽
 
 	// CloseHandle
-	asm.push_ea(a, rt_slot(RT_TMP1))
+	asm.push_r(a, asm.RBX)
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.close_handle), 1)
 
-	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_TMP4))
+	asm.mov_rr(a, asm.RAX, asm.RDI)
 	asm.jmp_rel32(a, done, 0)
 
+	// 失败：返回堆上的空串（而不是 NULL，调用方的 strlen / print 才不会崩，与 Linux 侧一致）
 	asm.asm_bind(a, fail)
-	asm.mov_ri(a, asm.RAX, 0)
+	asm.mov_ri(a, asm.RAX, 1)
+	rt_emit_alloc(a, p, r)
 
 	asm.asm_bind(a, done)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
 }
 
 // CreateFileA(CREATE_ALWAYS) + WriteFile + CloseHandle
+//
+// 入口栈：[rsp] = 内容指针，[rsp+槽宽] = 路径（x86 槽宽 4 / x64 槽宽 8），
+// 返回前由本片段弹掉。句柄放 rsi（自己压栈保护），不用 .data 槽。
 fn void rt_emit_write_file(Asm a, PeImage p, RtImports r){
-	// 栈：+4 = 内容指针，+8 = 路径
-	asm.mov_rr(a, asm.RBX, asm.RSP)
-	asm.mov_rm(a, asm.RCX, asm.RBX, 8)           // 路径
+	var slot = 4
+	if asm.is64(a) { slot = 8 }
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.mov_rr(a, asm.RBX, asm.RSP)              // rbx -> [rsi][rbx][content][path]
+	asm.mov_rm(a, asm.RCX, asm.RBX, 3 * slot)    // 路径
 	asm.push_i(a, 0)                             // hTemplateFile
 	asm.push_i(a, 0x80)                          // FILE_ATTRIBUTE_NORMAL
 	asm.push_i(a, 2)                             // CREATE_ALWAYS
@@ -503,48 +510,55 @@ fn void rt_emit_write_file(Asm a, PeImage p, RtImports r){
 	asm.push_i(a, 0x40000000)                    // GENERIC_WRITE
 	asm.push_r(a, asm.RCX)
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.create_file), 7)
-	asm.mov_ea_r(a, rt_slot(RT_TMP1), asm.RAX)
+	asm.mov_rr(a, asm.RSI, asm.RAX)              // rsi = 句柄
 	asm.cmp_ri(a, asm.RAX, -1)
 	var done = asm.asm_label(a)
 	var fail = asm.asm_label(a)
 	asm.jcc(a, asm.CC_E, fail, 0)
 
 	// 算内容长度
-	asm.mov_rr(a, asm.RBX, asm.RSP)
-	asm.mov_rm(a, asm.RCX, asm.RBX, 4)           // 内容
+	asm.mov_rm(a, asm.RCX, asm.RBX, 2 * slot)    // 内容
 	asm.mov_ri(a, asm.RDX, 0)
 	var lc = asm.asm_label(a)
 	var lg = asm.asm_label(a)
 	asm.asm_bind(a, lc)
-	asm.mov_rr(a, asm.RSI, asm.RCX)
-	asm.add_rr(a, asm.RSI, asm.RDX)
-	asm.mov_bai_deref_at(a, asm.RSI)
+	asm.mov_rr(a, asm.RAX, asm.RCX)
+	asm.add_rr(a, asm.RAX, asm.RDX)
+	asm.mov_bai_deref_at(a, asm.RAX)
 	asm.test_rr(a, asm.RAX, asm.RAX)
 	asm.jcc(a, asm.CC_E, lg, 0)
 	asm.inc_r(a, asm.RDX)
 	asm.jmp_rel32(a, lc, 0)
 	asm.asm_bind(a, lg)
 
-	// WriteFile(h, content, len, &written, 0)
-	asm.push_i(a, 0)
-	asm.push_imm32(a, rt_slot(RT_TMP3))
-	asm.push_r(a, asm.RDX)
-	asm.push_r(a, asm.RCX)
-	asm.push_ea(a, rt_slot(RT_TMP1))
+	// WriteFile(h, content, len, &written, 0)：written 是栈上的清零槽，lpOverlapped
+	// 压在它下面（第 5 个实参）。调用后 x64 的 win_call_pushed 与 x86 stdcall
+	// 都会消费全部 5 个实参，rsp 统一回到 written 槽。
+	asm.push_i(a, 0)                             // written 槽
+	asm.push_i(a, 0)                             // lpOverlapped
+	asm.mov_rr(a, asm.RAX, asm.RSP)
+	asm.add_ri(a, asm.RAX, slot)                 // &written
+	asm.push_r(a, asm.RAX)
+	asm.push_r(a, asm.RDX)                       // len
+	asm.push_r(a, asm.RCX)                       // content
+	asm.push_r(a, asm.RSI)                       // hFile
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.write_file), 5)
+	asm.add_ri(a, asm.RSP, slot)                 // 丢掉 written 槽
 
-	asm.push_ea(a, rt_slot(RT_TMP1))
+	asm.push_r(a, asm.RSI)
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.close_handle), 1)
 
-	asm.add_ri(a, asm.RSP, 8)                    // 清参数
 	asm.mov_ri(a, asm.RAX, 1)
 	asm.jmp_rel32(a, done, 0)
 
 	asm.asm_bind(a, fail)
-	asm.add_ri(a, asm.RSP, 8)
 	asm.mov_ri(a, asm.RAX, 0)
 
 	asm.asm_bind(a, done)
+	// 先恢复本片段保存的寄存器，再弹掉调用方压入的 [content][path] 两个参数
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+	asm.add_ri(a, asm.RSP, 2 * slot)
 }
 
 // ------------------------------------------------------------------
@@ -564,7 +578,7 @@ fn void rt_emit_cmdline_args(Asm a, PeImage p, RtImports r){
 	var lbl_not_space = asm.asm_label(a)
 
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.get_command_line), 0)
-	asm.mov_ea_r(a, rt_slot(RT_TMP5), asm.RAX)
+	asm.mov_rr(a, asm.RSI, asm.RAX)                  // rsi = 读指针（rt_emit_alloc 保留 rsi）
 
 	// argv 数组：64 个槽。x64 的指针是 8 字节，容量要翻倍。
 	if asm.is64(a) {
@@ -575,7 +589,6 @@ fn void rt_emit_cmdline_args(Asm a, PeImage p, RtImports r){
 	rt_emit_alloc(a, p, r)
 	asm.mov_ea_r(a, rt_slot(RT_ARGV), asm.RAX)
 
-	asm.mov_r_ea(a, asm.RSI, rt_slot(RT_TMP5))       // rsi = 读指针
 	asm.mov_ri(a, asm.RCX, 0)                         // rcx = argc
 
 	asm.asm_bind(a, lbl_skip_ws)
@@ -700,9 +713,94 @@ fn void rt_emit_substr(Asm a, PeImage p, RtImports r){
 	asm.pop_r(a, asm.RBX)
 	asm.pop_r(a, asm.RDX)
 }
-// eax = 整数 -> eax = 十进制字符串（新分配）
+
+// ------------------------------------------------------------------
+// 线程控制块（TCB）：每个线程一个 512 字节的块，通过 TEB 里的 TLS 槽定位
+// （TlsAlloc 申请的索引存在 .data 的 RT_TLSIDX）。主线程的 TCB 在入口桩里
+// 从堆上分配（rt_conc_emit_tcb_init）；新线程的 TCB 由 os.threadStart 分配，
+// 线程入口桩里 TlsSetValue。rt_emit_tcb 取当前线程的 TCB 地址。
+// 运行时片段里的线程相关临时缓冲（整数转字符串、futex 比较值等）都放在
+// TCB 里，其余临时值放栈上；.data 里不再有任何「每调用」的可写槽。
+// x86 与 x64 字节偏移相同（与 Linux 侧 lrt_conc.pg 的布局一致）。
+// ------------------------------------------------------------------
+
+// ---- TCB 布局（字节偏移）----
+var TCB_SELF: int = 0          // 指向 TCB 自身
+var TCB_ROOTSP: int = 8        // 线程根上下文的 sp 保存
+var TCB_CUR: int = 16          // 当前协程控制块地址（0 = 线程根）
+var TCB_FN: int = 24           // 线程入口函数
+var TCB_ARG: int = 32          // 线程入口参数
+var TCB_HANDLE: int = 40       // 线程句柄
+var TCB_DONE: int = 48         // 结束标志（futex 字，备用）
+var TCB_WORKER: int = 56       // 调度器 worker 序号（-1 = 非工作线程）
+var TCB_STACK: int = 64        // （Linux 用）线程栈基址
+var TCB_RECVBUF: int = 72      // 本线程的接收缓冲（懒分配）
+var TCB_NUMBUF: int = 80       // 整数转字符串缓冲（64 字节）
+var TCB_TMP: int = 144         // futex 比较值 / VirtualProtect 旧保护属性等（32 字节）
+var TCB_SOCKADDR: int = 176    // sockaddr_in（32 字节）
+var TCB_SIZE: int = 512
+
+// TCB 指针在 TEB 里的字节偏移，存在 .data 的这个槽（rt_slot 单位；200 在空闲区，
+// 避开 0-112、160、240/248、256-320、1024-1504 与接收缓冲）。
+// TlsAlloc 的槽内联在 TEB 里（Win10 x64 是 TEB+0x1480+idx*8），具体位置随
+// Windows 版本变化，所以启动时 TlsSetValue 之后扫描 TEB 找到它，不写死常量。
+var RT_TLSOFF: int = 200
+// TlsAlloc 返回的索引（线程入口桩里 TlsSetValue 还要用）
+var RT_TLSIDX: int = 204
+var TLS_SCAN_START64: int = 0x1000
+var TLS_SCAN_END64: int = 0x1800
+var TLS_SCAN_START32: int = 0xE00
+var TLS_SCAN_END32: int = 0x1000
+
+// rax = TEB 地址（NT_TIB.Self：x64 gs:[30h] / x86 fs:[18h]）
+public fn void rt_emit_teb(Asm a){
+	if asm.is64(a) {
+		asm.b8(a, 0x65)
+		asm.b8(a, 0x48)
+		asm.b8(a, 0x8B)
+		asm.b8(a, 0x04)
+		asm.b8(a, 0x25)
+		asm.b32(a, 0x30)
+	} else {
+		asm.b8(a, 0x64)
+		asm.b8(a, 0x8B)
+		asm.b8(a, 0x05)
+		asm.b32(a, 0x18)
+	}
+}
+
+// rax = 当前线程的 TCB 地址：[TEB + RT_TLSOFF]
+public fn void rt_emit_tcb(Asm a){
+	rt_emit_teb(a)
+	asm.mov_r_ea(a, asm.RCX, rt_slot(RT_TLSOFF))
+	asm.add_rr(a, asm.RAX, asm.RCX)
+	asm.mov_rm(a, asm.RAX, asm.RAX, 0)
+}
+
+// rax = 当前线程的接收缓冲（os.recv / recvByte / recvbuf 用）。
+// 每线程一份、首次使用时从堆上懒分配（HeapAlloc 清零），指针存在 TCB_RECVBUF。
+public fn void rt_emit_recvbuf(Asm a, PeImage p, RtImports r){
+	var done = asm.asm_label(a)
+	asm.push_r(a, asm.RBX)
+	rt_emit_tcb(a)
+	asm.mov_rm(a, asm.RBX, asm.RAX, TCB_RECVBUF)
+	asm.test_rr(a, asm.RBX, asm.RBX)
+	asm.jcc(a, asm.CC_NE, done, 0)
+	asm.mov_ri(a, asm.RAX, RT_RECVBUF_SIZE + 1)
+	rt_emit_alloc(a, p, r)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+	rt_emit_tcb(a)
+	asm.mov_mr(a, asm.RAX, TCB_RECVBUF, asm.RBX)
+	asm.asm_bind(a, done)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.pop_r(a, asm.RBX)
+}
+
+// eax = 整数 -> eax = 十进制字符串
+//
+// 结果指向当前线程 TCB 里的数字缓冲（TCB_NUMBUF，64 字节）：多线程下各用各的，
+// 语义不变 —— 字符串在下一次同线程 itoa / printInt 之前有效，调用方要自己拷贝。
 fn void rt_emit_itoa(Asm a, PeImage p, RtImports r){
-	var buf = rt_slot(RT_NUMBUF)
 	var lbl_digits = asm.asm_label(a)
 	var lbl_loop = asm.asm_label(a)
 	var lbl_sign = asm.asm_label(a)
@@ -711,9 +809,13 @@ fn void rt_emit_itoa(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RSI)
 	asm.push_r(a, asm.RDI)
 
-	// 从 buf+31 往前填数字并先写 NUL（RT_NUMBUF=16，RT_ARGC=48，[16,48) 有 32 字节，
-	// 足够放最长 20 字符的 64 位整数；以前用 buf+40 在 x86 上会落到 RT_TMP1=56 且缺 NUL）
-	asm.mov_ri(a, asm.RBX, buf + 31)
+	// 先把值压栈，取 TCB 地址到 rbx，再从 TCB_NUMBUF+31 往前填数字并先写 NUL
+	// （64 字节足够放最长的 64 位整数）
+	asm.push_r(a, asm.RAX)
+	rt_emit_tcb(a)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+	asm.add_ri(a, asm.RBX, TCB_NUMBUF + 31)
+	asm.pop_r(a, asm.RAX)
 	asm.mov_bmi(a, asm.RBX, 0, 0)
 	asm.mov_ri(a, asm.RSI, 0)
 	asm.cmp_ri(a, asm.RAX, 0)
@@ -847,6 +949,8 @@ fn void rt_emit_write_bytes(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RSI)
 	asm.push_r(a, asm.RDI)
 
+	var slot = 4
+	if asm.is64(a) { slot = 8 }
 	asm.mov_rr(a, asm.RBX, asm.RCX)              // rbx = 数组句柄
 	asm.mov_rr(a, asm.RDI, asm.RDX)              // rdi = 路径
 
@@ -859,13 +963,13 @@ fn void rt_emit_write_bytes(Asm a, PeImage p, RtImports r){
 	asm.push_i(a, 0x40000000)
 	asm.push_r(a, asm.RDI)
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.create_file), 7)
-	asm.mov_ea_r(a, rt_slot(RT_TMP1), asm.RAX)
 	asm.cmp_ri(a, asm.RAX, -1)
 	asm.jcc(a, asm.CC_E, fail, 0)
+	asm.push_r(a, asm.RAX)                       // 栈：[handle]（打包循环占满了寄存器）
 
 	// 打包：alloc(len) 后逐元素取低字节
 	asm.mov_rm32(a, asm.RCX, asm.RBX, 0)         // rcx = len（4 字节）
-	asm.push_r(a, asm.RCX)
+	asm.push_r(a, asm.RCX)                       // 栈：[len][handle]
 	asm.mov_rr(a, asm.RAX, asm.RCX)
 	asm.add_ri(a, asm.RAX, 1)
 	rt_emit_alloc(a, p, r)
@@ -899,15 +1003,22 @@ fn void rt_emit_write_bytes(Asm a, PeImage p, RtImports r){
 	asm.jmp_rel32(a, packloop, 0)
 	asm.asm_bind(a, packdone)
 
-	// WriteFile(h, buf, len, &written, 0)
-	asm.push_i(a, 0)
-	asm.push_imm32(a, rt_slot(RT_TMP3))
+	// WriteFile(h, buf, len, &written, 0)：written 是栈上的清零槽，lpOverlapped
+	// 压在它下面（第 5 个实参），两者都在 handle 槽之上。调用后 x64 的 win_call_pushed
+	// 与 x86 stdcall 都会消费全部 5 个实参，rsp 停在 written 槽，handle 在 [rsp+slot]。
+	asm.push_i(a, 0)                             // written 槽
+	asm.push_i(a, 0)                             // lpOverlapped
+	asm.mov_rr(a, asm.RAX, asm.RSP)
+	asm.add_ri(a, asm.RAX, slot)                 // &written
+	asm.push_r(a, asm.RAX)
 	asm.push_r(a, asm.RCX)
 	asm.push_r(a, asm.RSI)
-	asm.push_ea(a, rt_slot(RT_TMP1))
+	asm.mov_rm(a, asm.RAX, asm.RSP, 5 * slot)    // handle
+	asm.push_r(a, asm.RAX)
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.write_file), 5)
-
-	asm.push_ea(a, rt_slot(RT_TMP1))
+	asm.mov_rm(a, asm.RAX, asm.RSP, slot)        // handle
+	asm.add_ri(a, asm.RSP, 2 * slot)             // 丢掉 written 与 handle 两个槽
+	asm.push_r(a, asm.RAX)
 	asm.win_call_pushed(a, pe.pe_iat_addr(p, r.close_handle), 1)
 
 	asm.mov_ri(a, asm.RAX, 1)
@@ -1476,35 +1587,59 @@ fn void rt_emit_index_of(Asm a, PeImage p, RtImports r){
 // .data 里的 sockaddr_in（16 字节）与接收缓冲
 // 网络相关槽放在远离既有槽的高位，避免与 NUMBUF/ARGV 等挤在一起。
 // rt_slot 在 x64 下把偏移翻倍，所以这里的数值要按「不被翻倍后仍不冲突」来选。
-var RT_WSA_INITED: int = 88    // 是否已 WSAStartup（0x10B0）
-var RT_SOCKADDR: int = 1024    // sockaddr_in 16 字节
-var RT_WSA: int = 1040         // WSADATA（约 408 字节）
-var RT_SOCKADDR_UDP: int = 1488 // UDP sendto 用的 sockaddr_in 16 字节
-var RT_RECVBUF: int = 4096     // 接收缓冲（x64 下 rt_slot 翻倍到 8192；全局变量区在 45056 之后，互不重叠）
+// WSAStartup 状态（进程级，原子访问）：0 未初始化 / 1 正在初始化 / 2 完成
+var RT_WSA_INITED: int = 88
+// 接收缓冲大小（缓冲本身每线程一份，见 rt_emit_recvbuf）
 var RT_RECVBUF_SIZE: int = 32768
 
-// rt_emit_alloc 保存/恢复 rsp 用的专用槽（.data 内 0xF8 偏移，
-// 避开 SLOT_RSP_SAVE 的 0xF0 与其它运行时槽）
-var WIN_ALLOC_RSP: int = 0x4010F8
-
-// WSAStartup(0x0202, &WSADATA) —— 幂等，只在首次调用时真正执行
+// WSAStartup(0x0202, &WSADATA) —— 幂等，只在首次调用时真正执行。
+// WSADATA 放在栈上（512 字节）；初始化标志用 lock cmpxchg 抢占，另一个线程
+// 看到标志为 1 时自旋等待（Sleep(0)），直到变成 2。
 fn void rt_emit_wsa_startup(Asm a, PeImage p, RtImports r){
+	var again = asm.asm_label(a)
 	var skip = asm.asm_label(a)
-	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_WSA_INITED))
-	asm.test_rr(a, asm.RAX, asm.RAX)
-	asm.jcc(a, asm.CC_NE, skip, 0)
+	var win = asm.asm_label(a)
+	var wait = asm.asm_label(a)
 
-	// 先把两个参数都算好再交给 win_arg，避免中途寄存器被覆盖
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.sub_ri(a, asm.RSP, 512)                  // WSADATA（约 408 字节）
+	asm.mov_rr(a, asm.RBX, asm.RSP)
+	asm.mov_ri(a, asm.RSI, rt_slot(RT_WSA_INITED))
+	asm.asm_bind(a, again)
+	asm.xor_rr(a, asm.RAX, asm.RAX)              // expect = 0
+	asm.mov_ri(a, asm.RDX, 1)                    // new = 1
+	asm.b8(a, 0xF0)                              // lock cmpxchg dword [rsi], edx
+	asm.b8(a, 0x0F)
+	asm.b8(a, 0xB1)
+	asm.b8(a, 0x16)
+	asm.jcc(a, asm.CC_E, win, 0)
+	// 没抢到：看当前值
+	asm.mov_rm32(a, asm.RAX, asm.RSI, 0)
+	asm.cmp_ri(a, asm.RAX, 2)
+	asm.jcc(a, asm.CC_E, skip, 0)
+	// 正在初始化：Sleep(0) 让出一下再看
+	asm.win_arg_i(a, 0)
+	asm.win_call(a, pe.pe_iat_addr(p, r.sleep), 1)
+	asm.jmp_rel32(a, again, 0)
+
+	asm.asm_bind(a, win)
 	asm.mov_ri(a, asm.RCX, 0x0202)
-	asm.mov_ri(a, asm.RDX, rt_slot(RT_WSA))
+	asm.mov_rr(a, asm.RDX, asm.RBX)
 	asm.win_arg_r(a, asm.RCX)
 	asm.win_arg_r(a, asm.RDX)
 	asm.win_call(a, pe.pe_iat_addr(p, r.wsa_startup), 2)
+	asm.mov_ri(a, asm.RDX, 2)
+	asm.b8(a, 0x89)                              // mov dword [rsi], edx
+	asm.b8(a, 0x16)
 
-	asm.mov_ri(a, asm.RCX, 1)
-	asm.mov_ea_r(a, rt_slot(RT_WSA_INITED), asm.RCX)
 	asm.asm_bind(a, skip)
+	asm.add_ri(a, asm.RSP, 512)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
 }
+
+
 
 // socket(AF_INET=2, SOCK_STREAM=1, 0) -> fd
 fn void rt_emit_socket(Asm a, PeImage p, RtImports r){
@@ -1524,12 +1659,13 @@ fn void rt_emit_socket_udp(Asm a, PeImage p, RtImports r){
 
 // connect(fd, ip_be, port_be)
 //   in: rcx = fd, rdx = ip, rsi = port
+// sockaddr_in 放在栈上（16 字节），不用 .data 槽：多线程下会互相覆盖。
 fn void rt_emit_connect(Asm a, PeImage p, RtImports r){
-	var sa = rt_slot(RT_SOCKADDR)
 	asm.push_r(a, asm.RBX)
+	asm.sub_ri(a, asm.RSP, 16)
 
 	// sockaddr_in
-	asm.mov_ri(a, asm.RAX, sa)
+	asm.mov_rr(a, asm.RAX, asm.RSP)
 	asm.mov_ri(a, asm.RBX, 2)                 // sin_family = AF_INET
 	asm.shl_ri(a, asm.RSI, 16)                // port 移到高 16 位
 	asm.add_rr(a, asm.RBX, asm.RSI)
@@ -1540,11 +1676,12 @@ fn void rt_emit_connect(Asm a, PeImage p, RtImports r){
 	asm.mov_mr32(a, asm.RAX, 12, asm.RBX)     // sin_zero[4..7]
 
 	asm.win_arg_r(a, asm.RCX)                 // fd
-	asm.mov_ri(a, asm.RBX, sa)
+	asm.mov_rr(a, asm.RBX, asm.RSP)
 	asm.win_arg_r(a, asm.RBX)                 // &sockaddr
 	asm.win_arg_i(a, 16)                      // sizeof
 	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_connect), 3)
 	asm.sext_rax(a)
+	asm.add_ri(a, asm.RSP, 16)
 	asm.pop_r(a, asm.RBX)
 }
 
@@ -1561,13 +1698,14 @@ fn void rt_emit_send(Asm a, PeImage p, RtImports r){
 
 // sendto(fd, buf, len, ip_be, port_be)
 //   in: rcx = fd, rdx = buf, rsi = len, rdi = ip, rax = port_be
+// sockaddr_in 放在栈上（16 字节）。
 fn void rt_emit_sendto(Asm a, PeImage p, RtImports r){
-	var sa = rt_slot(RT_SOCKADDR_UDP)
 	asm.push_r(a, asm.RBX)
+	asm.sub_ri(a, asm.RSP, 16)
 
 	asm.shl_ri(a, asm.RAX, 16)
 	asm.add_ri(a, asm.RAX, 2)                 // sin_family = AF_INET | (port_be << 16)
-	asm.mov_ri(a, asm.RBX, sa)
+	asm.mov_rr(a, asm.RBX, asm.RSP)
 	asm.mov_mr32(a, asm.RBX, 0, asm.RAX)      // family + port
 	asm.mov_mr32(a, asm.RBX, 4, asm.RDI)      // sin_addr
 	asm.mov_ri(a, asm.RAX, 0)
@@ -1578,10 +1716,11 @@ fn void rt_emit_sendto(Asm a, PeImage p, RtImports r){
 	asm.win_arg_r(a, asm.RDX)                 // buf
 	asm.win_arg_r(a, asm.RSI)                 // len
 	asm.win_arg_i(a, 0)                       // flags
-	asm.win_arg_i(a, sa)                      // &sockaddr
+	asm.win_arg_r(a, asm.RBX)                 // &sockaddr
 	asm.win_arg_i(a, 16)                      // sizeof
 	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_sendto), 6)
 	asm.sext_rax(a)
+	asm.add_ri(a, asm.RSP, 16)
 	asm.pop_r(a, asm.RBX)
 }
 
@@ -1606,12 +1745,6 @@ fn void rt_emit_closesocket(Asm a, PeImage p, RtImports r){
 // ------------------------------------------------------------------
 // 以下为 TLS / HTTPS 补充的原语（同时支持 x86 与 x64 目标）。
 // ------------------------------------------------------------------
-
-// 网络原语的临时槽。RT_POLLPFD 避开 0xE8/0xF0/0xF8（RSP 保存槽）
-// 与 256..319（x64 实参暂存区）。
-var RT_RANDBUF: int = 96     // 4 字节随机数缓冲
-var RT_FILETIME: int = 104   // 8 字节 FILETIME
-var RT_POLLPFD: int = 160    // WSAPOLLFD：fd + events + revents
 
 // gethostbyname(host) -> IPv4
 //   in: rcx = 主机名（NUL 结尾字符串）
@@ -1645,20 +1778,20 @@ fn void rt_emit_gethostbyname(Asm a, PeImage p, RtImports r){
 
 // rand() -> [0, 2^31) 的随机整数
 //   BCryptGenRandom(NULL, buf, 4, BCRYPT_USE_SYSTEM_PREFERRED_RNG = 2)
-// 缓冲区指针不能借 rcx 传给 win_arg：win_call 是在最后按顺序装载参数的，
-// 第 0 个参数（NULL）一装载就把 rcx 冲掉，于是传进去的 pbBuffer 成了 0，
-// API 返回失败、缓冲区保持为 0，rand() 恒等于 0。
-// 这里用被调方会保存的 rbx 暂存指针（自己也 push/pop 一份）。
+// 缓冲区放在栈上（8 字节）。指针借 rbx 传给 win_arg（自己也 push/pop 一份）：
+// rcx 会在装载第 0 个参数（NULL）时被冲掉。
 fn void rt_emit_rand(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RBX)
-	asm.mov_ri(a, asm.RBX, rt_slot(RT_RANDBUF))
+	asm.sub_ri(a, asm.RSP, 8)
+	asm.mov_rr(a, asm.RBX, asm.RSP)
 	asm.win_arg_i(a, 0)
 	asm.win_arg_r(a, asm.RBX)
 	asm.win_arg_i(a, 4)
 	asm.win_arg_i(a, 2)
 	asm.win_call(a, pe.pe_iat_addr(p, r.bcrypt_gen_random), 4)
+	asm.mov_rm32(a, asm.RAX, asm.RSP, 0)
+	asm.add_ri(a, asm.RSP, 8)
 	asm.pop_r(a, asm.RBX)
-	asm.mov_r_ea(a, asm.RAX, rt_slot(RT_RANDBUF))
 	asm.and_ri(a, asm.RAX, 0x7FFFFFFF)
 }
 
@@ -1666,15 +1799,17 @@ fn void rt_emit_rand(Asm a, PeImage p, RtImports r){
 //   GetSystemTimeAsFileTime 得到 1601-01-01 起的 100ns 计数，
 //   除以 10^7 再减去 1601 到 1970 的秒数。
 //   x86 下先做 64 位无符号减法再 div 10^7；x64 直接 64 位运算。
+// FILETIME 放在栈上（8 字节），不用 .data 槽。
 fn void rt_emit_time(Asm a, PeImage p, RtImports r){
-	var ft = rt_slot(RT_FILETIME)
-	asm.mov_ri(a, asm.RCX, ft)
+	asm.sub_ri(a, asm.RSP, 8)
+	asm.mov_rr(a, asm.RCX, asm.RSP)
 	asm.win_arg_r(a, asm.RCX)
 	asm.win_call(a, pe.pe_iat_addr(p, r.get_sys_time), 1)
 	if !asm.is64(a) {
 		// 1601->1970 差值：11644473600 * 10^7 = 0x019DB1DE_D53E8000
-		asm.mov_r_ea(a, asm.RAX, ft)
-		asm.mov_r_ea(a, asm.RDX, ft + 4)
+		asm.mov_rm32(a, asm.RAX, asm.RSP, 0)
+		asm.mov_rm32(a, asm.RDX, asm.RSP, 4)
+		asm.add_ri(a, asm.RSP, 8)
 		// sub eax, 0xD53E8000
 		asm.b8(a, 0x2D)
 		asm.b8(a, 0x00)
@@ -1694,7 +1829,8 @@ fn void rt_emit_time(Asm a, PeImage p, RtImports r){
 		asm.b8(a, 0xF1)
 		return
 	}
-	asm.mov_r_ea(a, asm.RAX, ft)
+	asm.mov_rm(a, asm.RAX, asm.RSP, 0)
+	asm.add_ri(a, asm.RSP, 8)
 	asm.mov_ri(a, asm.RCX, 10000000)
 	asm.push_r(a, asm.RCX)
 	asm.cdq(a)
@@ -1723,20 +1859,21 @@ fn void rt_emit_time(Asm a, PeImage p, RtImports r){
 // Windows 的 WSAPoll 不像 POSIX poll：POLLERR / POLLHUP / POLLNVAL 只会出现在
 // 返回的 revents 里，写进 events 会让它直接返回 SOCKET_ERROR + WSAEINVAL(10022)。
 // 一次写 4 字节把 revents 也清零。
+// WSAPOLLFD 放在栈上（16 字节），不用 .data 槽。
 fn void rt_emit_poll(Asm a, PeImage p, RtImports r){
-	var pfd = rt_slot(RT_POLLPFD)
 	var ev_off = 4
 	if asm.is64(a) { ev_off = 8 }
 
-	asm.mov_ea_r(a, pfd, asm.RCX)                 // fd
+	asm.sub_ri(a, asm.RSP, 16)
 	asm.mov_rr(a, asm.RSI, asm.RDX)               // 先把 timeout 挪开：rdx 稍后要放 count
-	asm.mov_ri(a, asm.RAX, pfd)
-	asm.mov_mi(a, asm.RAX, ev_off, 0x0300)        // events + revents
-	asm.mov_rr(a, asm.RCX, asm.RAX)
+	asm.mov_mr(a, asm.RSP, 0, asm.RCX)            // fd（x64 8 字节 / x86 4 字节）
+	asm.mov_mi(a, asm.RSP, ev_off, 0x0300)        // events + revents
+	asm.mov_rr(a, asm.RCX, asm.RSP)               // pfd
 	asm.mov_ri(a, asm.RDX, 1)                     // count = 1
 	asm.win_arg_r(a, asm.RCX)
 	asm.win_arg_r(a, asm.RDX)
 	asm.win_arg_r(a, asm.RSI)
 	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_poll), 3)
+	asm.add_ri(a, asm.RSP, 16)
 	asm.sext_rax(a)
 }

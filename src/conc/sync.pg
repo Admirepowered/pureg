@@ -1,0 +1,202 @@
+// ===================================================================
+// sync —— 线程与同步原语（建在 os 的原子 / futex 内建之上）
+//
+// 全部原语的状态都是一个 int[:]（元素宽度随目标：x86 4 字节 / x64 8 字节，
+// 原子操作只比较低 32 位，所以计数都保持在 [0, 2^31) 内）。
+//
+//   sync.thread_start(fn, arg) -> 句柄（就是 TCB 地址，0 = 失败）
+//   sync.thread_join(h)              等线程结束（句柄随即可弃）
+//   sync.thread_id() / sync.sleep_ms(ms)
+//   sync.mutex_new() -> [state]      lock / unlock / trylock
+//   sync.cond_new() -> [seq]         cond_wait(cv, m) / cond_signal / cond_broadcast
+//   sync.sem_new(n) -> [value]       sem_wait / sem_post
+//   sync.once_new() -> [state]       once_begin(o) -> bool / once_end(o)
+//   sync.wg_new() -> [count]         wg_add / wg_done / wg_wait
+//
+// 互斥：Drepper《Futexes Are Tricky》的三态方案（0 未锁 / 1 已锁无等待者 / 2 已锁有等待者）。
+// 条件变量：seq 计数 + futex。等待者记下 seq，解锁互斥，futex_wait(seq) —— 若期间
+//   有 signal/broadcast 把 seq 加了，futex_wait 立刻返回，不会丢唤醒。
+// 注意：这些阻塞原语阻塞的是**线程**。在调度器任务（sched）里要用 chan / wg，
+// 否则会把工作线程卡住。
+// ===================================================================
+
+// 线程入口：fn void f(int arg)
+public fn int thread_start(int f, int arg){
+	return os.threadStart(f, arg)
+}
+
+public fn void thread_join(int h){
+	if h != 0 {
+		os.threadJoin(h)
+	}
+}
+
+public fn int thread_id(){
+	return os.threadId()
+}
+
+public fn void sleep_ms(int ms){
+	os.sleepMs(ms)
+}
+
+// ---------------- 互斥 ----------------
+
+public fn int[:] mutex_new(){
+	var m: int[:] = []
+	m.push(0)
+	return m
+}
+
+public fn void lock(int[:] m){
+	lock_at(os.addr(m, 0))
+}
+
+// 按地址加锁：锁状态可以是任意一个 0 初始化的 int 槽（比如某个数组的某一格）
+public fn void lock_at(int p){
+	var c = os.atomicXchg(p, 1)
+	if c == 0 { return }
+	// 竞争：把状态换成 2（有等待者），等到它不再是 2 再试
+	while true {
+		if c == 2 {
+			os.futexWait(p, 2)
+		}
+		c = os.atomicXchg(p, 2)
+		if c == 0 { return }
+	}
+}
+
+public fn int trylock(int[:] m){
+	if os.atomicCas(os.addr(m, 0), 0, 1) {
+		return 1
+	}
+	return 0
+}
+
+public fn void unlock(int[:] m){
+	unlock_at(os.addr(m, 0))
+}
+
+public fn void unlock_at(int p){
+	if os.atomicAdd(p, -1) != 1 {
+		os.store(p, 0)
+		os.futexWake(p, 1)
+	}
+}
+
+// ---------------- 条件变量 ----------------
+
+public fn int[:] cond_new(){
+	var c: int[:] = []
+	c.push(0)
+	return c
+}
+
+// cond_wait(cv, m)：原子地「解锁 m 并等待」，醒来后重新锁上 m
+public fn void cond_wait(int[:] cv, int[:] m){
+	var p = os.addr(cv, 0)
+	var seq = os.load(p)
+	unlock(m)
+	os.futexWait(p, seq)
+	lock(m)
+}
+
+public fn void cond_signal(int[:] cv){
+	var p = os.addr(cv, 0)
+	os.atomicAdd(p, 1)
+	os.futexWake(p, 1)
+}
+
+public fn void cond_broadcast(int[:] cv){
+	var p = os.addr(cv, 0)
+	os.atomicAdd(p, 1)
+	os.futexWake(p, -1)
+}
+
+// ---------------- 信号量 ----------------
+
+public fn int[:] sem_new(int n){
+	var s: int[:] = []
+	s.push(n)
+	return s
+}
+
+public fn void sem_wait(int[:] s){
+	var p = os.addr(s, 0)
+	while true {
+		var v = os.load(p)
+		if v > 0 {
+			if os.atomicCas(p, v, v - 1) {
+				return
+			}
+		} else {
+			os.futexWait(p, v)
+		}
+	}
+}
+
+public fn void sem_post(int[:] s){
+	var p = os.addr(s, 0)
+	os.atomicAdd(p, 1)
+	os.futexWake(p, 1)
+}
+
+// ---------------- once ----------------
+
+public fn int[:] once_new(){
+	var o: int[:] = []
+	o.push(0)
+	return o
+}
+
+// 抢到执行权返回 true（调用方做完初始化后要调 once_end）；已经做过返回 false
+public fn bool once_begin(int[:] o){
+	var p = os.addr(o, 0)
+	while true {
+		var st = os.load(p)
+		if st == 2 {
+			return false
+		}
+		if os.atomicCas(p, 0, 1) {
+			return true
+		}
+		// 正在初始化：等到变成 2
+		os.futexWait(p, 1)
+	}
+	return false
+}
+
+public fn void once_end(int[:] o){
+	var p = os.addr(o, 0)
+	os.store(p, 2)
+	os.futexWake(p, -1)
+}
+
+// ---------------- WaitGroup ----------------
+
+public fn int[:] wg_new(){
+	var w: int[:] = []
+	w.push(0)
+	return w
+}
+
+public fn void wg_add(int[:] w, int n){
+	os.atomicAdd(os.addr(w, 0), n)
+}
+
+public fn void wg_done(int[:] w){
+	var p = os.addr(w, 0)
+	if os.atomicAdd(p, -1) == 1 {
+		os.futexWake(p, -1)
+	}
+}
+
+public fn void wg_wait(int[:] w){
+	var p = os.addr(w, 0)
+	while true {
+		var v = os.load(p)
+		if v <= 0 {
+			return
+		}
+		os.futexWait(p, v)
+	}
+}

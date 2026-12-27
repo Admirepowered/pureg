@@ -24,6 +24,7 @@ import plat.none.bootsrc
 // 裸机模式（--target=none）：入口不读栈上的 argc/argv，ELF 用 PVH 引导。
 var LBARE: bool = false
 import plat.linux.lrt
+import plat.linux.lrt_conc
 import core.pgc
 import arch.codegen
 
@@ -289,17 +290,18 @@ fn bool lglob_has(string name){
 
 // ------------------------------------------------------------------
 // 内置打印：整数 -> 十进制 + 换行，走 write(1, buf, len)
+// 缓冲放在栈上（32 字节，从 [rsp+24] 往前填），不用 .data 槽：多线程下
+// 各线程的 printInt 会互相覆盖。
 // ------------------------------------------------------------------
-var LRT_NUMBUF: int = 32
-
 fn void lgen_print_int(LCtx c){
 	var a = c.a
 	asm.push_r(a, asm.RBX)
 	asm.push_r(a, asm.RSI)
 	asm.push_r(a, asm.RDI)
+	asm.sub_ri(a, asm.RSP, 32)
 
-	// rbx = 缓冲区末尾（.data 里一段可写区）
-	asm.mov_ri(a, asm.RBX, elf.elf_imgbase(64) + elf.ELF_DATA_RVA + LRT_NUMBUF + 24)
+	// rbx = 缓冲区末尾
+	asm.lea(a, asm.RBX, asm.RSP, 24)
 
 	// 换行
 	asm.dec_r(a, asm.RBX)
@@ -337,12 +339,13 @@ fn void lgen_print_int(LCtx c){
 	asm.asm_bind(a, lbl_nosign)
 
 	// write(1, rbx, end - rbx)
-	asm.mov_ri(a, asm.RDX, elf.elf_imgbase(64) + elf.ELF_DATA_RVA + LRT_NUMBUF + 24)
+	asm.lea(a, asm.RDX, asm.RSP, 24)
 	asm.sub_rr(a, asm.RDX, asm.RBX)
 	asm.mov_rr(a, asm.RSI, asm.RBX)
 	asm.mov_ri(a, asm.RDI, 1)
 	plat_linux_rt_write(c)
 
+	asm.add_ri(a, asm.RSP, 32)
 	asm.pop_r(a, asm.RDI)
 	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
@@ -352,6 +355,42 @@ fn void lgen_print_int(LCtx c){
 fn void plat_linux_rt_write(LCtx c){
 	lrt.lrt_emit_write(c.a)
 }
+// 函数地址引用：pgc.check_expr 把裸函数名 / mod.fn 的 csym 标成 "f_<mod>.<name>"，
+// 类型是 int。这里按标记取函数标签的地址。
+fn bool lis_fnref(pgc.Node e){
+	return e.csym.len() > 2 && e.csym.sub(0, 2) == "f_"
+}
+
+// 最后一个 '.' 之前是模块名（模块名自身可含 '.'），之后是函数名
+fn string lfnref_mod(pgc.Node e){
+	var i = e.csym.len() - 1
+	while i > 2 {
+		if e.csym.at(i) == 46 { return e.csym.sub(2, i) }
+		i = i - 1
+	}
+	return ""
+}
+
+fn string lfnref_name(pgc.Node e){
+	var i = e.csym.len() - 1
+	while i > 2 {
+		if e.csym.at(i) == 46 { return e.csym.sub(i + 1, e.csym.len()) }
+		i = i - 1
+	}
+	return ""
+}
+
+// 取函数地址到 rax：lea r64, [rip + label]（64 位模式下 8D 05 是 RIP 相对寻址，
+// asm.lea_label 那种绝对编码只适用于 32 位）
+fn void lgen_fn_addr(LCtx c, pgc.Node e){
+	var lbl = lfn_label(lfnref_mod(e), lfnref_name(e))
+	if lbl < 0 {
+		os.eprint("emit_linux: function address not found for " + e.csym)
+		os.exit(1)
+	}
+	asm.lea_rip(c.a, asm.RAX, lbl, 0)
+}
+
 // ------------------------------------------------------------------
 // 表达式求值 -> rax
 // ------------------------------------------------------------------
@@ -387,6 +426,11 @@ fn void lgen_expr(LCtx c, pgc.Node e){
 			asm.mov_r_ea(a, asm.RAX, lglobal_addr(e.sval))
 			return
 		}
+		// 裸函数名：函数地址
+		if lis_fnref(e) {
+			lgen_fn_addr(c, e)
+			return
+		}
 		asm.mov_ri(a, asm.RAX, 0)
 		return
 	}
@@ -410,6 +454,11 @@ fn void lgen_expr(LCtx c, pgc.Node e){
 		lgen_arr_elem_addr(c)
 		asm.mov_rm(a, asm.RAX, asm.RAX, 0)
 		lslot_release(ixMark)
+		return
+	}
+	// mod.fn：函数地址（必须排在 mod.GLOBAL 之前：两者的 csym 都非空）
+	if k == pgc.N_FIELDACC && lis_fnref(e) {
+		lgen_fn_addr(c, e)
 		return
 	}
 	if k == pgc.N_FIELDACC && e.csym.len() > 0 {
@@ -658,6 +707,166 @@ fn void lgen_un(LCtx c, pgc.Node e){
 		asm.asm_bind(a, done)
 	}
 }
+// 并发内建的实参装载（片段入口约定：rax = arg1，rcx = arg2，rdx = arg3）
+fn void lgen_conc_args(LCtx c, pgc.Node e, int n){
+	var a = c.a
+	if n == 1 {
+		lgen_expr(c, pgc.node_kid(e, 1))
+		return
+	}
+	if n == 2 {
+		lgen_expr(c, pgc.node_kid(e, 1))
+		asm.push_r(a, asm.RAX)
+		lgen_expr(c, pgc.node_kid(e, 2))
+		asm.mov_rr(a, asm.RCX, asm.RAX)
+		asm.pop_r(a, asm.RAX)
+		return
+	}
+	lgen_expr(c, pgc.node_kid(e, 1))
+	asm.push_r(a, asm.RAX)
+	lgen_expr(c, pgc.node_kid(e, 2))
+	asm.push_r(a, asm.RAX)
+	lgen_expr(c, pgc.node_kid(e, 3))
+	asm.mov_rr(a, asm.RDX, asm.RAX)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RAX)
+}
+
+fn bool lgen_is_conc(string m){
+	if m == "addr" { return true }
+	if m == "load" { return true }
+	if m == "store" { return true }
+	if m == "atomicAdd" { return true }
+	if m == "atomicXchg" { return true }
+	if m == "atomicCas" { return true }
+	if m == "futexWait" { return true }
+	if m == "futexWaitMs" { return true }
+	if m == "futexWake" { return true }
+	if m == "tcb" { return true }
+	if m == "threadId" { return true }
+	if m == "sleepMs" { return true }
+	if m == "nowMs" { return true }
+	if m == "cpuCount" { return true }
+	if m == "threadStart" { return true }
+	if m == "threadJoin" { return true }
+	if m == "callFn" { return true }
+	if m == "coInit" { return true }
+	if m == "coFree" { return true }
+	if m == "coSwitch" { return true }
+	return false
+}
+
+// 并发内建（内存 / 原子 / futex / 线程 / 协程）。返回 true 表示已处理。
+// 片段实现见 plat/linux/lrt_conc.pg；名字必须在 pgc.builtin_os_ret 里登记。
+fn bool lgen_conc_call(LCtx c, pgc.Node e, string m){
+	var a = c.a
+	if m == "handleOf" || m == "arrayAt" {
+		// 句柄与地址本来就是同一个值，只是类型层面的转换
+		lgen_expr(c, pgc.node_kid(e, 1))
+		return true
+	}
+	if !lgen_is_conc(m) { return false }
+	// 裸机没有线程 / 协程：并发内建一律返回 0
+	if LBARE {
+		asm.mov_ri(a, asm.RAX, 0)
+		return true
+	}
+	if m == "addr" {
+		lgen_conc_args(c, e, 2)
+		lrt_conc.lrt_conc_emit_addr(a)
+		return true
+	}
+	if m == "load" {
+		lgen_conc_args(c, e, 1)
+		lrt_conc.lrt_conc_emit_load(a)
+		return true
+	}
+	if m == "store" {
+		lgen_conc_args(c, e, 2)
+		lrt_conc.lrt_conc_emit_store(a)
+		return true
+	}
+	if m == "atomicAdd" {
+		lgen_conc_args(c, e, 2)
+		lrt_conc.lrt_conc_emit_atomic_add(a)
+		return true
+	}
+	if m == "atomicXchg" {
+		lgen_conc_args(c, e, 2)
+		lrt_conc.lrt_conc_emit_atomic_xchg(a)
+		return true
+	}
+	if m == "atomicCas" {
+		lgen_conc_args(c, e, 3)
+		lrt_conc.lrt_conc_emit_atomic_cas(a)
+		return true
+	}
+	if m == "futexWait" {
+		lgen_conc_args(c, e, 2)
+		lrt_conc.lrt_conc_emit_futex_wait(a)
+		return true
+	}
+	if m == "futexWaitMs" {
+		lgen_conc_args(c, e, 3)
+		lrt_conc.lrt_conc_emit_futex_wait_ms(a)
+		return true
+	}
+	if m == "futexWake" {
+		lgen_conc_args(c, e, 2)
+		lrt_conc.lrt_conc_emit_futex_wake(a)
+		return true
+	}
+	if m == "tcb" {
+		lrt.lrt_emit_tcb(a)
+		return true
+	}
+	if m == "threadId" {
+		lrt_conc.lrt_conc_emit_thread_id(a)
+		return true
+	}
+	if m == "sleepMs" {
+		lgen_conc_args(c, e, 1)
+		lrt_conc.lrt_conc_emit_sleep(a)
+		return true
+	}
+	if m == "nowMs" {
+		lrt_conc.lrt_conc_emit_now_ms(a)
+		return true
+	}
+	if m == "cpuCount" {
+		lrt_conc.lrt_conc_emit_cpu_count(a)
+		return true
+	}
+	if m == "threadStart" {
+		lgen_conc_args(c, e, 2)
+		lrt_conc.lrt_conc_emit_thread_start(a)
+		return true
+	}
+	if m == "threadJoin" {
+		lgen_conc_args(c, e, 1)
+		lrt_conc.lrt_conc_emit_thread_join(a)
+		return true
+	}
+	if m == "callFn" {
+		lgen_conc_args(c, e, 2)
+		lrt_conc.lrt_conc_emit_call_fn(a)
+		return true
+	}
+	if m == "coInit" {
+		lgen_conc_args(c, e, 3)
+		lrt_conc.lrt_conc_emit_co_init(a)
+		return true
+	}
+	if m == "coFree" {
+		lgen_conc_args(c, e, 1)
+		lrt_conc.lrt_conc_emit_co_free(a)
+		return true
+	}
+	lgen_conc_args(c, e, 2)
+	lrt_conc.lrt_conc_emit_co_switch(a)
+	return true
+}
+
 // ------------------------------------------------------------------
 // 函数调用
 //
@@ -674,6 +883,7 @@ fn void lgen_call(LCtx c, pgc.Node e){
 		var base = pgc.node_kid(callee, 0)
 		if pgc.node_kind(base) == pgc.N_IDENT && base.sval == "os" && !lslot_exists("os") {
 			var m = callee.sval
+			if lgen_conc_call(c, e, m) { return }
 			if m == "exit" {
 				lgen_expr(c, pgc.node_kid(e, 1))
 				asm.mov_rr(a, asm.RDI, asm.RAX)
@@ -840,35 +1050,38 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				return
 			}
 			if m == "recv" {
-				// recv(fd) -> 读进 .data 缓冲，返回字节数。
+				// recv(fd) -> 读进本线程的缓冲（TCB 里懒分配），返回字节数。
 				// 不在这里打印：调用方要用返回值判断，打印会与之耦合。
 				lgen_expr(c, pgc.node_kid(e, 1))
-				asm.mov_rr(a, asm.RDI, asm.RAX)
-				asm.mov_ri(a, asm.RSI, elf.elf_imgbase(64) + elf.ELF_DATA_RVA + lrt.LRT_RECVBUF)
+				asm.push_r(a, asm.RAX)
+				lrt.lrt_emit_recvbuf(a)
+				asm.mov_rr(a, asm.RSI, asm.RAX)
+				asm.pop_r(a, asm.RDI)
 				asm.mov_ri(a, asm.RDX, lrt.LRT_RECVBUF_SIZE - 1)
 				lrt.lrt_emit_recv(a)
 				// 补 NUL，方便当字符串用
 				asm.push_r(a, asm.RAX)
-				asm.mov_ri(a, asm.RCX, elf.elf_imgbase(64) + elf.ELF_DATA_RVA + lrt.LRT_RECVBUF)
+				lrt.lrt_emit_recvbuf(a)
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				asm.pop_r(a, asm.RAX)
 				asm.add_rr(a, asm.RCX, asm.RAX)
 				asm.mov_ri(a, asm.RDX, 0)
 				asm.mov_br(a, asm.RCX, 0, asm.RDX)
-				asm.pop_r(a, asm.RAX)
 				return
 			}
 			if m == "recvbuf" {
-				// 返回缓冲区地址（配合 recv 使用）
-				asm.mov_ri(a, asm.RAX, elf.elf_imgbase(64) + elf.ELF_DATA_RVA + lrt.LRT_RECVBUF)
+				// 返回本线程的缓冲区地址（配合 recv 使用）
+				lrt.lrt_emit_recvbuf(a)
 				return
 			}
 			if m == "readFile" {
-				// 打开，循环读到 EOF，边读边扩容。
-				// 单次 64KB 的上限会把大源文件截断（pgc.pg 有十几万字节）。
+				// 打开，循环读到 EOF，边读边按需倍增扩容（绝不把已读计数 vC 清零）。
 				var rfMark = lslot_mark()
 				var vP = lslot_add("$rfP")
 				var vB = lslot_add("$rfB")
 				var vN = lslot_add("$rfN")
 				var vC = lslot_add("$rfC")
+				var vCap = lslot_add("$rfCap")
 				lgen_expr(c, pgc.node_kid(e, 1))
 				asm.mov_mr(a, asm.RBP, vP, asm.RAX)
 
@@ -878,6 +1091,8 @@ fn void lgen_call(LCtx c, pgc.Node e){
 
 				// 初始容量 256KB
 				asm.mov_ri(a, asm.RAX, 262144)
+				asm.mov_mr(a, asm.RBP, vCap, asm.RAX)
+				asm.add_ri(a, asm.RAX, 1)
 				lrt.lrt_emit_alloc(a)
 				asm.mov_mr(a, asm.RBP, vB, asm.RAX)     // buf
 				asm.mov_ri(a, asm.RCX, 0)
@@ -885,31 +1100,20 @@ fn void lgen_call(LCtx c, pgc.Node e){
 
 				var rl = asm.asm_label(a)
 				var rd = asm.asm_label(a)
+				var no_grow = asm.asm_label(a)
 				asm.asm_bind(a, rl)
-				asm.mov_rm(a, asm.RDI, asm.RBP, vN)
-				asm.mov_rm(a, asm.RSI, asm.RBP, vB)
-				asm.mov_rm(a, asm.RCX, asm.RBP, vC)
-				asm.add_rr(a, asm.RSI, asm.RCX)
-				asm.mov_ri(a, asm.RDX, 262144)
+				// 检查剩余空间：vCap - vC <= 0 时倍增扩容
+				asm.mov_rm(a, asm.RDX, asm.RBP, vCap)
 				asm.mov_rm(a, asm.R8, asm.RBP, vC)
 				asm.sub_rr(a, asm.RDX, asm.R8)
-				lrt.lrt_emit_read(a)
-				asm.cmp_ri(a, asm.RAX, 0)
-				asm.jcc(a, asm.CC_LE, rd, 0)
-				asm.mov_rm(a, asm.RCX, asm.RBP, vC)
-				asm.add_rr(a, asm.RCX, asm.RAX)
-				asm.mov_mr(a, asm.RBP, vC, asm.RCX)
-				// 还剩空间且没读满 256KB 就继续；读满则扩容一倍
-				asm.mov_ri(a, asm.R8, 240000)
-				asm.cmp_rr(a, asm.RCX, asm.R8)
-				asm.jcc(a, asm.CC_L, rl, 0)
-				// 扩容：alloc 新缓冲、拷贝、继续
-				// lslot_release 收的是 mark（数组长度）而不是槽偏移，
-				// 所以先记 mark 再分配，末尾按 mark 回收。
+				asm.cmp_ri(a, asm.RDX, 0)
+				asm.jcc(a, asm.CC_G, no_grow, 0)
 				var vB2Mark = lslot_mark()
 				var vB2 = lslot_add("$rfB2")
-				asm.mov_rm(a, asm.RAX, asm.RBP, vC)
-				asm.add_ri(a, asm.RAX, 262145)
+				asm.mov_rm(a, asm.RAX, asm.RBP, vCap)
+				asm.shl_ri(a, asm.RAX, 1)
+				asm.mov_mr(a, asm.RBP, vCap, asm.RAX)
+				asm.add_ri(a, asm.RAX, 1)
 				lrt.lrt_emit_alloc(a)
 				asm.mov_mr(a, asm.RBP, vB2, asm.RAX)
 				asm.mov_ri(a, asm.R9, 0)
@@ -930,12 +1134,32 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				asm.asm_bind(a, cd2)
 				asm.mov_rm(a, asm.RAX, asm.RBP, vB2)
 				asm.mov_mr(a, asm.RBP, vB, asm.RAX)
-				// 容量标记归零，继续读
-				asm.mov_ri(a, asm.RCX, 0)
-				asm.mov_mr(a, asm.RBP, vC, asm.RCX)
 				lslot_release(vB2Mark)
+				asm.mov_rm(a, asm.RDX, asm.RBP, vCap)
+				asm.mov_rm(a, asm.R8, asm.RBP, vC)
+				asm.sub_rr(a, asm.RDX, asm.R8)
+
+				asm.asm_bind(a, no_grow)
+				asm.mov_rm(a, asm.RDI, asm.RBP, vN)
+				asm.mov_rm(a, asm.RSI, asm.RBP, vB)
+				asm.mov_rm(a, asm.RCX, asm.RBP, vC)
+				asm.add_rr(a, asm.RSI, asm.RCX)
+				lrt.lrt_emit_read(a)
+				asm.cmp_ri(a, asm.RAX, 0)
+				asm.jcc(a, asm.CC_LE, rd, 0)
+				asm.mov_rm(a, asm.RCX, asm.RBP, vC)
+				asm.add_rr(a, asm.RCX, asm.RAX)
+				asm.mov_mr(a, asm.RBP, vC, asm.RCX)
 				asm.jmp_rel32(a, rl, 0)
 				asm.asm_bind(a, rd)
+
+				// 若 fd >= 0 则关闭，避免长时间运行泄漏句柄
+				var no_close = asm.asm_label(a)
+				asm.mov_rm(a, asm.RDI, asm.RBP, vN)
+				asm.cmp_ri(a, asm.RDI, 0)
+				asm.jcc(a, asm.CC_L, no_close, 0)
+				lrt.lrt_emit_close(a)
+				asm.asm_bind(a, no_close)
 
 				// 补 NUL
 				asm.mov_rm(a, asm.RDX, asm.RBP, vB)
@@ -1019,8 +1243,9 @@ fn void lgen_call(LCtx c, pgc.Node e){
 			if m == "recvByte" {
 				// recvByte(i) -> 上一次 os.recv 收到的第 i 个字节（0..255）
 				lgen_expr(c, pgc.node_kid(e, 1))
-				asm.mov_rr(a, asm.RCX, asm.RAX)
-				asm.mov_ri(a, asm.RAX, elf.elf_imgbase(64) + elf.ELF_DATA_RVA + lrt.LRT_RECVBUF)
+				asm.push_r(a, asm.RAX)
+				lrt.lrt_emit_recvbuf(a)
+				asm.pop_r(a, asm.RCX)
 				asm.add_rr(a, asm.RAX, asm.RCX)
 				asm.movzx_mem(a, asm.RAX, asm.RAX)
 				return
@@ -2201,12 +2426,10 @@ fn int build_common(string entry, string out_path){
 	asm.asm_finish(a)
 	img.text = a.buf
 
-	// .data 必须覆盖：全局区 + 运行时槽 + 网络接收缓冲。
+	// .data 必须覆盖：全局区 + 运行时槽 + 命令行参数区。
 	// 布局偏移是「相对 .data 起点」的绝对值（lrt_slot 不再翻倍），
-	// 所以取所有用到的最大偏移 + 余量。
+	// 所以取所有用到的最大偏移 + 余量。（网络接收缓冲已改为每线程一份，不在 .data 里）
 	var need = LGLOBAL_BASE + LGLOB_SYMS.len() * 8 + 64
-	var bufEnd = lrt.LRT_RECVBUF + lrt.LRT_RECVBUF_SIZE + 64
-	if bufEnd > need { need = bufEnd }
 	var sockEnd = lrt.LRT_ARGV + 8192
 	if sockEnd > need { need = sockEnd }
 	while img.data.len() < need {
@@ -2289,6 +2512,10 @@ fn void lgen_entry(LCtx c){
 		asm.mov_rr(a, asm.RAX, asm.RSP)
 		asm.add_ri(a, asm.RAX, 8)
 		asm.mov_ea_r(a, lrt.lrt_slot(lrt.LRT_ARGV), asm.RAX)
+	}
+	// 主线程的 TCB 与 fs 基址：必须早于全局初始化（printInt 等已经用 TCB）
+	if !LBARE {
+		lrt_conc.lrt_conc_emit_tcb_init(a)
 	}
 
 	// 建立栈帧：全局初始化与 main 调用前都会用到 [rbp-...] 局部槽。

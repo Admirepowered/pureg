@@ -140,13 +140,28 @@ echo
 echo "== 内置源码（无 -I src / 无 import）=="
 mkdir -p "$WORK/iso"
 cat > "$WORK/iso/embed_t.pg" <<'EOF'
+fn void co_add(int a){
+	co.yield(a + 10)
+}
+fn void ch_send(int h){
+	chan.send(os.arrayAt(h), 42)
+}
 fn void main(){
 	var h = sha256.hex32(sha256.sha256_str("abc"))
 	var k = bytes.unhex("000102030405060708090a0b0c0d0e0f")
 	var ctx = gcm.prepare(k)
 	var ct = gcm.encrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), bytes.from_str("hi"))
 	var pt = gcm.decrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), ct)
-	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" {
+	var c = co.create(co_add, 5)
+	var cr = co.resume(c, 0)
+	co.destroy(c)
+	var ch = chan.make(1)
+	sched.set_workers(2)
+	sched.go(ch_send, os.handleOf(ch))
+	var out: int[:] = [0]
+	var got = chan.recv(ch, out)
+	sched.wait_all()
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && cr == 15 && got == 1 && out[0] == 42 {
 		os.print("EMBED_OK\n")
 		return
 	}
@@ -162,6 +177,22 @@ if [ "$EOUT" != "EMBED_OK" ]; then
   echo "::error::内置源码无 import 测试失败"
   exit 1
 fi
+echo "  OK"
+
+# ---------- 2.8 并发（协程 / 线程 / 调度器） ----------
+echo
+echo "== 并发测试（co / thread / sched）=="
+for c in co thread sched; do
+  "$NEW_BIN" --target=linux -o "$WORK/$c.elf" "tests/$c.pg"
+  chmod +x "$WORK/$c.elf"
+  COUT=$(timeout 30 "$WORK/$c.elf" || true)
+  echo "  [$c] $(echo "$COUT" | tail -1)"
+  if ! echo "$COUT" | grep -q 'fails=0'; then
+    echo "::error::并发测试 $c 失败"
+    echo "$COUT" | tail -10
+    exit 1
+  fi
+done
 echo "  OK"
 
 # ---------- 3. 网络 ----------

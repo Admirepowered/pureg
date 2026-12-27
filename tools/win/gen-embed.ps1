@@ -166,7 +166,37 @@ Get-ChildItem -Path $srcDir -Recurse -File | ForEach-Object {
         if ($rel -ne 'src/core/embed.pg') { $rels.Add($rel) }
     }
 }
-$sorted = $rels | Sort-Object -CaseSensitive
+$rels.Sort([System.StringComparer]::Ordinal)
+$sorted = $rels
+
+function Strip-PgComments([byte[]]$raw) {
+    $text = $Utf8NoBom.GetString($raw).Replace("`r`n", "`n")
+    $lines = $text.Split("`n")
+    $out = New-Object string[] $lines.Length
+    for ($li = 0; $li -lt $lines.Length; $li++) {
+        $line = $lines[$li]
+        $inS = $false
+        $esc = $false
+        $n = $line.Length
+        $cut = $n
+        for ($i = 0; $i -lt $n; $i++) {
+            $ch = $line[$i]
+            if ($inS) {
+                if ($esc) { $esc = $false }
+                elseif ($ch -eq '\') { $esc = $true }
+                elseif ($ch -eq '"') { $inS = $false }
+            } else {
+                if ($ch -eq '"') { $inS = $true }
+                elseif ($ch -eq '/' -and ($i + 1) -lt $n -and $line[$i + 1] -eq '/') {
+                    $cut = $i
+                    break
+                }
+            }
+        }
+        $out[$li] = $line.Substring(0, $cut).TrimEnd(' ', "`t")
+    }
+    return $Utf8NoBom.GetBytes([string]::Join("`n", $out))
+}
 
 $entries = @()
 $totRaw = 0
@@ -174,6 +204,9 @@ $totCmp = 0
 foreach ($rel in $sorted) {
     $full = Join-Path $Root ($rel.Replace('/', '\'))
     $raw = [System.IO.File]::ReadAllBytes($full)
+    if ($rel.EndsWith('.pg')) {
+        $raw = Strip-PgComments $raw
+    }
     $comp = Compress-Lz $raw
     $totRaw += $raw.Length
     $totCmp += $comp.Length

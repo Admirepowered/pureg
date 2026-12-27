@@ -1348,6 +1348,29 @@ fn string builtin_os_ret(string name){
 	// UDP（Linux 上由 PureG 标准库 net.dns 自己发 DNS 查询）
 	if name == "socketU" { return "int" }
 	if name == "sendto" { return "int" }
+	// 并发原语（协程 / 线程 / 原子操作 / futex；见 plat/win/rt_conc.pg、plat/linux/lrt_conc.pg）
+	if name == "addr" { return "int" }
+	if name == "handleOf" { return "int" }
+	if name == "arrayAt" { return "int[:]" }
+	if name == "load" { return "int" }
+	if name == "store" { return "void" }
+	if name == "atomicAdd" { return "int" }
+	if name == "atomicCas" { return "bool" }
+	if name == "atomicXchg" { return "int" }
+	if name == "futexWait" { return "int" }
+	if name == "futexWaitMs" { return "int" }
+	if name == "futexWake" { return "int" }
+	if name == "tcb" { return "int" }
+	if name == "threadStart" { return "int" }
+	if name == "threadJoin" { return "void" }
+	if name == "threadId" { return "int" }
+	if name == "sleepMs" { return "void" }
+	if name == "nowMs" { return "int" }
+	if name == "cpuCount" { return "int" }
+	if name == "coInit" { return "int" }
+	if name == "coSwitch" { return "void" }
+	if name == "coFree" { return "void" }
+	if name == "callFn" { return "int" }
 	return ""
 }
 
@@ -1451,6 +1474,13 @@ fn string check_expr(Node e, string hint){
 			e.csym = g
 			return e.tname
 		}
+		// 函数地址：裸函数名作为值使用，类型是 int（代码地址）。
+		// csym 标成 "f_<mod>.<name>"，后端据此取函数标签的地址。
+		if has_fn(cur_mod, e.sval) {
+			e.tname = "int"
+			e.csym = "f_" + cur_mod + "." + e.sval
+			return e.tname
+		}
 		if e.sval == "os" || is_os_import(e.sval) || has_mod(e.sval) {
 			e.tname = "module"
 			return e.tname
@@ -1481,6 +1511,12 @@ fn string check_expr(Node e, string hint){
 			if g.len() > 0 {
 				e.tname = find_global_type_in_mod(kid(e, 0).sval, e.sval)
 				e.csym = g
+				return e.tname
+			}
+			// mod.fn：模块内函数的地址（同上，类型 int）
+			if has_fn(kid(e, 0).sval, e.sval) {
+				e.tname = "int"
+				e.csym = "f_" + kid(e, 0).sval + "." + e.sval
 				return e.tname
 			}
 		}
@@ -1798,6 +1834,10 @@ fn void check_assign(Node s){
 	} else {
 		die_at(s.line, "assignment target must be a variable, field or element")
 	}
+	// 函数地址是只读的代码地址，不能作为赋值目标
+	if lhs.csym.len() > 2 && lhs.csym.sub(0, 2) == "f_" {
+		die_at(s.line, "cannot assign to a function")
+	}
 	if s.sval != "=" && s.sval != "++" && s.sval != "--" {
 		check_expr(kid(s, 1), lt)
 	} else if s.sval == "=" {
@@ -2019,6 +2059,8 @@ fn string resolve_import(string from_file, string name){
 	cand = "src/arch/x86/" + name + ".pg"
 	if os.exists(cand) { return cand }
 	cand = "src/net/" + name + ".pg"
+	if os.exists(cand) { return cand }
+	cand = "src/conc/" + name + ".pg"
 	if os.exists(cand) { return cand }
 	cand = "src/plat/" + name + ".pg"
 	if os.exists(cand) { return cand }

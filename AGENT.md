@@ -14,7 +14,7 @@ PureG 是一门小型静态类型语言。只有一条编译链：**纯自举**�
 | 自举 | 任意 `.pg` | Windows PE32/PE32+、Linux ELF64、裸机 ELF64 | **不需要**，纯手写机器码 |
 | 汇编 | `.pgs` | 扁平机器码（`arch/pasm.pg` 文本汇编器） | **不需要** |
 
-`pg.exe` 自己拼 x86 指令、PE/ELF 头和运行时，不依赖 CRT。网络与密码学库同时支持 x64、x86（PE32）与 Linux ELF64；编译器构建时会将 `main.pg` 与 `src/` 下全部源码无损内置，编译时使用内置模块无需 `-I src`，也不必显式 `import`。
+`pg.exe` 自己拼 x86 指令、PE/ELF 头和运行时，不依赖 CRT。网络密码学库与并发库（有栈协程 `conc.co`、1:1 系统线程与同步原语 `conc.sync`、通道 `conc.chan`、工作窃取调度器 `conc.sched`）同时支持 x64、x86（PE32）与 Linux ELF64；编译器构建时会将 `main.pg` 与 `src/` 下全部源码内置，编译时使用内置模块无需 `-I src`，也不必显式 `import`。
 
 ---
 
@@ -29,15 +29,16 @@ src/arch/asm.pg         x86/x64 指令编码器
 src/arch/pe.pg          PE 文件布局与导入表
 src/arch/elf.pg         ELF64 打包器（含裸机 PVH 引导版）
 src/arch/pasm.pg        .pgs 文本汇编器
-src/plat/win/rt.pg      Windows 无 libc 运行时与网络原语
-src/plat/linux/lrt.pg   Linux syscall 运行时、TCP/UDP/poll
+src/plat/win/rt.pg      Windows 无 libc 运行时与网络原语（栈/TCB 线程安全）
+src/plat/win/rt_conc.pg Windows 线程、协程、原子、futex 运行时片段
+src/plat/linux/lrt.pg   Linux syscall 运行时、TCP/UDP/poll（栈/TCB/分配器锁线程安全）
+src/plat/linux/lrt_conc.pg  Linux clone/futex/mmap 线程与协程运行时片段
 src/plat/linux/emit_linux.pg  Linux / none 原生代码生成
 src/plat/none/          裸机目标：boot-none.pgs + bootsrc.pg
-src/net/                 字节工具、SHA-256/384/512、HMAC/HKDF、AES-GCM、X25519、P-256、DNS、TLS 1.2/1.3（x86/x64/Linux 通用）
-src/boot/pg0.c          C 写的第一代编译器
-runtime/pg_runtime.h    Phase A 各 stage 共用的 C 运行时
+src/net/                 字节工具、SHA-256/384/512、HMAC/HKDF、AES-GCM、X25519、P-256、DNS、TLS 1.2/1.3（x86/x64/Linux 通用，密码学原语线程安全）
+src/conc/                并发标准库：co（有栈协程）、sync（线程/互斥/条件变量/信号量/Once/WG）、chan（通道）、sched（Go 风格协作式调度器）
 examples/                示例程序与模块
-tests/                    语言、后端、网络和密码学自检
+tests/                    语言、后端、网络、密码学与并发自检（含 co / thread / sched）
 tools/win/               Windows 构建脚本与开发工具
 tools/linux/             Linux/POSIX 构建脚本
 build.ps1                根目录薄入口，转发到 tools/win/build.ps1
@@ -144,13 +145,40 @@ Windows 后端按 AST 估算槽位并保留余量；Linux 后端为复杂网络/
 ### 5. 全局变量必须在 `.data` 里显式分配槽位
 
 `GLOBALS` 表由 `build` 在代码生成前填充。裸标识符查找顺序是
-**局部槽 → 当前模块同名全局**，跨模块用 `mod.GLOBAL`。
+**局部槽 → 当前模块同名全局 → 当前模块函数地址（`f_<mod>.<name>`）**，跨模块用 `mod.GLOBAL` / `mod.fn`。
+
+### 6. 线程安全与 TCB 约束（并发改动必读）
+
+- **禁止在 `.data` 中放「每调用/每线程」临时槽**：`win_call*` / `rt_emit_alloc` 对齐 `rsp` 时原 `rsp` 保存在新建栈帧顶部；`printInt` / `rand` / `time` / `poll` / `connect` / `sendto` / `WSAStartup` 缓冲均放在栈上；`itoa` 与 `os.recv` 缓冲放在每线程 512 字节 TCB 内（Windows 通过 TEB TLS 槽，Linux 通过 `fs:[0]`）。
+- **TCB 布局三端一致**：`+0 SELF`、`+8 ROOTSP`、`+16 CUR`（当前协程）、`+24 FN`、`+32 ARG`、`+40 HANDLE/TID`、`+48 DONE`、`+56 WORKER`、`+64 STACK`、`+72 RECVBUF`、`+80 NUMBUF`、`+144 TMP`、`+176 SOCKADDR`、`+208 TASK`（当前 `sched` 任务）。
+- **协程切换保存全部通用寄存器**：PureG 生成的函数不遵守 callee-saved 约定，会任意修改 `rbx`/`rsi`/`rdi`/`r8..r15`，因此 `os.coSwitch` 必须全量压栈保存并恢复。
+- **Linux `clone` 必须使用 `CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID`**：由内核负责写入和清零 `TCB_TID`，禁止父线程事后回写（否则短命线程先退出会导致 `threadJoin` 永久死锁）。
+
+### 7. 新增 `os.*` 内建的四处落点
+
+新增任何 `os.<name>` 内建时，必须同步更新以下四处：
+1. `src/core/pgc.pg` 的 `builtin_os_ret` 登记返回类型；
+2. Windows 后端：`src/core/emit.pg`（`gen_call` / `gen_conc_call`）+ `src/plat/win/rt*.pg`；
+3. Linux 后端：`src/plat/linux/emit_linux.pg`（`lgen_call` / `lgen_conc_call`）+ `src/plat/linux/lrt*.pg`；
+4. 裸机模式（`--target=none`，`LBARE` / `LRT_BARE`）：显式返回 0 或安全桩，避免发射依赖 OS 的 syscall。
 
 ---
 
 ## 已知技术债
 
 按风险从高到低排列。**新增已知问题时必须在此登记。**
+
+### TD-7 调度器协作式切换与阻塞网络 I/O（中风险）
+
+`conc.sched` 为协作式调度（仅在 `sched.yield` / `sched.sleep_ms` / `chan` / `wait_all` 处让出），无抢占；任务内执行阻塞式 socket 调用或 `sync.mutex_*` 会占用底层工作线程。网络 I/O 接入调度器（`poll` 集成）留作后续。
+
+### TD-8 Windows 协程栈固定提交（低风险）
+
+Windows 协程/任务栈当前为预留（x64 1MB / x86 512KB）+ 顶部固定提交（x64 256KB / x86 128KB）+ `PAGE_GUARD` 溢出检测，触发保护页时进程以 `0x80000001` 退出，尚不支持 VEH 动态扩展提交区。
+
+### TD-9 Futex 低 32 位比较约束（低风险）
+
+Windows `WaitOnAddress(..., 4, ...)` 与 Linux `futex` 均只比较低 32 位，因此基于 futex 的同步状态/计数须保持在 `[0, 2^31)` 内（`src/conc/` 内部已保证）。
 
 ### TD-6 网络与密码学库 32 位兼容（已修复）
 
@@ -296,3 +324,4 @@ Windows 后端按 AST 估算槽位并保留余量；Linux 后端为复杂网络/
 | [0012](AGENT/0012-bootstrap-loop-complete.md) | 本轮 | **自举闭环完成** + sb 扩容丢字节（最后一个根因） |
 | [0013](AGENT/0013-native-network-crypto.md) | 本轮 | 三端原生目标、网络原语、SHA/HMAC/AES-GCM 基础与回归测试 |
 | [0019](AGENT/0019-x86-https-and-embed-src.md) | 本轮 | Windows x86 HTTPS 完善、构建时内置全部源码与内置模块免导入 |
+| [0020](AGENT/0020-concurrency.md) | 本轮 | 有栈协程、1:1 系统线程、同步原语、Channel、Go 风格调度器与三端线程安全整改 |

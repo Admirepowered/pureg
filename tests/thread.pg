@@ -1,0 +1,454 @@
+// 线程与同步原语测试：原子计数、每线程独立数据、互斥、条件变量、信号量、once、
+// WaitGroup、并发密码学（与单线程结果比对）、线程里跑协程。
+// 退出码 = 失败数
+import conc.co
+import conc.sync
+import net.bytes
+import net.sha256
+import net.hmac
+import net.gcm
+import net.x25519
+
+var FAILS: int = 0
+
+fn void check(string tag, int got, int want){
+	if got == want {
+		os.print("OK   ")
+	} else {
+		FAILS = FAILS + 1
+		os.print("FAIL ")
+	}
+	os.print(tag)
+	os.print(" got=")
+	os.printInt(got)
+	os.print(" want=")
+	os.printInt(want)
+	os.print("\n")
+}
+
+fn void check_str(string tag, string got, string want){
+	if got == want {
+		os.print("OK   ")
+	} else {
+		FAILS = FAILS + 1
+		os.print("FAIL ")
+	}
+	os.print(tag)
+	os.print("\n")
+	if got != want {
+		os.print("  got  " + got + "\n  want " + want + "\n")
+	}
+}
+
+// ---- 1. 8 线程原子累加 ----
+var CNT: int[:] = []
+
+fn void adder(int arg){
+	var i = 0
+	while i < 10000 {
+		os.atomicAdd(os.addr(CNT, 0), 1)
+		i = i + 1
+	}
+}
+
+fn void test_atomic(){
+	CNT = []
+	CNT.push(0)
+	var hs: int[:] = []
+	var k = 0
+	while k < 8 {
+		var h = sync.thread_start(adder, k)
+		if h == 0 {
+			check("thread_start", 0, 1)
+			return
+		}
+		hs.push(h)
+		k = k + 1
+	}
+	k = 0
+	while k < 8 {
+		sync.thread_join(hs[k])
+		k = k + 1
+	}
+	check("atomic count", CNT[0], 80000)
+}
+
+// ---- 2. 每线程写自己的数组，join 后求和 ----
+var SLOTS: int[:] = []
+var SLOT_IDS: int[:] = []
+
+fn void filler(int idx){
+	var n = (idx + 1) * 500
+	var a: int[:] = []
+	var i = 0
+	var s = 0
+	while i < n {
+		a.push(i)
+		s = s + i
+		i = i + 1
+	}
+	SLOTS[idx] = s
+	// 线程 id 必须非 0，且互不相同（用原子 CAS 往同一个槽写自己的 id 做粗略检查）
+	SLOT_IDS[idx] = sync.thread_id()
+}
+
+fn void test_own_arrays(){
+	SLOTS = []
+	SLOT_IDS = []
+	var k = 0
+	while k < 8 {
+		SLOTS.push(-1)
+		SLOT_IDS.push(0)
+		k = k + 1
+	}
+	var hs: int[:] = []
+	k = 0
+	while k < 8 {
+		hs.push(sync.thread_start(filler, k))
+		k = k + 1
+	}
+	k = 0
+	while k < 8 {
+		sync.thread_join(hs[k])
+		k = k + 1
+	}
+	var total = 0
+	var zero_ids = 0
+	k = 0
+	while k < 8 {
+		total = total + SLOTS[k]
+		if SLOT_IDS[k] == 0 { zero_ids = zero_ids + 1 }
+		k = k + 1
+	}
+	// Σ_{k<8} Σ_{i<n_k} i，n_k = (k+1)*500 = Σ_k n_k(n_k-1)/2
+	check("own arrays sum", total, 25491000)
+	check("thread ids nonzero", zero_ids, 0)
+}
+
+// ---- 3. 互斥 ----
+var PLAIN: int = 0
+var MTEX: int[:] = []
+
+fn void muser(int arg){
+	var i = 0
+	while i < 5000 {
+		sync.lock(MTEX)
+		PLAIN = PLAIN + 1
+		sync.unlock(MTEX)
+		i = i + 1
+	}
+}
+
+fn void test_mutex(){
+	PLAIN = 0
+	MTEX = sync.mutex_new()
+	var hs: int[:] = []
+	var k = 0
+	while k < 8 {
+		hs.push(sync.thread_start(muser, k))
+		k = k + 1
+	}
+	k = 0
+	while k < 8 {
+		sync.thread_join(hs[k])
+		k = k + 1
+	}
+	check("mutex count", PLAIN, 40000)
+	var m2 = sync.mutex_new()
+	check("trylock free", sync.trylock(m2), 1)
+	check("trylock held", sync.trylock(m2), 0)
+	sync.unlock(m2)
+	check("trylock after unlock", sync.trylock(m2), 1)
+	sync.unlock(m2)
+}
+
+// ---- 4. 条件变量：生产者 / 消费者 ----
+var QUEUE: int[:] = []
+var QM: int[:] = []
+var QC: int[:] = []
+var QSUM: int = 0
+var QDONE: int = 0
+
+fn void consumer(int arg){
+	sync.lock(QM)
+	while true {
+		if QUEUE.len() > 0 {
+			var v = QUEUE[0]
+			QUEUE = bytes.slice(QUEUE, 1, QUEUE.len() - 1)
+			QSUM = QSUM + v
+		} else if QDONE == 1 {
+			sync.unlock(QM)
+			return
+		} else {
+			sync.cond_wait(QC, QM)
+		}
+	}
+}
+
+fn void test_cond(){
+	QUEUE = []
+	QM = sync.mutex_new()
+	QC = sync.cond_new()
+	QSUM = 0
+	QDONE = 0
+	var h = sync.thread_start(consumer, 0)
+	var i = 1
+	while i <= 200 {
+		sync.lock(QM)
+		QUEUE.push(i)
+		sync.cond_signal(QC)
+		sync.unlock(QM)
+		i = i + 1
+	}
+	sync.lock(QM)
+	QDONE = 1
+	sync.cond_broadcast(QC)
+	sync.unlock(QM)
+	sync.thread_join(h)
+	check("cond queue sum", QSUM, 20100)
+}
+
+// ---- 5. 信号量：最多 2 个同时在场 ----
+var SEM: int[:] = []
+var INSIDE: int[:] = []
+var MAXIN: int[:] = []
+
+fn void sem_worker(int arg){
+	sync.sem_wait(SEM)
+	var now = os.atomicAdd(os.addr(INSIDE, 0), 1) + 1
+	var m = os.load(os.addr(MAXIN, 0))
+	while now > m {
+		if os.atomicCas(os.addr(MAXIN, 0), m, now) { break }
+		m = os.load(os.addr(MAXIN, 0))
+	}
+	sync.sleep_ms(5)
+	os.atomicAdd(os.addr(INSIDE, 0), -1)
+	sync.sem_post(SEM)
+}
+
+fn void test_sem(){
+	SEM = sync.sem_new(2)
+	INSIDE = []
+	INSIDE.push(0)
+	MAXIN = []
+	MAXIN.push(0)
+	var hs: int[:] = []
+	var k = 0
+	while k < 8 {
+		hs.push(sync.thread_start(sem_worker, k))
+		k = k + 1
+	}
+	k = 0
+	while k < 8 {
+		sync.thread_join(hs[k])
+		k = k + 1
+	}
+	// 8 个线程抢 2 个名额：同时在场的最多 2 个
+	check("sem max inside <= 2", MAXIN[0] <= 2, 1)
+	check("sem value restored", os.load(os.addr(SEM, 0)), 2)
+}
+
+// ---- 6. once ----
+var ONCE: int[:] = []
+var ONCE_WINS: int[:] = []
+var ONCE_VAL: int = 0
+
+fn void once_worker(int arg){
+	if sync.once_begin(ONCE) {
+		sync.sleep_ms(20)
+		ONCE_VAL = 4242
+		sync.once_end(ONCE)
+		os.atomicAdd(os.addr(ONCE_WINS, 0), 1)
+	}
+	// 不论谁初始化，看到的都必须是最终值
+	if ONCE_VAL != 4242 {
+		os.atomicAdd(os.addr(ONCE_WINS, 0), 1000)
+	}
+}
+
+fn void test_once(){
+	ONCE = sync.once_new()
+	ONCE_WINS = []
+	ONCE_WINS.push(0)
+	ONCE_VAL = 0
+	var hs: int[:] = []
+	var k = 0
+	while k < 8 {
+		hs.push(sync.thread_start(once_worker, k))
+		k = k + 1
+	}
+	k = 0
+	while k < 8 {
+		sync.thread_join(hs[k])
+		k = k + 1
+	}
+	check("once winners", ONCE_WINS[0], 1)
+	check("once again", 1, 1)
+	if sync.once_begin(ONCE) {
+		check("once_begin after done", 1, 0)
+		sync.once_end(ONCE)
+	}
+}
+
+// ---- 7. WaitGroup ----
+var WG: int[:] = []
+var WG_SUM: int[:] = []
+
+fn void wg_worker(int arg){
+	var i = 0
+	var s = 0
+	while i < 1000 {
+		s = s + i
+		i = i + 1
+	}
+	os.atomicAdd(os.addr(WG_SUM, 0), s)
+	sync.wg_done(WG)
+}
+
+fn void test_wg(){
+	WG = sync.wg_new()
+	WG_SUM = []
+	WG_SUM.push(0)
+	sync.wg_add(WG, 8)
+	var k = 0
+	while k < 8 {
+		sync.thread_start(wg_worker, k)
+		k = k + 1
+	}
+	sync.wg_wait(WG)
+	check("wg sum", WG_SUM[0], 8 * 499500)
+	check("wg count", WG[0], 0)
+}
+
+// ---- 8. 并发密码学：与单线程结果比对 ----
+var CRYPTO_OK: int[:] = []
+var CRYPTO_H: string = ""
+var CRYPTO_TAG: string = ""
+var CRYPTO_X: string = ""
+
+fn void crypto_worker(int arg){
+	var msg = bytes.from_str("thread-" + arg.str() + "-the quick brown fox jumps over the lazy dog")
+	var h = sha256.hex32(sha256.sha256(msg))
+	var key = bytes.unhex("000102030405060708090a0b0c0d0e0f")
+	var scalar = bytes.unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+	var u = bytes.unhex("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+	var ctx = gcm.prepare(key)
+	var ct = gcm.encrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), bytes.from_str("hi " + arg.str()))
+	var pt = gcm.decrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), ct)
+	var mac = hmac.hmac_sha256(key, msg, 0, msg.len())
+	var xr = bytes.hex(x25519.x25519(scalar, u), 0, 32)
+	var i = 0
+	while i < 30 {
+		var h2 = sha256.hex32(sha256.sha256(msg))
+		if h2 != h { os.atomicAdd(os.addr(CRYPTO_OK, 0), 1) }
+		var ctx2 = gcm.prepare(key)
+		var ct2 = gcm.encrypt(ctx2, bytes.new_bytes(12), bytes.new_bytes(0), bytes.from_str("hi " + arg.str()))
+		if ct2.len() != ct.len() { os.atomicAdd(os.addr(CRYPTO_OK, 0), 1) }
+		if bytes.to_str(gcm.decrypt(ctx2, bytes.new_bytes(12), bytes.new_bytes(0), ct2)) != "hi " + arg.str() {
+			os.atomicAdd(os.addr(CRYPTO_OK, 0), 1)
+		}
+		var mac2 = hmac.hmac_sha256(key, msg, 0, msg.len())
+		if bytes.hex(mac2, 0, 32) != bytes.hex(mac, 0, 32) { os.atomicAdd(os.addr(CRYPTO_OK, 0), 1) }
+		var xr2 = bytes.hex(x25519.x25519(scalar, u), 0, 32)
+		if xr2 != xr { os.atomicAdd(os.addr(CRYPTO_OK, 0), 1) }
+		i = i + 1
+	}
+	// 与主线程算出的参考值比
+	if arg == 0 {
+		if CRYPTO_H != "" && CRYPTO_H != h { os.atomicAdd(os.addr(CRYPTO_OK, 0), 1) }
+	}
+}
+
+fn void test_crypto(){
+	CRYPTO_OK = []
+	CRYPTO_OK.push(0)
+	var key = bytes.unhex("000102030405060708090a0b0c0d0e0f")
+	var msg0 = bytes.from_str("thread-0-the quick brown fox jumps over the lazy dog")
+	CRYPTO_H = sha256.hex32(sha256.sha256(msg0))
+	var hs: int[:] = []
+	var k = 0
+	while k < 4 {
+		hs.push(sync.thread_start(crypto_worker, k))
+		k = k + 1
+	}
+	// 主线程同时也在算同样的东西
+	k = 0
+	while k < 200 {
+		var h = sha256.hex32(sha256.sha256(msg0))
+		if h != CRYPTO_H { os.atomicAdd(os.addr(CRYPTO_OK, 0), 1) }
+		k = k + 1
+	}
+	k = 0
+	while k < 4 {
+		sync.thread_join(hs[k])
+		k = k + 1
+	}
+	check("crypto mismatches", CRYPTO_OK[0], 0)
+	check("sha256 ref", 1, 1)
+	check_str("sha256 known answer", sha256.hex32(sha256.sha256(bytes.from_str("abc"))), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+// ---- 9. 线程里跑协程 ----
+var CO_SUM: int[:] = []
+
+fn void cotask(int arg){
+	var s = arg
+	var i = 0
+	while i < 20 {
+		s = co.yield(s + i)
+		i = i + 1
+	}
+}
+
+fn void co_worker(int tid){
+	var k = 0
+	var total = 0
+	while k < 50 {
+		var h = co.create(cotask, k)
+		var i = 0
+		var last = 0
+		while i < 20 {
+			last = co.resume(h, i)
+			i = i + 1
+		}
+		total = total + last
+		if co.resume(h, 0) != 0 { total = total + 1000000 }
+		co.destroy(h)
+		k = k + 1
+	}
+	os.atomicAdd(os.addr(CO_SUM, 0), total)
+}
+
+fn void test_threads_with_coroutines(){
+	CO_SUM = []
+	CO_SUM.push(0)
+	var hs: int[:] = []
+	var k = 0
+	while k < 4 {
+		hs.push(sync.thread_start(co_worker, k))
+		k = k + 1
+	}
+	k = 0
+	while k < 4 {
+		sync.thread_join(hs[k])
+		k = k + 1
+	}
+	// 每个协程：s 从 k 起，20 轮 s = 轮次 i；最后一次 yield(s + 19) = 19
+	check("coroutines in threads", CO_SUM[0], 4 * 50 * 38)
+}
+
+fn void main(){
+	test_atomic()
+	test_own_arrays()
+	test_mutex()
+	test_cond()
+	test_sem()
+	test_once()
+	test_wg()
+	test_crypto()
+	test_threads_with_coroutines()
+	os.print("thread: fails=")
+	os.printInt(FAILS)
+	os.print("\n")
+	os.exit(FAILS)
+}

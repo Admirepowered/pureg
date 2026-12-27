@@ -19,13 +19,21 @@ import bytes
 
 // ---- 公共 DNS 服务器 ----
 var DNS_SERVERS: int[:] = []
-var DNS_READY: bool = false
+var DNS_READY: int[:] = [0]
 
 fn void dns_init(){
-	if DNS_READY { return }
-	DNS_READY = true
+	var st = os.addr(DNS_READY, 0)
+	if os.load(st) == 2 { return }
+	if !os.atomicCas(st, 0, 1) {
+		while os.load(st) != 2 {
+			os.futexWait(st, 1)
+		}
+		return
+	}
 	DNS_SERVERS.push(bytes.parse_ip("1.1.1.1"))
 	DNS_SERVERS.push(bytes.parse_ip("8.8.8.8"))
+	os.store(st, 2)
+	os.futexWake(st, -1)
 }
 
 // ---- QNAME 编码 ----

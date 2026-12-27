@@ -13,11 +13,18 @@
 import bytes
 
 var P256_P: int[:] = []
-var P256_P_READY: bool = false
+// 惰性初始化状态：0 未初始化 / 1 正在初始化 / 2 完成（原子 CAS 抢占，见 aes.init_tables）
+var P256_P_READY: int[:] = [0]
 
 fn void build_p(){
-	if P256_P_READY { return }
-	P256_P_READY = true
+	var st = os.addr(P256_P_READY, 0)
+	if os.load(st) == 2 { return }
+	if !os.atomicCas(st, 0, 1) {
+		while os.load(st) != 2 {
+			os.futexWait(st, 1)
+		}
+		return
+	}
 	// p = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
 	// 小端 32 字节：
 	//   [0..11]  = 0xFF (12 字节)
@@ -35,6 +42,8 @@ fn void build_p(){
 	P256_P.push(0x00)
 	i = 0
 	while i < 4 { P256_P.push(0xFF)  i = i + 1 }
+	os.store(st, 2)
+	os.futexWake(st, -1)
 }
 
 fn void make32(int[:] a){
@@ -271,13 +280,23 @@ fn void f_pow(int[:] a, int[:] e_le, int[:] out){
 }
 
 var P256_INV_EXP: int[:] = []
+var P256_INV_READY: int[:] = [0]
 
 fn void build_inv_exp(){
-	if P256_INV_EXP.len() == 32 { return }
+	var st = os.addr(P256_INV_READY, 0)
+	if os.load(st) == 2 { return }
+	if !os.atomicCas(st, 0, 1) {
+		while os.load(st) != 2 {
+			os.futexWait(st, 1)
+		}
+		return
+	}
 	build_p()
 	var i = 0
 	while i < 32 { P256_INV_EXP.push(P256_P[i])  i = i + 1 }
 	P256_INV_EXP[0] = 0xFD
+	os.store(st, 2)
+	os.futexWake(st, -1)
 }
 
 public fn void f_inv(int[:] a, int[:] out){
@@ -290,6 +309,7 @@ public fn void f_inv(int[:] a, int[:] out){
 // ===================================================================
 var P256_GX: int[:] = []
 var P256_GY: int[:] = []
+var P256_BASE_READY: int[:] = [0]
 
 fn void push_le32(int[:] dst, int w){
 	dst.push(w & 0xFF)
@@ -299,7 +319,14 @@ fn void push_le32(int[:] dst, int w){
 }
 
 fn void build_base(){
-	if P256_GX.len() == 32 { return }
+	var st = os.addr(P256_BASE_READY, 0)
+	if os.load(st) == 2 { return }
+	if !os.atomicCas(st, 0, 1) {
+		while os.load(st) != 2 {
+			os.futexWait(st, 1)
+		}
+		return
+	}
 	// 基点 G 的 x, y（小端 32 字节）
 	push_le32(P256_GX, 0xD898C296)
 	push_le32(P256_GX, 0xF4A13945)
@@ -318,6 +345,8 @@ fn void build_base(){
 	push_le32(P256_GY, 0x8EE7EB4A)
 	push_le32(P256_GY, 0xFE1A7F9B)
 	push_le32(P256_GY, 0x4FE342E2)
+	os.store(st, 2)
+	os.futexWake(st, -1)
 }
 
 fn void jdouble(int[:] X, int[:] Y, int[:] Z, int[:] oX, int[:] oY, int[:] oZ){

@@ -4,7 +4,7 @@
 引导源码反复自举到 fixpoint，不经过任何 C 引导链；原生后端直接生成
 Windows PE32/PE32+、Linux ELF64 和裸机 ELF64，不依赖 gcc/ld 生成目标程序。
 
-网络与密码学库（SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256、DNS、TLS 1.2/1.3）现已同时支持 Windows x86、Windows x64 与 Linux ELF64；编译器在构建时会内置 `main.pg` 与 `src/` 下全部源码，独立二进制编译引用网络/标准库模块时无需传 `-I src`，也无需在源码中显式 `import`。
+网络与密码学库（SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256、DNS、TLS 1.2/1.3）与并发库（有栈协程 `co`、系统线程与同步原语 `sync`、通道 `chan`、Go 风格工作窃取调度器 `sched`）现已同时支持 Windows x86、Windows x64 与 Linux ELF64；编译器在构建时会内置 `main.pg` 与 `src/` 下全部源码，独立二进制编译引用网络/并发/标准库模块时无需传 `-I src`，也无需在源码中显式 `import`。
 
 ## 目标与目录
 
@@ -13,9 +13,10 @@ Windows PE32/PE32+、Linux ELF64 和裸机 ELF64，不依赖 gcc/ld 生成目标
 - `src/plat/linux/emit_linux.pg`：Linux / 裸机（none）原生后端
 - `src/arch/pasm.pg`：文本汇编器（`.pgs` 汇编源）
 - `src/arch/`：x86/x64 编码、PE/ELF 打包
-- `src/plat/win/`、`src/plat/linux/`、`src/plat/none/`：无 libc 运行时与网络原语
-- `src/net/`：bytes、SHA-256/384/512、HMAC/TLS PRF、AES-128-GCM
-- `tests/`：语言、后端、网络和密码学自检
+- `src/plat/win/`、`src/plat/linux/`、`src/plat/none/`：无 libc 运行时、网络原语与线程/协程运行时片段
+- `src/net/`：bytes、SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256、DNS、TLS 1.2/1.3
+- `src/conc/`：有栈协程（`co`）、系统线程与同步原语（`sync`）、Channel（`chan`）、Go 风格协作式调度器（`sched`）
+- `tests/`：语言、后端、网络、密码学与并发自检（含 `co` / `thread` / `sched`）
 - `src/plat/none/boot-none.pgs`：裸机引导的 `.pgs` 汇编源
 
 ## 编译链
@@ -68,7 +69,13 @@ os.readFile / writeFile / exists / run / argc / arg / exit
 os.sb / recvByte / getHostByName / connectIP / sendBytes / poll
 os.socket / connect / send / recv / recvbuf / close / rand / time
 os.socketU / sendto
+os.addr / handleOf / arrayAt / load / store
+os.atomicAdd / atomicXchg / atomicCas / futexWait / futexWaitMs / futexWake
+os.tcb / threadId / sleepMs / nowMs / cpuCount / threadStart / threadJoin
+os.callFn / coInit / coSwitch / coFree
 ```
+
+函数名或 `mod.fn` 可直接作为表达式求值为 `int` 函数地址，配合 `co.create`、`sync.thread_start`、`sched.go` 使用。
 
 `sb.at(i)`、`sb.set(i, byte)` 可读写单个字节。`src/net/bytes.pg` 的多字节编码使用大端序。
 
@@ -102,5 +109,6 @@ CI（`release/ci-linux.sh` / `release/ci-windows.ps1`）与
 - ✅ `.pgs` 文本汇编器（`arch/pasm.pg`）与内联汇编 `asm { ... }`
 - ✅ 构建时内置编译器及 `src/` 全部源码，内置网络与标准库模块无需 `-I src` 或显式 `import`
 - ✅ Windows x86 / x64 与 Linux 全端网络原语、SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256、TLS 1.2 / TLS 1.3 HTTPS
-- 🚧 证书链 / X.509 签名校验仍在实现
+- ✅ Windows x86 / x64 与 Linux 全端有栈协程（`co`）、1:1 系统线程与同步原语（`sync`）、Channel（`chan`）及 Go 风格工作窃取调度器（`sched`）
+- 🚧 证书链 / X.509 签名校验、网络 I/O 接入调度器（poll 集成）仍在规划
 - 🚧 float 仍按整数路径处理

@@ -1,0 +1,525 @@
+// ===================================================================
+// sched —— go 风格调度器（协作式）
+//
+//   N 个工作线程（1:1，默认 os.cpuCount() 个），每个 worker 一条环形任务队列 + 一把锁，
+//   空闲时先看全局队列，再去别的 worker 那里偷一半。任务 = 协程（见 conc.co）。
+//   sched.go(fn, arg) 把任务丢进队列；主线程返回即结束进程（同 Go），
+//   要等任务做完就调 sched.wait_all()。
+//
+// 只在 sched.yield / sched.sleep_ms / chan 收发 / wait_all 这些点切换，
+// 没有抢占：任务里死循环不让出，同 worker 的其它任务就饿着。
+// 阻塞线程的东西（sync.mutex / cond / sem、阻塞 socket、os.sleepMs）会把 worker 卡住，
+// 任务里请用 chan / sched.sleep_ms。
+//
+// 任务块 t: int[:] = [协程控制块句柄][状态][等待块句柄]
+//   等待块（布局见 chan）在任务挂起前由任务自己放进来；worker 在 co.resume 返回、
+//   确认任务真的已经切走之后，才把它标成「已阻塞」。唤醒方只对标成「已阻塞」的
+//   等待块重新排队任务 —— 保证任务不会在自己还没让出时就被别的 worker 恢复。
+//   T_READY    可运行且已在队列里（由 goready 放进去的）
+//   T_RUNNING  正在某个 worker 上跑
+//   T_WAITING  挂起（等 channel），不在任何队列里
+//   T_SLEEPING 定时睡眠中，在定时器表里
+//   T_DEAD     已结束
+//   T_YIELD    sched.yield：任务自己要让出，还没排队
+// 约定：任务自己改状态再 co.yield；worker 在 co.resume 返回后按状态处理：
+//   YIELD -> 置 READY 并放回队列，其它状态都不碰（READY 已经有人排了，其余有人接管）。
+//
+// TCB 用到的槽：+56 worker 序号（-1 = 非 worker），+208 当前任务句柄，+16 当前协程（co 用）。
+// ===================================================================
+import conc.co
+import conc.sync
+import conc.chan
+
+var T_READY: int = 0
+var T_RUNNING: int = 1
+var T_WAITING: int = 2
+var T_DEAD: int = 3
+var T_SLEEPING: int = 4
+var T_YIELD: int = 5          // 任务自己要求重新排队（还没排）；worker 把它变成 READY 并入队
+
+var TCO: int = 0
+var TSTATE: int = 1
+var TWAIT: int = 2
+var TSIZE: int = 3
+
+var TCB_CUR: int = 16
+var TCB_WORKER: int = 56
+var TCB_TASK: int = 208
+
+var MAX_WORKERS: int = 64
+var RING_CAP: int = 1024
+var IDLE_MS: int = 50          // 有定时器时的最长空闲等待（定时器最大延迟）
+var LONG_MS: int = 3600000     // 没有定时器时的空闲等待
+
+var WANT_WORKERS: int = 0      // set_workers 设的数；0 = os.cpuCount()
+var STARTED: int[:] = [0]      // 0 未启动 / 1 正在启动 / 2 已启动
+var NW: int = 0
+var W_RING: int[:] = []        // 各 worker 的环形队列（句柄）
+var W_HEAD: int[:] = []
+var W_TAIL: int[:] = []
+var W_LEN: int[:] = []
+var W_LOCK: int[:] = []        // 各 worker 队列的互斥状态
+var W_WAKE: int[:] = []        // 0 = 空闲（或正要睡）/ 1 = 醒着；futex 字
+var W_HINT: int[:] = [0]
+var GQ: int[:] = []            // 全局队列（非 worker 线程投递 + 本地环满时的溢出）
+var GQ_LOCK: int[:] = [0]
+var LIVE: int[:] = [0]         // 存活任务数：go +1，结束 -1；wait_all 等它归零
+var TM_W: int[:] = []          // 定时器表：等待块句柄（与 chan 的等待块同布局）
+var TM_DEAD: int[:] = []       // 绝对截止时间（ms）
+var TM_LOCK: int[:] = [0]
+var TM_CNT: int[:] = [0]       // 定时器计数（原子读写，避免无锁读 TM_DEAD.len()）
+
+fn void die(string msg){
+	os.print(msg)
+	os.print("\n")
+	os.exit(1)
+}
+
+fn int cur_task(){
+	return os.load(os.tcb() + TCB_TASK)
+}
+
+fn int cur_worker(){
+	return os.load(os.tcb() + TCB_WORKER)
+}
+
+// ---------------- 队列 ----------------
+
+fn void gq_push(int t){
+	var p = os.addr(GQ_LOCK, 0)
+	sync.lock_at(p)
+	GQ.push(t)
+	sync.unlock_at(p)
+}
+
+fn int gq_pop(){
+	var p = os.addr(GQ_LOCK, 0)
+	var t = 0
+	sync.lock_at(p)
+	var n = GQ.len()
+	if n > 0 {
+		t = GQ[n - 1]
+		GQ.truncate(n - 1)
+	}
+	sync.unlock_at(p)
+	return t
+}
+
+// 环形队列；满了就溢出到全局队列
+fn void ring_push(int w, int t){
+	var p = os.addr(W_LOCK, w)
+	var ok = 0
+	sync.lock_at(p)
+	if W_LEN[w] < RING_CAP {
+		var ring = os.arrayAt(W_RING[w])
+		ring[W_TAIL[w]] = t
+		W_TAIL[w] = (W_TAIL[w] + 1) % RING_CAP
+		W_LEN[w] = W_LEN[w] + 1
+		ok = 1
+	}
+	sync.unlock_at(p)
+	if ok == 0 {
+		gq_push(t)
+	}
+}
+
+fn int ring_pop(int w){
+	var p = os.addr(W_LOCK, w)
+	var t = 0
+	sync.lock_at(p)
+	if W_LEN[w] > 0 {
+		var ring = os.arrayAt(W_RING[w])
+		t = ring[W_HEAD[w]]
+		W_HEAD[w] = (W_HEAD[w] + 1) % RING_CAP
+		W_LEN[w] = W_LEN[w] - 1
+	}
+	sync.unlock_at(p)
+	return t
+}
+
+// 从别的 worker 那里偷一半（先摘出来再放进自己的环，避免同时持两把队列锁）
+fn int steal(int me){
+	if NW < 2 {
+		return 0
+	}
+	var k = 1
+	while k < NW {
+		var v = (me + k) % NW
+		var p = os.addr(W_LOCK, v)
+		var got: int[:] = []
+		sync.lock_at(p)
+		var n = W_LEN[v]
+		if n > 0 {
+			var ring = os.arrayAt(W_RING[v])
+			var m = (n + 1) / 2
+			var i = 0
+			while i < m {
+				got.push(ring[W_HEAD[v]])
+				W_HEAD[v] = (W_HEAD[v] + 1) % RING_CAP
+				i = i + 1
+			}
+			W_LEN[v] = W_LEN[v] - m
+		}
+		sync.unlock_at(p)
+		if got.len() > 0 {
+			var i2 = 1
+			while i2 < got.len() {
+				ring_push(me, got[i2])
+				i2 = i2 + 1
+			}
+			return got[0]
+		}
+		k = k + 1
+	}
+	return 0
+}
+
+fn int get_work(int w){
+	var t = ring_pop(w)
+	if t != 0 { return t }
+	t = gq_pop()
+	if t != 0 { return t }
+	return steal(w)
+}
+
+// 叫醒一个空闲的 worker（都醒着就叫一个顺路的）
+fn void wake_worker(){
+	var i = 0
+	while i < NW {
+		var w = (W_HINT[0] + i) % NW
+		var p = os.addr(W_WAKE, w)
+		if os.load(p) == 0 {
+			os.store(p, 1)
+			os.futexWake(p, 1)
+			W_HINT[0] = (w + 1) % NW
+			return
+		}
+		i = i + 1
+	}
+	os.futexWake(os.addr(W_WAKE, W_HINT[0]), 1)
+}
+
+// 把任务放进队列：worker 上放进本地环（让出时用），其它线程放全局队列
+fn void enqueue(int t){
+	if cur_worker() >= 0 {
+		ring_push(cur_worker(), t)
+	} else {
+		gq_push(t)
+	}
+}
+
+// goready：让一个挂起 / 睡着的任务重新可运行（调用方已把状态置为 READY）
+fn void ready(int t){
+	enqueue(t)
+	wake_worker()
+}
+
+// gopark：设状态并切回 worker。worker 看到 READY 才会重新排队，所以非 READY 状态
+// 的任务必须已经有人在等（chan 等待块 / 定时器）。
+fn void park(int state){
+	var t = os.arrayAt(cur_task())
+	t[1] = state
+	co.yield(0)
+}
+
+// ---------------- 给 chan 用的钩子（通过 os.callFn 调用）----------------
+// 等待块布局见 chan：[kind][value][state][fn][task][result]
+
+fn void chan_park(int[:] w){
+	var t = cur_task()
+	if t == 0 {
+		die("sched: 只有任务才能走 chan_park")
+	}
+	w[4] = t
+	var tb = os.arrayAt(t)
+	tb[1] = T_WAITING
+	tb[2] = os.handleOf(w)
+	co.yield(0)
+}
+
+fn void chan_wake(int[:] w){
+	var p = os.addr(w, 2)
+	if os.atomicXchg(p, 1) != 2 {
+		return
+	}
+	var t = w[4]
+	if t == 0 {
+		return
+	}
+	var tb = os.arrayAt(t)
+	tb[1] = T_READY
+	ready(t)
+}
+
+// ---------------- 定时器 ----------------
+
+fn void timer_add(int[:] w, int deadline){
+	var p = os.addr(TM_LOCK, 0)
+	sync.lock_at(p)
+	TM_W.push(os.handleOf(w))
+	TM_DEAD.push(deadline)
+	os.store(os.addr(TM_CNT, 0), TM_DEAD.len())
+	sync.unlock_at(p)
+}
+
+// 最早的截止时间；没有定时器返回 0
+fn int timer_next(){
+	var p = os.addr(TM_LOCK, 0)
+	var d = 0
+	sync.lock_at(p)
+	var i = 0
+	while i < TM_DEAD.len() {
+		if d == 0 || TM_DEAD[i] < d {
+			d = TM_DEAD[i]
+		}
+		i = i + 1
+	}
+	sync.unlock_at(p)
+	return d
+}
+
+// 把到期的定时器摘出来唤醒
+fn void timer_fire(int now){
+	var p = os.addr(TM_LOCK, 0)
+	var due: int[:] = []
+	sync.lock_at(p)
+	var i = 0
+	var n = TM_DEAD.len()
+	while i < n {
+		if TM_DEAD[i] <= now {
+			due.push(TM_W[i])
+			TM_W[i] = TM_W[n - 1]
+			TM_DEAD[i] = TM_DEAD[n - 1]
+			n = n - 1
+		} else {
+			i = i + 1
+		}
+	}
+	if n != TM_DEAD.len() {
+		TM_W.truncate(n)
+		TM_DEAD.truncate(n)
+		os.store(os.addr(TM_CNT, 0), n)
+	}
+	sync.unlock_at(p)
+	var k = 0
+	while k < due.len() {
+		chan_wake(os.arrayAt(due[k]))
+		k = k + 1
+	}
+}
+
+// ---------------- worker ----------------
+
+fn void task_done(int t){
+	var tb = os.arrayAt(t)
+	co.destroy(os.arrayAt(tb[0]))
+	tb[1] = T_DEAD
+	var p = os.addr(LIVE, 0)
+	if os.atomicAdd(p, -1) == 1 {
+		os.futexWake(p, -1)
+	}
+}
+
+fn void run_task(int t){
+	var tb = os.arrayAt(t)
+	var cb = os.arrayAt(tb[0])
+	os.store(os.tcb() + TCB_TASK, t)
+	tb[1] = T_RUNNING
+	co.resume(cb, 0)
+	if co.status(cb) == co.CO_DEAD {
+		task_done(t)
+	} else {
+		var st = tb[1]
+		if st == T_YIELD {
+			tb[1] = T_READY
+			enqueue(t)
+		} else if st == T_WAITING || st == T_SLEEPING {
+			// 任务已经真正切走：现在才把等待块标成「已阻塞」。如果唤醒已经先到了
+			// （原值是 1），由我们负责把任务重新排队。
+			var w = os.arrayAt(tb[2])
+			tb[2] = 0
+			if os.atomicXchg(os.addr(w, 2), 2) == 1 {
+				tb[1] = T_READY
+				enqueue(t)
+			}
+		}
+		// READY：已经被唤醒方排进队列。不动。
+	}
+	os.store(os.tcb() + TCB_TASK, 0)
+}
+
+fn void worker_main(int wid){
+	os.store(os.tcb() + TCB_WORKER, wid)
+	os.store(os.tcb() + TCB_TASK, 0)
+	os.store(os.addr(W_WAKE, wid), 1)
+	while true {
+		if os.load(os.addr(TM_CNT, 0)) > 0 {
+			timer_fire(os.nowMs())
+		}
+		var t = get_work(wid)
+		if t != 0 {
+			run_task(t)
+			continue
+		}
+		// 空闲：再看一眼到期定时器和新活
+		if os.load(os.addr(TM_CNT, 0)) > 0 {
+			timer_fire(os.nowMs())
+		}
+		t = get_work(wid)
+		if t != 0 {
+			run_task(t)
+			continue
+		}
+		var ms = LONG_MS
+		if os.load(os.addr(TM_CNT, 0)) > 0 {
+			var d = timer_next()
+			if d != 0 {
+				ms = d - os.nowMs()
+				if ms < 0 { ms = 0 }
+				if ms > IDLE_MS { ms = IDLE_MS }
+			}
+		}
+		var p = os.addr(W_WAKE, wid)
+		os.store(p, 0)
+		// 双重检查：置 0 之后进来的任务，投递方会看到 0 并把我们叫醒（或已经置 1）
+		t = get_work(wid)
+		if t != 0 {
+			os.store(p, 1)
+			run_task(t)
+			continue
+		}
+		os.futexWaitMs(p, 0, ms)
+		os.store(p, 1)
+	}
+}
+
+fn void ensure_started(){
+	var p = os.addr(STARTED, 0)
+	if os.load(p) == 2 {
+		return
+	}
+	if !os.atomicCas(p, 0, 1) {
+		// 别的线程正在启动：等它
+		while os.load(p) != 2 {
+			os.futexWait(p, 1)
+		}
+		return
+	}
+	var n = WANT_WORKERS
+	if n <= 0 {
+		n = os.cpuCount()
+	}
+	if n < 1 { n = 1 }
+	if n > MAX_WORKERS { n = MAX_WORKERS }
+	var i = 0
+	while i < n {
+		var ring: int[:] = []
+		var k = 0
+		while k < RING_CAP {
+			ring.push(0)
+			k = k + 1
+		}
+		W_RING.push(os.handleOf(ring))
+		W_HEAD.push(0)
+		W_TAIL.push(0)
+		W_LEN.push(0)
+		W_LOCK.push(0)
+		W_WAKE.push(1)
+		i = i + 1
+	}
+	NW = n
+	chan.set_hooks(chan_park, chan_wake)
+	i = 0
+	while i < n {
+		var h = os.threadStart(worker_main, i)
+		if h == 0 {
+			die("sched: 工作线程启动失败")
+		}
+		i = i + 1
+	}
+	os.store(p, 2)
+	os.futexWake(p, -1)
+}
+
+// ---------------- 公开 API ----------------
+
+// sched.set_workers(n)：启动前设置 worker 数（0 = cpuCount）。已启动后调用无效，返回 0。
+public fn int set_workers(int n){
+	if os.load(os.addr(STARTED, 0)) != 0 {
+		return 0
+	}
+	WANT_WORKERS = n
+	return 1
+}
+
+// sched.go(fn, arg) -> 任务句柄；fn 必须是 fn void f(int arg)
+public fn int[:] go(int f, int arg){
+	ensure_started()
+	var cb = co.create(f, arg)
+	var t: int[:] = []
+	t.push(os.handleOf(cb))
+	t.push(T_READY)
+	t.push(0)
+	os.atomicAdd(os.addr(LIVE, 0), 1)
+	if cur_worker() >= 0 {
+		ring_push(cur_worker(), os.handleOf(t))
+	} else {
+		gq_push(os.handleOf(t))
+	}
+	wake_worker()
+	return t
+}
+
+// sched.yield()：让出，排到当前 worker 队列尾
+public fn void yield(){
+	if cur_task() == 0 {
+		die("sched.yield: 不在任务里")
+	}
+	park(T_YIELD)
+}
+
+// sched.sleep_ms(ms)：当前任务睡 ms 毫秒（不占 worker）
+public fn void sleep_ms(int ms){
+	var t = cur_task()
+	if t == 0 {
+		die("sched.sleep_ms: 不在任务里")
+	}
+	var w: int[:] = []
+	var i = 0
+	while i < chan.W_SIZE {
+		w.push(0)
+		i = i + 1
+	}
+	w[0] = 1
+	w[4] = t
+	var tb = os.arrayAt(t)
+	tb[1] = T_SLEEPING
+	tb[2] = os.handleOf(w)
+	timer_add(w, os.nowMs() + ms)
+	co.yield(0)
+}
+
+// sched.wait_all()：阻塞（线程级）直到所有任务结束。在任务里调用是错误。
+public fn void wait_all(){
+	if cur_task() != 0 {
+		die("sched.wait_all: 不能在任务里调用")
+	}
+	var p = os.addr(LIVE, 0)
+	while true {
+		var v = os.load(p)
+		if v <= 0 {
+			return
+		}
+		os.futexWait(p, v)
+	}
+}
+
+// sched.workers() -> worker 数（未启动时为 0）
+public fn int workers(){
+	return NW
+}
+
+// sched.live() -> 存活任务数
+public fn int live(){
+	return LIVE[0]
+}

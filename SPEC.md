@@ -49,7 +49,13 @@ readFile / writeFile / exists / run / argc / arg / exit / now / time / rand
 sb / socket / connect / send / recv / recvbuf / close
 recvByte / getHostByName / connectIP / sendBytes / poll
 socketU / sendto
+addr / handleOf / arrayAt / load / store
+atomicAdd / atomicXchg / atomicCas / futexWait / futexWaitMs / futexWake
+tcb / threadId / sleepMs / nowMs / cpuCount / threadStart / threadJoin
+callFn / coInit / coSwitch / coFree
 ```
+
+裸机目标（`--target=none`）不提供线程与协程，并发内建统一返回 0。
 
 `os.print` 在 C 运行时带换行；原生后端保留历史上的不换行行为。`os.write` 不换行。
 
@@ -73,6 +79,8 @@ return expr
 表达式优先级从低到高：`||`、`&&`、比较、`+ -`、`* / %`、位运算与移位、一元运算、调用/字段/下标。
 `>>` 是算术右移，`>>>` 是逻辑右移。数组下标为 `a[i]`。
 
+函数地址表达式：裸函数名 `f` 或跨模块函数 `mod.f` 作为值使用时求值为 `int`（函数代码地址，只读，不可赋值），可用于 `co.create`、`sync.thread_start`、`sched.go` 与 `os.callFn`。
+
 内联汇编语句：
 
 ```
@@ -91,23 +99,26 @@ asm {
 
 ---
 
-## 5. 编译器项目结构与密码学库
+## 5. 编译器项目结构、密码学库与并发库
 
 ```text
 src/core/pgc.pg       PureG 前端（词法/语法/类型检查）
 src/core/emit.pg      Windows 原生后端
-src/plat/linux/       Linux / 裸机（none）原生后端与运行时
+src/plat/win/         Windows 无 libc 运行时、网络与并发原语（rt.pg / rt_conc.pg）
+src/plat/linux/       Linux / 裸机（none）原生后端与运行时（emit_linux.pg / lrt.pg / lrt_conc.pg）
 src/plat/none/        裸机引导源（boot-none.pgs）与内嵌模块
 src/arch/             指令、PE、ELF 编码器、文本汇编器 pasm（.pgs，也用于 asm{} 内联汇编）
-src/net/              bytes、SHA-256/384/512、HMAC-SHA256/TLS PRF、AES-128-GCM
+src/net/              bytes、SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256、DNS、TLS 1.2/1.3
+src/conc/             有栈协程（co）、系统线程与同步原语（sync）、通道（chan）、协作式调度器（sched）
 ```
 
 `src/net/bytes.pg` 提供字节数组、大小端读写、切片、拼接、比较和 hex 工具。
 SHA-2 遵循 FIPS 180-4；HMAC 遵循 FIPS 198-1；TLS PRF 使用 RFC 5246 的 P_SHA256；
-AES-128 遵循 FIPS 197；GCM 遵循 NIST SP 800-38D；X25519 / P-256 与 TLS 1.3 / TLS 1.2 支持 x86、x64 与 Linux ELF64 目标。编译器构建时会内嵌 `src/` 全部源码，用户程序可直接调用内置模块而无需 `-I src` 或显式 `import`。
+AES-128 遵循 FIPS 197；GCM 遵循 NIST SP 800-38D；X25519 / P-256 与 TLS 1.3 / TLS 1.2 支持 x86、x64 与 Linux ELF64 目标。
+`src/conc/` 提供 `co`（`create`/`resume`/`yield`/`status`/`destroy`）、`sync`（`thread_start`/`thread_join`/`mutex_*`/`cond_*`/`sem_*`/`once_*`/`wg_*`）、`chan`（`make`/`send`/`recv`/`try_send`/`try_recv`/`close`）与 `sched`（`go`/`yield`/`sleep_ms`/`wait_all`/`set_workers`），三端一致且协作式调度。编译器构建时会内嵌 `src/` 全部源码，用户程序可直接调用内置模块而无需 `-I src` 或显式 `import`。
 
 ---
 
 ## 6. 自举验收
 
-引导编译器来自上一版 Release 的二进制（不再有 C 引导链）；x86、x64、Linux 三端分别自举到 fixpoint（连续两代哈希相同）。网络冒烟与密码学向量测试见 `tests/netprim.pg`、`tests/net_hash.pg`、`tests/net_aes.pg`。
+引导编译器来自上一版 Release 的二进制（不再有 C 引导链）；x86、x64、Linux 三端分别自举到 fixpoint（连续两代哈希相同）。网络冒烟、密码学向量与并发测试见 `tests/netprim.pg`、`tests/net_hash.pg`、`tests/net_aes.pg`、`tests/co.pg`、`tests/thread.pg`、`tests/sched.pg`。

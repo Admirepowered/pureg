@@ -16,6 +16,7 @@
 import arch.asm
 import arch.pe
 import plat.win.rt
+import plat.win.rt_conc
 import arch.codegen
 import arch.pasm
 import pgc
@@ -230,6 +231,139 @@ fn void gen_write_str(Ctx c, FnTable ft, pgc.Node arg){
 	asm.mov_ri(a, asm.RAX, 0)
 }
 
+// 并发内建的实参装载（片段入口约定：rax = arg1，rcx = arg2，rdx = arg3）
+fn void gen_conc_args(Ctx c, FnTable ft, pgc.Node e, int n){
+	var a = c.a
+	if n == 1 {
+		gen_expr(c, ft, pgc.kid(e, 1))
+		return
+	}
+	if n == 2 {
+		gen_expr(c, ft, pgc.kid(e, 1))
+		asm.push_r(a, asm.RAX)
+		gen_expr(c, ft, pgc.kid(e, 2))
+		asm.mov_rr(a, asm.RCX, asm.RAX)
+		asm.pop_r(a, asm.RAX)
+		return
+	}
+	gen_expr(c, ft, pgc.kid(e, 1))
+	asm.push_r(a, asm.RAX)
+	gen_expr(c, ft, pgc.kid(e, 2))
+	asm.push_r(a, asm.RAX)
+	gen_expr(c, ft, pgc.kid(e, 3))
+	asm.mov_rr(a, asm.RDX, asm.RAX)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RAX)
+}
+
+// 并发内建（内存 / 原子 / futex / 线程 / 协程）。返回 true 表示已处理。
+// 片段实现见 plat/win/rt_conc.pg；名字必须在 pgc.builtin_os_ret 里登记。
+fn bool gen_conc_call(Ctx c, FnTable ft, pgc.Node e, string m){
+	var a = c.a
+	if m == "handleOf" || m == "arrayAt" {
+		// 句柄与地址本来就是同一个值，只是类型层面的转换
+		gen_expr(c, ft, pgc.kid(e, 1))
+		return true
+	}
+	if m == "addr" {
+		gen_conc_args(c, ft, e, 2)
+		rt_conc.rt_conc_emit_addr(a)
+		return true
+	}
+	if m == "load" {
+		gen_conc_args(c, ft, e, 1)
+		rt_conc.rt_conc_emit_load(a)
+		return true
+	}
+	if m == "store" {
+		gen_conc_args(c, ft, e, 2)
+		rt_conc.rt_conc_emit_store(a)
+		return true
+	}
+	if m == "atomicAdd" {
+		gen_conc_args(c, ft, e, 2)
+		rt_conc.rt_conc_emit_atomic_add(a)
+		return true
+	}
+	if m == "atomicXchg" {
+		gen_conc_args(c, ft, e, 2)
+		rt_conc.rt_conc_emit_atomic_xchg(a)
+		return true
+	}
+	if m == "atomicCas" {
+		gen_conc_args(c, ft, e, 3)
+		rt_conc.rt_conc_emit_atomic_cas(a)
+		return true
+	}
+	if m == "futexWait" {
+		gen_conc_args(c, ft, e, 2)
+		rt_conc.rt_conc_emit_futex_wait(a, c.img, c.rti)
+		return true
+	}
+	if m == "futexWaitMs" {
+		gen_conc_args(c, ft, e, 3)
+		rt_conc.rt_conc_emit_futex_wait_ms(a, c.img, c.rti)
+		return true
+	}
+	if m == "futexWake" {
+		gen_conc_args(c, ft, e, 2)
+		rt_conc.rt_conc_emit_futex_wake(a)
+		return true
+	}
+	if m == "tcb" {
+		rt.rt_emit_tcb(a)
+		return true
+	}
+	if m == "threadId" {
+		rt_conc.rt_conc_emit_thread_id(a)
+		return true
+	}
+	if m == "sleepMs" {
+		gen_conc_args(c, ft, e, 1)
+		rt_conc.rt_conc_emit_sleep(a)
+		return true
+	}
+	if m == "nowMs" {
+		rt_conc.rt_conc_emit_now_ms(a)
+		return true
+	}
+	if m == "cpuCount" {
+		rt_conc.rt_conc_emit_cpu_count(a)
+		return true
+	}
+	if m == "threadStart" {
+		gen_conc_args(c, ft, e, 2)
+		rt_conc.rt_conc_emit_thread_start(a, c.img, c.rti)
+		return true
+	}
+	if m == "threadJoin" {
+		gen_conc_args(c, ft, e, 1)
+		rt_conc.rt_conc_emit_thread_join(a, c.img, c.rti)
+		return true
+	}
+	if m == "callFn" {
+		gen_conc_args(c, ft, e, 2)
+		rt_conc.rt_conc_emit_call_fn(a)
+		return true
+	}
+	if m == "coInit" {
+		gen_conc_args(c, ft, e, 3)
+		rt_conc.rt_conc_emit_co_init(a, c.img, c.rti)
+		return true
+	}
+	if m == "coFree" {
+		gen_conc_args(c, ft, e, 1)
+		rt_conc.rt_conc_emit_co_free(a)
+		return true
+	}
+	if m == "coSwitch" {
+		gen_conc_args(c, ft, e, 2)
+		rt_conc.rt_conc_emit_co_switch(a)
+		return true
+	}
+	return false
+}
+
 fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 	var a = c.a
 	var callee = pgc.kid(e, 0)
@@ -240,6 +374,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 		var base = pgc.kid(callee, 0)
 		if base.kind == pgc.N_IDENT && base.sval == "os" && !codegen.slot_exists(c.cur, "os") {
 			var m = callee.sval
+			if gen_conc_call(c, ft, e, m) { return }
 			if m == "printInt" {
 				gen_expr(c, ft, pgc.kid(e, 1))
 				rt.rt_emit_print_int(a, c.img, c.rti)
@@ -379,9 +514,12 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				return
 			}
 			if m == "recv" {
+				// 接收缓冲是每线程一份（TCB 里懒分配），多线程下互不干扰
 				gen_expr(c, ft, pgc.kid(e, 1))
-				asm.mov_rr(a, asm.RCX, asm.RAX)
-				asm.mov_ri(a, asm.RDX, rt.rt_slot(rt.RT_RECVBUF))
+				asm.push_r(a, asm.RAX)
+				rt.rt_emit_recvbuf(a, c.img, c.rti)
+				asm.mov_rr(a, asm.RDX, asm.RAX)
+				asm.pop_r(a, asm.RCX)
 				asm.mov_ri(a, asm.RSI, rt.RT_RECVBUF_SIZE - 1)
 				rt.rt_emit_recv(a, c.img, c.rti)
 				// n <= 0（出错或对端关闭）：直接返回。
@@ -391,24 +529,26 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				asm.jcc(a, asm.CC_LE, nul_ok, 0)
 				// 补 NUL
 				asm.push_r(a, asm.RAX)
-				asm.mov_ri(a, asm.RCX, rt.rt_slot(rt.RT_RECVBUF))
+				rt.rt_emit_recvbuf(a, c.img, c.rti)
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				asm.pop_r(a, asm.RAX)
 				asm.add_rr(a, asm.RCX, asm.RAX)
 				asm.mov_ri(a, asm.RDX, 0)
 				asm.mov_br(a, asm.RCX, 0, asm.RDX)
-				asm.pop_r(a, asm.RAX)
 				asm.asm_bind(a, nul_ok)
 				return
 			}
 			if m == "recvbuf" {
-				asm.mov_ri(a, asm.RAX, rt.rt_slot(rt.RT_RECVBUF))
+				rt.rt_emit_recvbuf(a, c.img, c.rti)
 				return
 			}
 			// ---- TLS / HTTPS 补充的原语（同时支持 x86 与 x64 目标）----
 			if m == "recvByte" {
 				// recvByte(i) -> 上一次 os.recv 收到的第 i 个字节（0..255）
 				gen_expr(c, ft, pgc.kid(e, 1))
-				asm.mov_rr(a, asm.RCX, asm.RAX)
-				asm.mov_ri(a, asm.RAX, rt.rt_slot(rt.RT_RECVBUF))
+				asm.push_r(a, asm.RAX)
+				rt.rt_emit_recvbuf(a, c.img, c.rti)
+				asm.pop_r(a, asm.RCX)
 				asm.add_rr(a, asm.RAX, asm.RCX)
 				asm.movzx_mem(a, asm.RAX, asm.RAX)
 				return
@@ -617,11 +757,12 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				return
 			}
 			if callee.sval == "at" && argc == 1 {
-				// 接收者存数据槽，不用栈：索引表达式可能含调用
+				// 接收者压栈暂存（索引表达式里可以有调用：被调方的帧在
+				// 我们压的值之下，返回后 rsp 不变）。
 				gen_expr(c, ft, rcv)
-				asm.mov_ea_r(a, rt.rt_slot(rt.RT_SCRATCH2), asm.RAX)
+				asm.push_r(a, asm.RAX)
 				gen_expr(c, ft, pgc.kid(e, 1))
-				asm.mov_r_ea(a, asm.RCX, rt.rt_slot(rt.RT_SCRATCH2))
+				asm.pop_r(a, asm.RCX)
 				asm.add_rr(a, asm.RAX, asm.RCX)
 				asm.mov_bai_deref(a)
 				return
@@ -925,6 +1066,11 @@ fn void gen_expr(Ctx c, FnTable ft, pgc.Node e){
 			asm.mov_r_ea(a, asm.RAX, global_addr(c, sym))
 			return
 		}
+		// 裸函数名：函数地址
+		if is_fnref(e) {
+			gen_fn_addr(c, ft, e)
+			return
+		}
 		asm.mov_ri(a, asm.RAX, 0)
 		return
 	}
@@ -1018,8 +1164,52 @@ fn int field_offset(string ty, string field){
 	return -1
 }
 
+// 函数地址引用：pgc.check_expr 把裸函数名 / mod.fn 的 csym 标成 "f_<mod>.<name>"，
+// 类型是 int。这里按标记取函数标签的地址。
+fn bool is_fnref(pgc.Node e){
+	return e.csym.len() > 2 && e.csym.sub(0, 2) == "f_"
+}
+
+// 最后一个 '.' 之前是模块名（模块名自身可含 '.'），之后是函数名
+fn string fnref_mod(pgc.Node e){
+	var i = e.csym.len() - 1
+	while i > 2 {
+		if e.csym.at(i) == 46 { return e.csym.sub(2, i) }
+		i = i - 1
+	}
+	return ""
+}
+
+fn string fnref_name(pgc.Node e){
+	var i = e.csym.len() - 1
+	while i > 2 {
+		if e.csym.at(i) == 46 { return e.csym.sub(i + 1, e.csym.len()) }
+		i = i - 1
+	}
+	return ""
+}
+
+// 取函数地址到 rax。x64 用 lea r64,[rip+label]；x86 用 lea eax,[abs32]
+fn void gen_fn_addr(Ctx c, FnTable ft, pgc.Node e){
+	var lbl = fnt_label(ft, fnref_mod(e), fnref_name(e))
+	if lbl < 0 {
+		os.eprint("emit: function address not found for " + e.csym)
+		os.exit(1)
+	}
+	if is64b() {
+		asm.lea_rip(c.a, asm.RAX, lbl, 0)
+	} else {
+		asm.lea_label(c.a, asm.RAX, lbl, 0)
+	}
+}
+
 fn void gen_field(Ctx c, FnTable ft, pgc.Node e){
 	var a = c.a
+	// mod.fn：函数地址
+	if is_fnref(e) {
+		gen_fn_addr(c, ft, e)
+		return
+	}
 	// mod.GLOBAL：跨模块全局变量，直接按符号地址读写
 	if e.csym.len() > 0 {
 		asm.mov_r_ea(a, asm.RAX, global_addr(c, e.csym))
@@ -1316,17 +1506,14 @@ fn void gen_function(Ctx c, FnTable ft, pgc.Node fnode, string mod){
 // ------------------------------------------------------------------
 // 全局变量从运行时槽之后开始。
 //
-// x86 的槽是 4 字节、最高用到 84，所以 128 起就安全。
-// x64 的槽宽翻倍（rt_slot 里 off*2），最高用到 84*2=168，
-// 若仍从 128 起分配，全局变量会盖掉 RT_SCRATCH/SCRATCH2/SCRATCH3
-// —— 表现为数组 push、字符串缓冲随机读到垃圾。
+// 历史上 .data 里还有 RT_TMP*/RT_SCRATCH*/网络缓冲等运行时槽（最高到 40960+32768），
+// 现在运行时临时值都在栈或 TCB 里，但全局变量区仍从 45056 起，保持布局不变。
 var GLOBAL_BASE: int = 128
 
 // 全局变量的起始偏移。
 //
-// 必须是个「不依赖运行时状态」的常量，且必须落在所有运行时槽与
-// 网络缓冲（RT_SOCKADDR / RT_WSA / RT_RECVBUF，x64 尾部 40960）之后，
-// 避免程序全局变量较多时在 x86 或 x64 下覆盖网络缓冲或 WSADATA。
+// 必须是个「不依赖运行时状态」的常量，且必须落在所有运行时槽
+//（x64 下 rt_slot 翻倍，最高 RT_TLSIDX=204 → 0x401000+408）之后。
 fn int global_base(){
 	return 45056
 }
@@ -1419,6 +1606,8 @@ fn int build_target(string entry, string out_path, int mode){
 
 	var a = asm.asm_new_mode(pe.pe_imgbase(mode) + img.text_rva, mode)
 	var c = ctx_new(a, img, rti)
+	// 线程 / 协程运行时需要的导入，以及线程入口桩的标签
+	rt_conc.rt_conc_imports(a, img)
 
 	// ---- 1) 先给所有函数分配标签 ----
 	// 必须早于代码生成：入口桩要 call main，属于前向引用。
@@ -1465,7 +1654,7 @@ fn int build_target(string entry, string out_path, int mode){
 	// 运行时缓冲（网络接收区、WSADATA）也要覆盖：
 	// x64 下 rt_slot 把偏移翻倍，接收缓冲的尾部可能在 0x3400 附近，
 	// 不补足会让 recv 写到节外内存（症状：直接 AV）。
-	var rt_need = rt.RT_RECVBUF * 2 + rt.RT_RECVBUF_SIZE + 512
+	var rt_need = rt.RT_TLSIDX * 2 + 64
 	if rt_need > need { need = rt_need }
 	while img.data.len() < need {
 		img.data.push(0)
@@ -1514,6 +1703,8 @@ fn int build_target(string entry, string out_path, int mode){
 	asm.mov_ea_r(a, rt.rt_slot(52), asm.RSP)
 
 	rt.rt_emit_init(a, img, rti)
+	// 主线程的 TCB 与 TLS 槽：必须早于全局初始化（printInt 等已经用 TCB）
+	rt_conc.rt_conc_emit_tcb_init(a, img, rti)
 
 	// argc/argv：用 kernel32!GetCommandLineA 得到命令行，
 	// 再简单切分（空格分隔，跳过第一个 token 里的程序名）
@@ -1585,6 +1776,9 @@ fn int build_target(string entry, string out_path, int mode){
 		mi = mi + 1
 	}
 
+	// ---- 5) 线程入口桩（系统线程过程，只能靠 CreateThread 进入）----
+	rt_conc.rt_conc_emit_thread_thunk(a, img, rti)
+
 	asm.asm_finish(a)
 	img.text = a.buf
 	img.entry_rva = img.text_rva + entry_off
@@ -1641,16 +1835,16 @@ fn void gen_arr_new(Ctx c){
 	if asm.is64(a) { hs = 16 }
 	asm.mov_ri(a, asm.RAX, hs)
 	rt.rt_emit_alloc(a, c.img, c.rti)
-	// 头指针存数据槽，不用栈：alloc 内部有 push/pop，
-	// 一旦任何一处失衡，栈上暂存的头就会变成别的对象，
-	// 之后 [eax+8]=data 会写坏那块内存（症状：字符串第 8 字节变 08）。
-	asm.mov_ea_r(a, rt.rt_slot(rt.RT_SCRATCH3), asm.RAX)
+	// 头指针压栈暂存：rt_emit_alloc 内部的 push/pop 是配平的，
+	// win_call 对齐 rsp 后也从新帧顶部精确恢复，所以跨调用压栈是安全的
+	// （不用 .data 槽：多线程下会互相覆盖）。
+	asm.push_r(a, asm.RAX)
 	var cap0 = ARR_INIT_CAP * 4
 	if asm.is64(a) { cap0 = ARR_INIT_CAP * 8 }
 	asm.mov_ri(a, asm.RAX, cap0)
 	rt.rt_emit_alloc(a, c.img, c.rti)
 	asm.mov_rr(a, asm.RCX, asm.RAX)
-	asm.mov_r_ea(a, asm.RAX, rt.rt_slot(rt.RT_SCRATCH3))
+	asm.pop_r(a, asm.RAX)
 	asm.mov_mr(a, asm.RAX, ARR_PTR_OFF, asm.RCX)   // ptr 8 字节
 	asm.mov_ri(a, asm.RCX, ARR_INIT_CAP)
 	asm.mov_mr32(a, asm.RAX, ARR_CAP_OFF, asm.RCX) // cap 4 字节
@@ -1722,11 +1916,13 @@ fn void gen_arr_push_reg(Ctx c, int valreg){
 	asm.mov_rm32(a, asm.RDI, asm.RBX, ARR_CAP_OFF)
 	asm.cmp_rr(a, asm.RDX, asm.RDI)
 	asm.jcc(a, asm.CC_L, no_grow, 0)
-	// 值先存进专用数据槽，避免依赖栈平衡（栈上暂存曾导致扩容后数据错位）
-	asm.mov_ea_r(a, rt.rt_slot(rt.RT_SCRATCH), valreg)
+	// 值压栈暂存：gen_arr_grow 内部的 push/pop 配平，win_call 对齐后从
+	// 新帧顶部精确恢复 rsp，所以扩容后栈上的值不会错位
+	// （不用 .data 槽：多线程下会互相覆盖）。
+	asm.push_r(a, valreg)
 	asm.mov_rr(a, asm.RAX, asm.RBX)
 	gen_arr_grow(c)
-	asm.mov_r_ea(a, valreg, rt.rt_slot(rt.RT_SCRATCH))
+	asm.pop_r(a, valreg)
 
 	asm.asm_bind(a, no_grow)
 	asm.mov_rm32(a, asm.RDX, asm.RBX, ARR_LEN_OFF)

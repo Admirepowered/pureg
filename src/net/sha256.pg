@@ -53,28 +53,26 @@ var SHA256_H0: int[:] = [
 	0xb91bf663, 0xecc38c9d, 0x06656095, 0x39479381
 ]
 
-// 压缩函数的工作数组，首次使用时分配
-var W: int[:] = []
-
 // 32 位循环右移
 fn int rotr(int x, int n){
 	return ((x >>> n) | (x << (32 - n))) & 0xFFFFFFFF
 }
 
 // 处理 m[off, off+64)，状态 h 是 8 个 32 位字
+// 工作数组每次调用在堆上分配（不用模块全局：多线程 / 协程并发哈希会互相覆盖）
 fn void block(int[:] h, int[:] m, int off){
-	if W.len() == 0 { W = bytes.new_bytes(64) }
+	var w: int[:] = bytes.new_bytes(64)
 	var i = 0
 	while i < 16 {
-		W[i] = bytes.get32(m, off + i * 4)
+		w[i] = bytes.get32(m, off + i * 4)
 		i = i + 1
 	}
 	while i < 64 {
-		var x = W[i - 15]
-		var y = W[i - 2]
+		var x = w[i - 15]
+		var y = w[i - 2]
 		var s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3)
 		var s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10)
-		W[i] = (W[i - 16] + s0 + W[i - 7] + s1) & 0xFFFFFFFF
+		w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xFFFFFFFF
 		i = i + 1
 	}
 	var a = h[0]
@@ -89,7 +87,7 @@ fn void block(int[:] h, int[:] m, int off){
 	while i < 64 {
 		var s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
 		var ch = (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
-		var t1 = (hh + s1 + ch + SHA256_K[i] + W[i]) & 0xFFFFFFFF
+		var t1 = (hh + s1 + ch + SHA256_K[i] + w[i]) & 0xFFFFFFFF
 		var s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
 		var maj = (a & b) ^ (a & c) ^ (b & c)
 		var t2 = (s0 + maj) & 0xFFFFFFFF

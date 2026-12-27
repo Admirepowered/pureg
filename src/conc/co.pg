@@ -1,0 +1,139 @@
+// ===================================================================
+// co —— 有栈协程（库 API，不改语言）
+//
+// 一个协程 = 一块独立栈 + 一个控制块。控制块是 7 个元素的 int[:]：
+//   [0] sp            协程当前的 sp（os.coSwitch 存取；初始值是 os.coInit 返回的 sp0）
+//   [1] state         co.CO_READY / CO_RUNNING / CO_SUSPENDED / CO_DEAD
+//   [2] transfer      resume ↔ yield 之间传递的值
+//   [3] resumer_sp    恢复者（调用 co.resume 的那一方）切换走时的 sp
+//   [4] fn            入口函数地址（os.coInit 需要）
+//   [5] arg           入口参数
+//   [6] sp0           os.coInit 返回的初始 sp（os.coFree 靠它算出栈的映射基址；
+//                     协程跑过之后 [0] 已经不是 sp0 了，不能拿 [0] 去释放）
+//
+// 切换全靠 os.coSwitch(fromSp, toSp)：把当前 sp 存进 *fromSp，再切到 *toSp。
+// 因此 resume 用 (&cb[3], &cb[0])，yield 用 (&cb[0], &cb[3])。
+//
+// 约定：
+//   co.resume(h, v)   切进协程，返回它下一次 co.yield 传出的值；
+//                     协程已经结束（或本次结束）时返回 0，用 co.status 区分。
+//   co.yield(v)       让出，返回恢复者传入的值。不在协程里调用是错误（退出进程）。
+//   fn 必须是 fn void f(int arg) 形式；无参函数也行（参数被忽略）。
+// 协程结束（入口函数返回）后会 ret 到 co.__finish，由它切回恢复者并把状态置 DEAD。
+// 栈由 os.coInit 分配（带保护页），co.destroy 释放；没 destroy 的协程只是占着内存。
+// ===================================================================
+
+// 状态
+var CO_READY: int = 0
+var CO_RUNNING: int = 1
+var CO_SUSPENDED: int = 2
+var CO_DEAD: int = 3
+
+// TCB 里「当前协程控制块」槽的字节偏移（与运行时 rt/lrt 的 TCB_CUR 一致，三端相同）
+var TCB_CUR: int = 16
+
+var CB_SIZE: int = 7
+
+fn void die(string msg){
+	os.print(msg)
+	os.print("\n")
+	os.exit(1)
+}
+
+// 当前线程正在跑的协程控制块句柄（0 = 线程根上下文，不在任何协程里）
+fn int cur_handle(){
+	return os.load(os.tcb() + TCB_CUR)
+}
+
+// 协程入口函数返回后 ret 到这里：置 DEAD，切回恢复者，不再回来。
+fn void __finish(){
+	var h = os.arrayAt(cur_handle())
+	h[1] = CO_DEAD
+	h[2] = 0
+	os.coSwitch(os.addr(h, 0), os.addr(h, 3))
+}
+
+// co.create(fn, arg) -> 控制块。栈分配失败时状态为 DEAD。
+public fn int[:] create(int f, int arg){
+	var h: int[:] = []
+	var i = 0
+	while i < CB_SIZE {
+		h.push(0)
+		i = i + 1
+	}
+	h[4] = f
+	h[5] = arg
+	var sp0 = os.coInit(f, arg, __finish)
+	h[0] = sp0
+	h[6] = sp0
+	if sp0 == 0 {
+		h[1] = CO_DEAD
+	} else {
+		h[1] = CO_READY
+	}
+	return h
+}
+
+// co.resume(h, v) -> 协程下一次 yield 的值；协程已结束时返回 0
+public fn int resume(int[:] h, int v){
+	if h.len() != CB_SIZE {
+		die("co.resume: 无效的协程句柄")
+	}
+	var st = h[1]
+	if st == CO_DEAD {
+		return 0
+	}
+	if st == CO_RUNNING {
+		die("co.resume: 协程正在运行")
+	}
+	var t = os.tcb()
+	var saved = os.load(t + TCB_CUR)
+	h[2] = v
+	h[1] = CO_RUNNING
+	os.store(t + TCB_CUR, os.handleOf(h))
+	os.coSwitch(os.addr(h, 3), os.addr(h, 0))
+	// 回到这里：协程 yield 了，或者已经结束（状态是 DEAD）
+	os.store(t + TCB_CUR, saved)
+	if h[1] == CO_RUNNING {
+		h[1] = CO_SUSPENDED
+	}
+	var r = h[2]
+	if h[1] == CO_DEAD {
+		return 0
+	}
+	return r
+}
+
+// co.yield(v) -> 恢复者通过 co.resume 传入的值
+public fn int yield(int v){
+	if cur_handle() == 0 {
+		die("co.yield: 不在协程里")
+	}
+	var h = os.arrayAt(cur_handle())
+	h[2] = v
+	h[1] = CO_SUSPENDED
+	os.coSwitch(os.addr(h, 0), os.addr(h, 3))
+	h[1] = CO_RUNNING
+	return h[2]
+}
+
+// co.status(h) -> CO_READY / CO_RUNNING / CO_SUSPENDED / CO_DEAD
+public fn int status(int[:] h){
+	if h.len() != CB_SIZE {
+		return CO_DEAD
+	}
+	return h[1]
+}
+
+// co.destroy(h)：释放协程栈。之后 h 不能再 resume。
+public fn void destroy(int[:] h){
+	if h.len() != CB_SIZE {
+		return
+	}
+	if h[6] != 0 {
+		os.coFree(h[6])
+		h[6] = 0
+	}
+	h[0] = 0
+	h[1] = CO_DEAD
+}

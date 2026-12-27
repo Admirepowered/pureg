@@ -295,13 +295,28 @@ $isoDir = Join-Path $work 'iso'
 New-Item -ItemType Directory -Path $isoDir -Force | Out-Null
 $isoSrc = Join-Path $isoDir 'embed_t.pg'
 $embedCode = @'
+fn void co_add(int a){
+	co.yield(a + 10)
+}
+fn void ch_send(int h){
+	chan.send(os.arrayAt(h), 42)
+}
 fn void main(){
 	var h = sha256.hex32(sha256.sha256_str("abc"))
 	var k = bytes.unhex("000102030405060708090a0b0c0d0e0f")
 	var ctx = gcm.prepare(k)
 	var ct = gcm.encrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), bytes.from_str("hi"))
 	var pt = gcm.decrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), ct)
-	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" {
+	var c = co.create(co_add, 5)
+	var cr = co.resume(c, 0)
+	co.destroy(c)
+	var ch = chan.make(1)
+	sched.set_workers(2)
+	sched.go(ch_send, os.handleOf(ch))
+	var out: int[:] = [0]
+	var got = chan.recv(ch, out)
+	sched.wait_all()
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && cr == 15 && got == 1 && out[0] == 42 {
 		os.print("EMBED_OK\n")
 		return
 	}
@@ -333,6 +348,32 @@ try {
     }
 } finally {
     Pop-Location
+}
+
+# --------------------------------------------------------------------
+# 4.7 并发（协程 / 线程 / 调度器，x86 + x64）
+# --------------------------------------------------------------------
+Write-Host ""
+Write-Host "== 并发测试（co / thread / sched，x86 + x64）==" -ForegroundColor Cyan
+
+foreach ($t in @('x86', 'x64')) {
+    $exe = if ($t -eq 'x86') { $x86 } else { $x64 }
+    foreach ($c in @('co', 'thread', 'sched')) {
+        $cExe = Join-Path $work "$c-$t.exe"
+        Remove-Item $cExe -Force -ErrorAction SilentlyContinue
+        $rc1 = Invoke-Captured -FilePath $exe -Arguments @("--target=$t", '-o', $cExe, "tests/$c.pg") -Tag "conc-build-$c-$t"
+        if (-not (Test-Path $cExe)) {
+            Add-Failure "$t/$c 编译失败 (exit=$($rc1.ExitCode))"
+            continue
+        }
+        $rc2 = Invoke-Captured -FilePath $cExe -Arguments @() -Tag "conc-run-$c-$t"
+        Write-Host "  [$t/$c] exit=$($rc2.ExitCode)"
+        if ($rc2.ExitCode -eq 0 -and ($rc2.Stdout -match 'fails=0')) {
+            Write-Host "    OK" -ForegroundColor Green
+        } else {
+            Add-Failure "$t/$c 运行失败 (exit=$($rc2.ExitCode))"
+        }
+    }
 }
 
 # --------------------------------------------------------------------

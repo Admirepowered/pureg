@@ -1,0 +1,193 @@
+// 协程测试：乒乓传值、嵌套深处 yield、状态流转、结束后 resume、大量协程、嵌套 resume
+// 退出码 = 失败数
+import conc.co
+
+var FAILS: int = 0
+
+fn void check(string tag, int got, int want){
+	if got == want {
+		os.print("OK   ")
+	} else {
+		FAILS = FAILS + 1
+		os.print("FAIL ")
+	}
+	os.print(tag)
+	os.print(" got=")
+	os.printInt(got)
+	os.print(" want=")
+	os.printInt(want)
+	os.print("\n")
+}
+
+// ---- 1. 乒乓传值 ----
+var G: int = 0
+
+fn void ping(int arg){
+	var x = arg
+	var i = 0
+	while i < 5 {
+		x = co.yield(x * 2)
+		i = i + 1
+	}
+	G = x
+}
+
+fn void test_ping(){
+	var h = co.create(ping, 10)
+	check("ready", co.status(h), co.CO_READY)
+	var v = 10
+	var i = 0
+	while i < 5 {
+		v = co.resume(h, v + 1)
+		i = i + 1
+	}
+	check("last yield", v, 350)
+	check("suspended", co.status(h), co.CO_SUSPENDED)
+	var r = co.resume(h, 777)
+	check("finished -> 0", r, 0)
+	check("dead", co.status(h), co.CO_DEAD)
+	check("body saw final resume value", G, 777)
+	check("resume after dead", co.resume(h, 7), 0)
+	check("status after extra resume", co.status(h), co.CO_DEAD)
+	co.destroy(h)
+	check("destroyed", co.status(h), co.CO_DEAD)
+}
+
+// ---- 2. 5 层嵌套深处 yield ----
+var SEEN: int = 0
+
+fn int rec(int n){
+	if n == 0 {
+		SEEN = co.yield(99)
+		return 1
+	}
+	return rec(n - 1) + 1
+}
+
+fn void test_deep(){
+	var h = co.create(rec, 5)
+	check("deep yield", co.resume(h, 0), 99)
+	check("deep done", co.resume(h, 1234), 0)
+	check("deep status", co.status(h), co.CO_DEAD)
+	check("deep passed value", SEEN, 1234)
+	co.destroy(h)
+}
+
+// ---- 3. 协程里的字符串 / 打印（走协程栈）----
+fn void strings(int arg){
+	var s = ""
+	var i = 0
+	while i < arg {
+		s = s + i.str() + ","
+		i = i + 1
+	}
+	os.print("in co: ")
+	os.print(s)
+	os.print("\n")
+	co.yield(s.len())
+}
+
+fn void test_strings(){
+	var h = co.create(strings, 12)
+	check("string len", co.resume(h, 0), 26)
+	check("string done", co.resume(h, 0), 0)
+	co.destroy(h)
+}
+
+// ---- 4. 协程里 resume 另一个协程（嵌套）----
+var INNER_DONE: int = 0
+
+fn void inner(int arg){
+	var i = 0
+	while i < 3 {
+		i = i + co.yield(i)
+	}
+	INNER_DONE = 1
+}
+
+fn void outer(int arg){
+	var h = co.create(inner, 0)
+	var i = 0
+	while co.status(h) != co.CO_DEAD {
+		i = co.resume(h, i + 1)
+	}
+	co.destroy(h)
+	co.yield(1000 + i)
+}
+
+fn void test_nested(){
+	var h = co.create(outer, 0)
+	// inner: i=0 yield 0 → resume(1): i=1 yield 1 → resume(2): i=3 yield 3 → resume(4): i=7 yield 7 → resume(8): i=15 yield 15 ... loop while i < 3: 
+	//   i=0: yield(0) → 1; i=1 <3: yield(1) → 2; i=3 not <3 → exit → INNER_DONE=1 → resume returns 0 → loop ends; i = 0
+	var r = co.resume(h, 0)
+	check("nested inner done", INNER_DONE, 1)
+	check("nested yield", r, 1000)
+	check("nested done", co.resume(h, 0), 0)
+	co.destroy(h)
+}
+
+// ---- 5. 200 个协程 ----
+var SUM: int = 0
+
+fn void acc(int arg){
+	var s = arg
+	var i = 0
+	while i < 10 {
+		s = co.yield(s + i)
+		i = i + 1
+	}
+}
+
+fn void test_many(){
+	var hs: int[:] = []
+	var k = 0
+	while k < 200 {
+		hs.push(os.handleOf(co.create(acc, k)))
+		k = k + 1
+	}
+	var total = 0
+	var round = 0
+	while round < 10 {
+		var j = 0
+		while j < 200 {
+			var h = os.arrayAt(hs[j])
+			total = total + co.resume(h, round + j)
+			j = j + 1
+		}
+		round = round + 1
+	}
+	// 每个协程：s 从 k 起，10 轮 s = round + j；yield(s + i)，i = round
+	// total = Σ_j Σ_round ((round + j) + round) = 200 * Σ_round (2*round) + 10 * Σ_j j = 200*90 + 10*19900 = 18000 + 199000
+	check("many total", total, 217000)
+	var j2 = 0
+	var dead = 0
+	while j2 < 200 {
+		var h = os.arrayAt(hs[j2])
+		co.resume(h, 0)
+		if co.status(h) == co.CO_DEAD { dead = dead + 1 }
+		co.destroy(h)
+		j2 = j2 + 1
+	}
+	check("many dead", dead, 200)
+}
+
+// ---- 6. 无效句柄 ----
+fn void test_invalid(){
+	var empty: int[:] = []
+	check("invalid status", co.status(empty), co.CO_DEAD)
+	co.destroy(empty)
+	check("status after destroy", co.status(empty), co.CO_DEAD)
+}
+
+fn void main(){
+	test_ping()
+	test_deep()
+	test_strings()
+	test_nested()
+	test_many()
+	test_invalid()
+	os.print("co: fails=")
+	os.printInt(FAILS)
+	os.print("\n")
+	os.exit(FAILS)
+}

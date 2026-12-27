@@ -78,9 +78,9 @@ var MODE64: int = 64
 // x64 绝对寻址的临时寄存器：Win64 下 caller-saved，不用于传参
 var SCRATCH64: int = 11
 
-// win_call 在 x64 下保存 rsp 的槽（.data 内，紧接 88 号槽）
-var SLOT_RSP_SAVE: int = 0x4010F0    // .data 内 0xF0 偏移，避开所有运行时槽
-var SLOT_RSP_SAVE2: int = 0x4010E8   // win_call_pushed 专用，避免与 win_call 嵌套时互相覆盖
+// 注意：win_call / win_call_pushed / rt_emit_alloc 在 x64 下对齐 rsp 时，
+// 原 rsp 保存在各自新建栈帧内部的最高 8 字节里，不再使用 .data 全局槽
+// （全局槽在多线程下会被另一个线程的 API 调用覆盖，导致恢复错栈）。
 
 struct Asm {
 	public int[:] buf
@@ -435,10 +435,21 @@ fn void lea_abs(Asm a, int dst, int disp){
 }
 
 // lea r32, [label]
+// 注意：只在 32 位模式下是绝对寻址。64 位模式下 mod=00 rm=101 的含义是
+// RIP 相对寻址，x64 必须用 lea_rip。
 fn void lea_label(Asm a, int dst, int label, int addend){
 	b8(a, 0x8D)
 	b8(a, 0x05 + (dst << 3))
 	add_fixup(a, label, addend, false)
+}
+
+// lea r64, [rip + label] —— x64 专用，取标签处的绝对地址（代码地址、全局标量）
+// 目标寄存器在 reg 字段：r8-r15 需要的是 REX.R，不是 REX.B。
+fn void lea_rip(Asm a, int dst, int label, int addend){
+	rex(a, 1, dst, 0)
+	b8(a, 0x8D)
+	b8(a, 0x05 + ((dst & 7) << 3))
+	add_fixup(a, label, addend, true)
 }
 
 // add/sub/cmp/and/or/xor r32, r32
@@ -912,12 +923,17 @@ fn void win_call(Asm a, int iat_addr, int nargs){
 	//
 	// 调用点的 rsp 相对 16 边界可能是 0 或 8，取决于本函数序言
 	// （push rbp 会让它偏 8）以及此前是否 push 过奇数值。
-	// 这里无法在编译期得知，于是用 and 强制对齐 —— 但 and 之后
-	// 无法用固定偏移恢复，所以先把原 rsp 存进 .data 槽。
+	// 这里无法在编译期得知，于是用 and 强制对齐 —— and 之后
+	// 无法用固定偏移恢复，所以先把原 rsp 放进一个临时寄存器，
+	// 对齐后存进新帧内部的最高 8 字节（位于 shadow space 与栈参数
+	// 之上，被调方不会碰），调用结束从那里恢复。不能用 .data 槽：
+	// 多线程下会与另一个线程的 API 调用互相覆盖。
 	var frame2 = align16(frame + 8)
-	mov_ea_r(a, SLOT_RSP_SAVE, RSP)
+	var t = win_temp_reg()
+	mov_rr(a, t, RSP)
 	sub_ri(a, RSP, frame2)
 	and_ri(a, RSP, -16)
+	mov_mr(a, RSP, frame2 - 8, t)
 
 	// 栈参数写到 shadow space 之后
 	var si = 4
@@ -944,9 +960,28 @@ fn void win_call(Asm a, int iat_addr, int nargs){
 	}
 
 	call_ea(a, iat_addr)
-	// 从槽里精确恢复调用前的 rsp（and 之后无法用固定偏移恢复）
-	mov_r_ea(a, RSP, SLOT_RSP_SAVE)
+	// 从新帧顶部精确恢复调用前的 rsp（and 之后无法用固定偏移恢复）
+	mov_rm(a, RSP, RSP, frame2 - 8)
 	win_args_reset(a)
+}
+// win_call 保存原 rsp 用的临时寄存器：不能是任何参数源寄存器
+// （参数寄存器在它之后才装载）。r11/r10 在 Win64 下都是 caller-saved。
+fn int win_temp_reg(){
+	var k = 0
+	while k < 3 {
+		var cand = R11
+		if k == 1 { cand = R10 }
+		if k == 2 { cand = RAX }
+		var used = 0
+		var i = 0
+		while i < WINARGS.vals.len() {
+			if WINARGS.kinds[i] == 1 && WINARGS.vals[i] == cand { used = 1 }
+			i = i + 1
+		}
+		if used == 0 { return cand }
+		k = k + 1
+	}
+	return R11
 }
 // 向上取整到 16 的倍数（对齐用）
 fn int align16(int v){
@@ -987,19 +1022,21 @@ fn void win_call_pushed(Asm a, int iat_addr, int nargs){
 	// 之前只用 pad + align16(frame) 推算，在未对齐的调用点会让
 	// 系统 API 内部的 SSE 指令踩栈，表现为 0xC0000005。
 	//
-	// 现在：先把原 rsp 存进专用槽，sub 一个足够大的帧后强制
-	// and rsp,-16，调用结束从槽里精确恢复。
+	// 现在：先把原 rsp 放进 r11，sub 一个足够大的帧后强制
+	// and rsp,-16，再把 r11 存进新帧顶部，调用结束从那里精确恢复
+	// （不用 .data 槽：多线程下会被别的线程覆盖）。
 	var nstack = nargs - 4
 	if nstack < 0 { nstack = 0 }
 	var frame = align16(32 + nstack * 8)
+	var frame2 = align16(frame + 8)
 
-	mov_ea_r(a, SLOT_RSP_SAVE2, RSP)
-	sub_ri(a, RSP, frame)
+	mov_rr(a, SCRATCH64, RSP)
+	sub_ri(a, RSP, frame2)
 	and_ri(a, RSP, -16)
+	mov_mr(a, RSP, frame2 - 8, SCRATCH64)
 
 	// 参数从原 push 区读：arg_i 在 [原 rsp + i*8]
-	// 原 rsp 已在 SLOT_RSP_SAVE2，用 r11 做基址读取。
-	mov_r_ea(a, SCRATCH64, SLOT_RSP_SAVE2)
+	// 原 rsp 仍在 r11 里，用 r11 做基址读取。
 	var si = 4
 	while si < nargs {
 		mov_rm(a, RAX, SCRATCH64, si * 8)
@@ -1013,8 +1050,12 @@ fn void win_call_pushed(Asm a, int iat_addr, int nargs){
 	}
 
 	call_ea(a, iat_addr)
-	// 从槽里精确恢复原 rsp（同时丢掉帧与参数区）
-	mov_r_ea(a, RSP, SLOT_RSP_SAVE2)
+	// 从新帧顶部精确恢复原 rsp（同时丢掉帧），再把压栈的实参弹掉：
+	// 两种目标统一为「调用结束后实参已被消费」（x86 由被调方 ret N 清栈）。
+	mov_rm(a, RSP, RSP, frame2 - 8)
+	if nargs > 0 {
+		add_ri(a, RSP, nargs * 8)
+	}
 }
 // test r, imm8 —— 用 F6 /0 形式（x64 下带 REX.W）
 fn void test_ri8(Asm a, int reg, int imm){

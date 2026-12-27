@@ -32,9 +32,44 @@ public fn void lrt_set_bare(bool v){
 	LRT_BARE = v
 }
 
+// ------------------------------------------------------------------
+// 线程控制块（TCB）：每个线程一个 512 字节的块，地址在 fs:[0]
+// （主线程在入口桩里 arch_prctl(ARCH_SET_FS)，新线程由 clone(CLONE_SETTLS) 设置）。
+// 运行时片段里的线程相关临时缓冲都放在 TCB 里，其余临时值放栈上。
+// 字节偏移与 Windows 侧一致。
+// ------------------------------------------------------------------
+// ---- TCB 布局（字节偏移）----
+var TCB_SELF: int = 0          // 指向 TCB 自身（fs:[0]）
+var TCB_ROOTSP: int = 8        // 线程根上下文的 sp 保存
+var TCB_CUR: int = 16          // 当前协程控制块地址（0 = 线程根）
+var TCB_FN: int = 24           // 线程入口函数
+var TCB_ARG: int = 32          // 线程入口参数
+var TCB_TID: int = 40          // tid（线程退出时被内核清零）
+var TCB_DONE: int = 48         // 结束标志（futex 字，备用）
+var TCB_WORKER: int = 56       // 调度器 worker 序号（-1 = 非工作线程）
+var TCB_STACK: int = 64        // 线程栈基址（0 = 主线程）
+var TCB_RECVBUF: int = 72      // 本线程的接收缓冲（懒分配）
+var TCB_NUMBUF: int = 80       // 整数转字符串缓冲（64 字节）
+var TCB_TMP: int = 144         // pollfd / 随机数等临时区（32 字节）
+var TCB_SOCKADDR: int = 176    // sockaddr_in（32 字节）
+var TCB_SIZE: int = 512
+
+// rax = 当前线程的 TCB 地址
+public fn void lrt_emit_tcb(Asm a){
+	// mov rax, fs:[0]
+	asm.b8(a, 0x64)
+	asm.b8(a, 0x48)
+	asm.b8(a, 0x8B)
+	asm.b8(a, 0x04)
+	asm.b8(a, 0x25)
+	asm.b32(a, 0)
+}
+
 // syscall 号
+// 退出用 exit_group：多线程程序里 main 返回 / os.exit 要结束整个进程，
+// 而不是只结束当前线程（线程自己退出用 exit = 60，见 lrt_conc.pg）。
 var SYS_WRITE: int = 1
-var SYS_EXIT: int = 60
+var SYS_EXIT: int = 231
 var SYS_MMAP: int = 9
 
 // mmap 参数
@@ -146,6 +181,7 @@ fn void lrt_emit_write(Asm a){
 // ------------------------------------------------------------------
 var LRT_HEAP: int = 8       // 堆游标槽（.data 内偏移 8）
 var LRT_HEAP_END: int = 16  // 堆结束槽（.data 内偏移 16）
+var LRT_LOCK: int = 24      // 分配器自旋锁（dword，.data 内偏移 24）
 
 fn void lrt_emit_alloc(Asm a){
 	if LRT_BARE {
@@ -179,6 +215,29 @@ fn void lrt_emit_alloc(Asm a){
 	asm.push_r(a, asm.RCX)
 	asm.mov_rr(a, asm.RBX, asm.RAX)
 
+	// 自旋锁：多线程下分配游标的读改写必须互斥（xchg 取锁，pause 自旋等待）
+	var lbl_try = asm.asm_label(a)
+	var lbl_spin = asm.asm_label(a)
+	var lbl_locked = asm.asm_label(a)
+	asm.mov_ri(a, asm.R11, lrt_slot(LRT_LOCK))
+	asm.asm_bind(a, lbl_try)
+	asm.mov_ri(a, asm.RAX, 1)
+	asm.b8(a, 0x41)
+	asm.b8(a, 0x87)
+	asm.b8(a, 0x03)                             // xchg dword [r11], eax
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, lbl_locked, 0)
+	asm.asm_bind(a, lbl_spin)
+	asm.b8(a, 0xF3)                             // pause
+	asm.b8(a, 0x90)
+	asm.b8(a, 0x41)
+	asm.b8(a, 0x83)
+	asm.b8(a, 0x3B)
+	asm.b8(a, 0x00)                             // cmp dword [r11], 0
+	asm.jcc(a, asm.CC_NE, lbl_spin, 0)
+	asm.jmp_rel32(a, lbl_try, 0)
+	asm.asm_bind(a, lbl_locked)
+
 	// 首次调用：mmap 512MB
 	var lbl_have = asm.asm_label(a)
 	asm.mov_r_ea(a, asm.RSI, lrt_slot(LRT_HEAP))
@@ -210,6 +269,12 @@ fn void lrt_emit_alloc(Asm a){
 	asm.and_ri(a, asm.RSI, -16)
 	asm.mov_ea_r(a, lrt_slot(LRT_HEAP), asm.RSI)
 
+	// 释放锁（syscall 会破坏 r11，所以重新装载地址；mov_mi 自己不发 REX，
+	// 基址是 r8-r15 时必须补 REX.B，否则会写成 [rbx]）
+	asm.mov_ri(a, asm.R11, lrt_slot(LRT_LOCK))
+	asm.rex(a, 0, 0, asm.R11)
+	asm.mov_mi(a, asm.R11, 0, 0)
+
 	asm.pop_r(a, asm.RCX)
 	asm.pop_r(a, asm.RDX)
 	asm.pop_r(a, asm.RDI)
@@ -237,26 +302,48 @@ var AF_INET: int = 2
 var SOCK_STREAM: int = 1
 var SOCK_DGRAM: int = 2
 
-// sockaddr_in 结构（16 字节）放在 .data 里
-//   [0:2][2:2] sin_family   AF_INET
-//   [2:2]      sin_port     大端
-//   [4:4]      sin_addr     大端 IPv4
-//   [8:8]      sin_zero
+// 命令行参数槽（.data 内，启动后只读）
 var LRT_ARGV: int = 1024
 var LRT_ARGC: int = 1032
-var LRT_SOCKADDR: int = 64
-var LRT_SOCKADDR_UDP: int = 144    // DNS 查询用的 UDP 地址，与 TCP 的分开
 
-// TLS / HTTPS 用的临时槽
-var LRT_RANDBUF: int = 128         // 8 字节随机数缓冲
-var LRT_POLLFD: int = 136          // struct pollfd { int fd; short events; short revents; }
-
-// 收包缓冲（.data 内）。
-// 必须放在全局变量区（LGLOBAL_BASE = 8192）之上：
-// 旧位置是 128 起长 8192，与全局区重叠 128 字节，
-// 单次收满缓冲会把最前面的全局变量盖掉。
-var LRT_RECVBUF: int = 65536
+// 收包缓冲大小。缓冲本身每线程一份（TCB 里懒分配，见 lrt_emit_recvbuf），
+// 不再放在 .data 里：多线程下会互相覆盖。
 var LRT_RECVBUF_SIZE: int = 32768
+
+// rax = 当前线程的接收缓冲（os.recv / recvByte / recvbuf 用）。
+// 首次使用时从堆上分配并清零（分配器是线程安全的），指针存在 TCB_RECVBUF。
+public fn void lrt_emit_recvbuf(Asm a){
+	var done = asm.asm_label(a)
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RCX)
+	asm.push_r(a, asm.RDX)
+	lrt_emit_tcb(a)
+	asm.mov_rm(a, asm.RBX, asm.RAX, TCB_RECVBUF)
+	asm.test_rr(a, asm.RBX, asm.RBX)
+	asm.jcc(a, asm.CC_NE, done, 0)
+	asm.mov_ri(a, asm.RAX, LRT_RECVBUF_SIZE + 1)
+	lrt_emit_alloc(a)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+	// 清零（分配器返回的是未初始化内存）
+	asm.mov_rr(a, asm.RCX, asm.RBX)
+	asm.add_ri(a, asm.RCX, LRT_RECVBUF_SIZE + 1)
+	var z = asm.asm_label(a)
+	asm.asm_bind(a, z)
+	asm.mov_ri(a, asm.RDX, 0)
+	asm.mov_br(a, asm.RBX, 0, asm.RDX)
+	asm.inc_r(a, asm.RBX)
+	asm.cmp_rr(a, asm.RBX, asm.RCX)
+	asm.jcc(a, asm.CC_L, z, 0)
+	asm.mov_rr(a, asm.RBX, asm.RCX)
+	asm.sub_ri(a, asm.RBX, LRT_RECVBUF_SIZE + 1)
+	lrt_emit_tcb(a)
+	asm.mov_mr(a, asm.RAX, TCB_RECVBUF, asm.RBX)
+	asm.asm_bind(a, done)
+	asm.mov_rr(a, asm.RAX, asm.RBX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RBX)
+}
 
 // ------------------------------------------------------------------
 // socket(AF_INET, SOCK_STREAM, 0) -> fd
@@ -279,21 +366,19 @@ fn void lrt_emit_socket(Asm a){
 //   in: rdi = fd, rsi = ip（网络字节序的 32 位）, rdx = port（网络字节序的 16 位）
 //   out: rax = 0 成功
 //
-// 先把 sockaddr_in 写进 .data，再调 connect。
+// sockaddr_in 写在栈上（16 字节），不用 .data 槽：多线程下会互相覆盖。
 // ------------------------------------------------------------------
 fn void lrt_emit_connect(Asm a){
 	if LRT_BARE {
 		asm.mov_ri(a, asm.RAX, -1)
 		return
 	}
-	var sa = lrt_slot(LRT_SOCKADDR)
 
 	asm.push_r(a, asm.RBX)
-	asm.push_r(a, asm.RSI)
-	asm.push_r(a, asm.RDX)
+	asm.sub_ri(a, asm.RSP, 16)
 
 	// sin_family = AF_INET（2 字节，主机序）
-	asm.mov_ri(a, asm.RBX, sa)
+	asm.mov_rr(a, asm.RBX, asm.RSP)
 	asm.mov_ri(a, asm.RCX, AF_INET)
 	asm.mov_mr(a, asm.RBX, 0, asm.RCX)      // 写 8 字节，覆盖 family+port
 	// port：低 16 位覆盖
@@ -307,16 +392,13 @@ fn void lrt_emit_connect(Asm a){
 	asm.mov_ri(a, asm.RCX, 0)
 	asm.mov_mr(a, asm.RBX, 8, asm.RCX)
 
-	asm.pop_r(a, asm.RDX)
-	asm.pop_r(a, asm.RSI)
-
 	// connect(fd, &sockaddr, 16)
 	asm.mov_ri(a, asm.RAX, SYS_CONNECT)
-	asm.mov_rr(a, asm.RDI, asm.RDI)
-	asm.mov_ri(a, asm.RSI, sa)
+	asm.mov_rr(a, asm.RSI, asm.RBX)
 	asm.mov_ri(a, asm.RDX, 16)
 	asm.syscall(a)
 
+	asm.add_ri(a, asm.RSP, 16)
 	asm.pop_r(a, asm.RBX)
 }
 
@@ -392,37 +474,23 @@ fn void lrt_emit_sendto(Asm a){
 		asm.mov_ri(a, asm.RAX, -1)
 		return
 	}
-	var sa = lrt_slot(LRT_SOCKADDR_UDP)
-
-	// rax / rbx / rcx / r9 都要用作临时，先把实参压栈
-	asm.push_r(a, asm.RBX)
-	asm.push_r(a, asm.RDI)
-	asm.push_r(a, asm.RSI)
-	asm.push_r(a, asm.RDX)
-	asm.push_r(a, asm.RCX)
-	asm.push_r(a, asm.R9)
-
-	asm.mov_ri(a, asm.RAX, sa)
-	asm.mov_ri(a, asm.RBX, AF_INET)
-	asm.shl_ri(a, asm.R9, 16)
-	asm.add_rr(a, asm.RBX, asm.R9)
-	asm.mov_mr(a, asm.RAX, 0, asm.RBX)       // family + port，顺带清掉 sin_addr
-	asm.mov_mr(a, asm.RAX, 4, asm.RCX)      // sin_addr
-	asm.mov_ri(a, asm.RBX, 0)
-	asm.mov_mr(a, asm.RAX, 8, asm.RBX)      // sin_zero
-
-	asm.pop_r(a, asm.R9)
-	asm.pop_r(a, asm.RCX)
-	asm.pop_r(a, asm.RDX)
-	asm.pop_r(a, asm.RSI)
-	asm.pop_r(a, asm.RDI)
-	asm.pop_r(a, asm.RBX)
+	// sockaddr_in 写在栈上（16 字节），用 r10 指着它（syscall 会破坏 r10，正好用完即弃）
+	asm.sub_ri(a, asm.RSP, 16)
+	asm.mov_rr(a, asm.R10, asm.RSP)
+	asm.mov_rr(a, asm.RAX, asm.R9)
+	asm.shl_ri(a, asm.RAX, 16)
+	asm.add_ri(a, asm.RAX, AF_INET)
+	asm.mov_mr(a, asm.R10, 0, asm.RAX)      // family + port，顺带清掉 sin_addr
+	asm.mov_mr(a, asm.R10, 4, asm.RCX)      // sin_addr
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.mov_mr(a, asm.R10, 8, asm.RAX)      // sin_zero
 
 	asm.mov_ri(a, asm.RAX, SYS_SENDTO)
+	asm.mov_rr(a, asm.R8, asm.R10)          // &sockaddr
 	asm.mov_ri(a, asm.R10, 0)               // flags
-	asm.mov_ri(a, asm.R8, sa)
 	asm.mov_ri(a, asm.R9, 16)
 	asm.syscall(a)
+	asm.add_ri(a, asm.RSP, 16)
 }
 
 // rand() -> [0, 2^31) 的密码学安全随机整数
@@ -442,8 +510,11 @@ fn void lrt_emit_rand(Asm a){
 	var fail = asm.asm_label(a)
 	var done = asm.asm_label(a)
 
+	// 随机数缓冲（[rsp+16]）与备用路径字符串（[rsp]）都放在栈上（32 字节）。
+	asm.sub_ri(a, asm.RSP, 32)
 	asm.mov_ri(a, asm.RAX, SYS_GETRANDOM)
-	asm.mov_ri(a, asm.RDI, lrt_slot(LRT_RANDBUF))
+	asm.mov_rr(a, asm.RDI, asm.RSP)
+	asm.add_ri(a, asm.RDI, 16)
 	asm.mov_ri(a, asm.RSI, 8)
 	asm.mov_ri(a, asm.RDX, 0)
 	asm.syscall(a)
@@ -453,7 +524,6 @@ fn void lrt_emit_rand(Asm a){
 	// "/dev/urandom" 不在 .data 里（没有现成的字节池），在栈上拼出来。
 	// 每个 dword 立即数都 < 2^31：编译器自己可能是 x86 的（int 只有 32 位），
 	// 后端源码里不能出现 64 位字面量。
-	asm.sub_ri(a, asm.RSP, 16)
 	asm.mov_rr(a, asm.RAX, asm.RSP)
 	asm.mov_mi(a, asm.RAX, 0, 0x7665642F)   // "/dev"
 	asm.mov_mi(a, asm.RAX, 4, 0x6E617275)   // "uran"
@@ -464,24 +534,26 @@ fn void lrt_emit_rand(Asm a){
 	asm.mov_ri(a, asm.RDX, 0)
 	asm.mov_ri(a, asm.R10, 0)
 	asm.syscall(a)
-	asm.add_ri(a, asm.RSP, 16)
 	asm.mov_rr(a, asm.RDI, asm.RAX)         // fd；syscall 不会动 rdi
 	asm.cmp_ri(a, asm.RAX, 0)
 	asm.jcc(a, asm.CC_L, fail, 0)
 	asm.mov_ri(a, asm.RAX, SYS_READ)
-	asm.mov_ri(a, asm.RSI, lrt_slot(LRT_RANDBUF))
+	asm.mov_rr(a, asm.RSI, asm.RSP)
+	asm.add_ri(a, asm.RSI, 16)
 	asm.mov_ri(a, asm.RDX, 8)
 	asm.syscall(a)
 	asm.mov_ri(a, asm.RAX, SYS_CLOSE)
 	asm.syscall(a)
 
 	asm.asm_bind(a, ok)
-	asm.mov_r_ea(a, asm.RAX, lrt_slot(LRT_RANDBUF))
+	asm.mov_rm(a, asm.RAX, asm.RSP, 16)
+	asm.add_ri(a, asm.RSP, 32)
 	asm.and_ri(a, asm.RAX, 0x7FFFFFFF)
 	asm.jmp_rel32(a, done, 0)
 
 	// 两条路都没拿到随机数：明确失败，不返回可预测的值
 	asm.asm_bind(a, fail)
+	asm.add_ri(a, asm.RSP, 32)
 	asm.mov_ri(a, asm.RAX, -1)
 	asm.asm_bind(a, done)
 }
@@ -512,16 +584,17 @@ fn void lrt_emit_poll(Asm a){
 		asm.mov_ri(a, asm.RAX, 0)
 		return
 	}
-	var pfd = lrt_slot(LRT_POLLFD)
-	asm.mov_ea_r(a, pfd, asm.RAX)                 // fd（高 4 字节为 0，随后被 events 覆盖）
+	// pollfd 放在栈上（16 字节），不用 .data 槽。
+	asm.sub_ri(a, asm.RSP, 16)
 	asm.mov_rr(a, asm.R10, asm.RDX)               // 先把 timeout 挪开：rdx 稍后要复用
-	asm.mov_ri(a, asm.RAX, pfd)
-	asm.mov_mi(a, asm.RAX, 4, 1)                  // events = POLLIN, revents = 0
-	asm.mov_rr(a, asm.RDI, asm.RAX)
+	asm.mov_mr(a, asm.RSP, 0, asm.RAX)            // fd
+	asm.mov_mi(a, asm.RSP, 4, 1)                  // events = POLLIN, revents = 0
+	asm.mov_rr(a, asm.RDI, asm.RSP)
 	asm.mov_ri(a, asm.RSI, 1)
 	asm.mov_rr(a, asm.RDX, asm.R10)
 	asm.mov_ri(a, asm.RAX, SYS_POLL)
 	asm.syscall(a)
+	asm.add_ri(a, asm.RSP, 16)
 }
 
 // ------------------------------------------------------------------

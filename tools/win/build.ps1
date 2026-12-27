@@ -109,7 +109,7 @@ if ($Test) {
     New-Item -ItemType Directory -Path (Join-Path $Build 'rt') -Force | Out-Null
     foreach ($arch in @('x64', 'x86')) {
         $cc = Join-Path $Build "pg-$arch.exe"
-        foreach ($t in @('lpi', 'asm_t', 'i64', 'net_hash', 'net_aes', 'sb', 'x25519_t', 'hkdf_t', 'p256_t', 'p256e')) {
+        foreach ($t in @('lpi', 'asm_t', 'i64', 'net_hash', 'net_aes', 'sb', 'x25519_t', 'hkdf_t', 'p256_t', 'p256e', 'co', 'thread', 'sched')) {
             if ($arch -eq 'x86' -and $t -eq 'i64') { continue }
             $out = Join-Path $Build "rt\$t-$arch.exe"
             Remove-Item $out -Force -ErrorAction SilentlyContinue
@@ -127,6 +127,12 @@ if ($Test) {
     New-Item -ItemType Directory -Path $iso -Force | Out-Null
     $isoSrc = Join-Path $iso 'no_import.pg'
     @'
+fn void co_add(int a){
+	co.yield(a + 10)
+}
+fn void ch_send(int h){
+	chan.send(os.arrayAt(h), 42)
+}
 fn void main(){
 	var h = sha256.hex32(sha256.sha256_str("abc"))
 	var k = bytes.unhex("000102030405060708090a0b0c0d0e0f")
@@ -134,7 +140,16 @@ fn void main(){
 	var ct = gcm.encrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), bytes.from_str("hi"))
 	var pt = gcm.decrypt(ctx, bytes.new_bytes(12), bytes.new_bytes(0), ct)
 	var bc = pasm.assemble("nop\nret\n", 0, 32)
-	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && bc.len() == 2 {
+	var c = co.create(co_add, 5)
+	var cr = co.resume(c, 0)
+	co.destroy(c)
+	var ch = chan.make(1)
+	sched.set_workers(2)
+	sched.go(ch_send, os.handleOf(ch))
+	var out: int[:] = [0]
+	var got = chan.recv(ch, out)
+	sched.wait_all()
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && bc.len() == 2 && cr == 15 && got == 1 && out[0] == 42 {
 		os.print("EMBED_OK\n")
 		return
 	}

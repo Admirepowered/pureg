@@ -1,0 +1,358 @@
+// 调度器测试：大量任务原子累加、channel 汇聚、有界 channel、乒乓、sleep 顺序、嵌套 yield、
+// 任务里 go、线程与任务通过 channel 互通、try_send/try_recv/close。
+// 退出码 = 失败数
+import conc.co
+import conc.sync
+import conc.chan
+import conc.sched
+
+var FAILS: int = 0
+
+fn void check(string tag, int got, int want){
+	if got == want {
+		os.print("OK   ")
+	} else {
+		FAILS = FAILS + 1
+		os.print("FAIL ")
+	}
+	os.print(tag)
+	os.print(" got=")
+	os.printInt(got)
+	os.print(" want=")
+	os.printInt(want)
+	os.print("\n")
+}
+
+// ---- 1. 1000 个任务原子累加 ----
+var CNT: int[:] = []
+
+fn void adder(int arg){
+	var i = 0
+	while i < 100 {
+		os.atomicAdd(os.addr(CNT, 0), 1)
+		if i == 50 {
+			sched.yield()
+		}
+		i = i + 1
+	}
+}
+
+fn void test_many(){
+	CNT = []
+	CNT.push(0)
+	var k = 0
+	while k < 1000 {
+		sched.go(adder, k)
+		k = k + 1
+	}
+	sched.wait_all()
+	check("1000 tasks", CNT[0], 100000)
+	check("live after wait_all", sched.live(), 0)
+	check("workers started", sched.workers() >= 1, 1)
+}
+
+// ---- 2. channel 汇聚：10 个生产者 × 100 个值，一个消费者求和 ----
+var SUM_CH: int[:] = []
+
+fn void producer(int id){
+	var i = 1
+	while i <= 100 {
+		chan.send(CH, id * 1000 + i)
+		i = i + 1
+	}
+}
+var CH: int[:] = []
+
+fn void consumer(int arg){
+	var out: int[:] = []
+	out.push(0)
+	var n = 0
+	while n < 1000 {
+		if chan.recv(CH, out) == 1 {
+			os.atomicAdd(os.addr(SUM_CH, 0), out[0])
+			n = n + 1
+		}
+	}
+}
+
+fn void test_fanin(){
+	var c = chan.make(16)
+	CH = c
+	SUM_CH = []
+	SUM_CH.push(0)
+	sched.go(consumer, 0)
+	var k = 0
+	while k < 10 {
+		sched.go(producer, k)
+		k = k + 1
+	}
+	sched.wait_all()
+	// Σ_k Σ_i (k*1000 + i) = 1000 * (0+1+...+9) * 100 ... 逐项：k*1000 出现 100 次，i 从 1 到 100
+	var want = 0
+	var k2 = 0
+	while k2 < 10 {
+		want = want + k2 * 1000 * 100 + 5050
+		k2 = k2 + 1
+	}
+	check("fan-in sum", SUM_CH[0], want)
+	check("channel drained", chan.count(CH), 0)
+}
+
+// ---- 3. 有界 channel：容量 2，500 个值顺序不变 ----
+var ORDER_OK: int[:] = []
+
+fn void bconsumer(int arg){
+	var out: int[:] = []
+	out.push(0)
+	var n = 0
+	while n < 500 {
+		if chan.recv(BC, out) == 1 {
+			if out[0] != n {
+				os.atomicAdd(os.addr(ORDER_OK, 0), 1)
+			}
+			n = n + 1
+		}
+	}
+}
+var BC: int[:] = []
+
+fn void test_bounded(){
+	var c = chan.make(2)
+	BC = c
+	ORDER_OK = []
+	ORDER_OK.push(0)
+	sched.go(bconsumer, 0)
+	var i = 0
+	while i < 500 {
+		// 主线程（根上下文）发送，任务接收：同一 API 两边都能用
+		if chan.send(c, i) != 1 {
+			ORDER_OK[0] = ORDER_OK[0] + 1000
+		}
+		i = i + 1
+	}
+	sched.wait_all()
+	check("bounded order", ORDER_OK[0], 0)
+}
+
+// ---- 4. 无缓冲 channel 乒乓 10000 次 ----
+var PINGS: int = 0
+var PC: int[:] = []
+var QC: int[:] = []
+
+fn void ponger(int arg){
+	var out: int[:] = []
+	out.push(0)
+	var i = 0
+	while i < 10000 {
+		if chan.recv(PC, out) != 1 { return }
+		chan.send(QC, out[0] + 1)
+		i = i + 1
+	}
+}
+
+fn void pinger(int arg){
+	var out: int[:] = []
+	out.push(0)
+	var i = 0
+	var last = 0
+	while i < 10000 {
+		chan.send(PC, i)
+		if chan.recv(QC, out) != 1 { return }
+		last = out[0]
+		i = i + 1
+	}
+	PINGS = last
+}
+
+fn void test_pingpong(){
+	var pc = chan.make(0)
+	var qc = chan.make(0)
+	PC = pc
+	QC = qc
+	sched.go(ponger, 0)
+	sched.go(pinger, 0)
+	sched.wait_all()
+	check("ping-pong last", PINGS, 10000)
+}
+
+// ---- 5. sleep_ms 完成顺序 ----
+var FIN: int[:] = []
+var FIN_LOCK: int[:] = []
+
+fn void sleeper(int ms){
+	sched.sleep_ms(ms)
+	sync.lock(FIN_LOCK)
+	FIN.push(ms)
+	sync.unlock(FIN_LOCK)
+}
+
+fn void test_sleep(){
+	FIN = []
+	FIN_LOCK = sync.mutex_new()
+	sched.go(sleeper, 70)
+	sched.go(sleeper, 40)
+	sched.go(sleeper, 10)
+	var t0 = os.nowMs()
+	sched.wait_all()
+	var dt = os.nowMs() - t0
+	var order = 0
+	if FIN.len() == 3 {
+		order = FIN[0] * 10000 + FIN[1] * 100 + FIN[2]
+	}
+	check("sleep order", order, 104070)
+	check("slept long enough", dt >= 60, 1)
+}
+
+// ---- 6. 嵌套 yield + 任务里 go ----
+var NEST: int[:] = []
+
+fn int rec(int n){
+	if n == 0 {
+		sched.yield()
+		return 1
+	}
+	return rec(n - 1) + 1
+}
+
+fn void spawner(int arg){
+	var child: int[:] = []
+	child.push(os.handleOf(sched.go(rec, arg)))
+	sched.yield()
+	child.push(os.handleOf(sched.go(rec, arg + 1)))
+	sched.yield()
+	// 等子任务结束
+	var k = 0
+	while k < child.len() {
+		var t = os.arrayAt(child[k])
+		while t[1] != sched.T_DEAD {
+			sched.yield()
+		}
+		os.atomicAdd(os.addr(NEST, 0), 1)
+		k = k + 1
+	}
+}
+
+fn void test_nested(){
+	NEST = []
+	NEST.push(0)
+	var k = 0
+	while k < 20 {
+		sched.go(spawner, k)
+		k = k + 1
+	}
+	sched.wait_all()
+	check("nested children done", NEST[0], 40)
+	check("nested live", sched.live(), 0)
+}
+
+// ---- 7. 线程 <-> 任务 通过 channel 互通 ----
+var TC: int[:] = []
+var T_SUM: int[:] = []
+
+fn void thread_sender(int arg){
+	var i = 1
+	while i <= 2000 {
+		chan.send(TC, i)
+		i = i + 1
+	}
+	chan.close(TC)
+}
+
+fn void task_receiver(int arg){
+	var out: int[:] = []
+	out.push(0)
+	while chan.recv(TC, out) == 1 {
+		os.atomicAdd(os.addr(T_SUM, 0), out[0])
+	}
+}
+
+fn void thread_receiver(int arg){
+	var out: int[:] = []
+	out.push(0)
+	while chan.recv(TC, out) == 1 {
+		os.atomicAdd(os.addr(T_SUM, 0), out[0] * 2)
+	}
+}
+
+fn void task_sender(int n){
+	var i = 1
+	while i <= 2000 {
+		chan.send(TC, i)
+		i = i + 1
+	}
+	chan.close(TC)
+}
+
+fn void test_thread_task_chan(){
+	// 线程发（根上下文 futex 阻塞），任务收
+	var c = chan.make(3)
+	TC = c
+	T_SUM = []
+	T_SUM.push(0)
+	sched.go(task_receiver, 0)
+	var th = sync.thread_start(thread_sender, 0)
+	sync.thread_join(th)
+	sched.wait_all()
+	check("thread->task sum", T_SUM[0], 2000 * 2001 / 2)
+
+	// 任务发，线程收
+	c = chan.make(0)
+	TC = c
+	T_SUM = []
+	T_SUM.push(0)
+	sched.go(task_sender, 2000)
+	var th2 = sync.thread_start(thread_receiver, 0)
+	sync.thread_join(th2)
+	sched.wait_all()
+	check("task->thread sum", T_SUM[0], 2000 * 2001)
+}
+
+// ---- 8. try_send / try_recv / close ----
+fn void test_try(){
+	var c = chan.make(1)
+	var out: int[:] = []
+	out.push(0)
+	check("try_recv empty", chan.try_recv(c, out), 0)
+	check("try_send", chan.try_send(c, 7), 1)
+	check("try_send full", chan.try_send(c, 8), 0)
+	check("try_recv", chan.try_recv(c, out), 1)
+	check("try_recv value", out[0], 7)
+	check("count", chan.count(c), 0)
+	chan.close(c)
+	check("closed", chan.closed(c), 1)
+	check("send after close", chan.send(c, 1), 0)
+	check("recv after close", chan.recv(c, out), 0)
+	check("try_send after close", chan.try_send(c, 1), 0)
+	// 关闭唤醒等待中的接收者
+	var c2 = chan.make(0)
+	sched.go(wait_then_flag, os.handleOf(c2))
+	chan.close(c2)
+	sched.wait_all()
+	check("close wakes waiter", CLOSED_SEEN, 1)
+}
+
+var CLOSED_SEEN: int = 0
+
+fn void wait_then_flag(int ch){
+	var out: int[:] = []
+	out.push(0)
+	if chan.recv(os.arrayAt(ch), out) == 0 {
+		CLOSED_SEEN = 1
+	}
+}
+
+fn void main(){
+	sched.set_workers(4)
+	test_many()
+	test_fanin()
+	test_bounded()
+	test_pingpong()
+	test_sleep()
+	test_nested()
+	test_thread_task_chan()
+	test_try()
+	os.print("sched: fails=")
+	os.printInt(FAILS)
+	os.print("\n")
+	os.exit(FAILS)
+}

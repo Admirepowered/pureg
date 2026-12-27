@@ -72,88 +72,83 @@ var S384_H0L: int[:] = [
 	0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4
 ]
 
-var S5_WH: int[:] = []
-var S5_WL: int[:] = []
-var A64_H: int = 0
-var A64_L: int = 0
-var R64_H: int = 0
-var R64_L: int = 0
+// 64 位运算的输出放在调用方给的 2 元素数组 o 里（o[0] 高 32 位，o[1] 低 32 位），
+// 不用模块全局当返回值：多线程 / 协程并发哈希会互相覆盖。所有状态都在栈/参数上。
 
-// (ah, al) + (bh, bl) -> (A64_H, A64_L)
-fn void add64(int ah, int al, int bh, int bl){
+// (ah, al) + (bh, bl) -> (o[0], o[1])
+fn void add64(int[:] o, int ah, int al, int bh, int bl){
 	var s0 = (al & 0xFFFF) + (bl & 0xFFFF)
 	var s1 = ((al >>> 16) & 0xFFFF) + ((bl >>> 16) & 0xFFFF) + (s0 >>> 16)
-	A64_L = ((s0 & 0xFFFF) | ((s1 & 0xFFFF) << 16)) & 0xFFFFFFFF
-	A64_H = (ah + bh + (s1 >>> 16)) & 0xFFFFFFFF
+	o[1] = ((s0 & 0xFFFF) | ((s1 & 0xFFFF) << 16)) & 0xFFFFFFFF
+	o[0] = (ah + bh + (s1 >>> 16)) & 0xFFFFFFFF
 }
 
-// 64 位循环右移 n 位（1 <= n <= 63, n != 32）-> (R64_H, R64_L)
-fn void rotr64(int hi, int lo, int n){
+// 64 位循环右移 n 位（1 <= n <= 63, n != 32）-> (o[0], o[1])
+fn void rotr64(int[:] o, int hi, int lo, int n){
 	hi = hi & 0xFFFFFFFF
 	lo = lo & 0xFFFFFFFF
 	if n < 32 {
 		var r = 32 - n
-		R64_H = ((hi >>> n) | (lo << r)) & 0xFFFFFFFF
-		R64_L = ((lo >>> n) | (hi << r)) & 0xFFFFFFFF
+		o[0] = ((hi >>> n) | (lo << r)) & 0xFFFFFFFF
+		o[1] = ((lo >>> n) | (hi << r)) & 0xFFFFFFFF
 	} else {
 		var k = n - 32
 		var r2 = 32 - k
-		R64_H = ((lo >>> k) | (hi << r2)) & 0xFFFFFFFF
-		R64_L = ((hi >>> k) | (lo << r2)) & 0xFFFFFFFF
+		o[0] = ((lo >>> k) | (hi << r2)) & 0xFFFFFFFF
+		o[1] = ((hi >>> k) | (lo << r2)) & 0xFFFFFFFF
 	}
 }
 
-// 64 位逻辑右移 n 位（1 <= n <= 31）-> (R64_H, R64_L)
-fn void shr64(int hi, int lo, int n){
+// 64 位逻辑右移 n 位（1 <= n <= 31）-> (o[0], o[1])
+fn void shr64(int[:] o, int hi, int lo, int n){
 	hi = hi & 0xFFFFFFFF
 	lo = lo & 0xFFFFFFFF
 	var r = 32 - n
-	R64_H = (hi >>> n) & 0xFFFFFFFF
-	R64_L = ((lo >>> n) | (hi << r)) & 0xFFFFFFFF
+	o[0] = (hi >>> n) & 0xFFFFFFFF
+	o[1] = ((lo >>> n) | (hi << r)) & 0xFFFFFFFF
 }
 
 // 处理 m[off, off+128)，状态 (hh, hl) 是 8 对 32 位字
 fn void block(int[:] hh, int[:] hl, int[:] m, int off){
-	if S5_WH.len() == 0 {
-		S5_WH = bytes.new_bytes(80)
-		S5_WL = bytes.new_bytes(80)
-	}
+	var o: int[:] = bytes.new_bytes(2)
+	var wh: int[:] = bytes.new_bytes(80)
+	var wl: int[:] = bytes.new_bytes(80)
 	var i = 0
 	while i < 16 {
-		S5_WH[i] = bytes.get32(m, off + i * 8) & 0xFFFFFFFF
-		S5_WL[i] = bytes.get32(m, off + i * 8 + 4) & 0xFFFFFFFF
+		wh[i] = bytes.get32(m, off + i * 8) & 0xFFFFFFFF
+		wl[i] = bytes.get32(m, off + i * 8 + 4) & 0xFFFFFFFF
 		i = i + 1
 	}
 	while i < 80 {
-		var xh = S5_WH[i - 15]
-		var xl = S5_WL[i - 15]
-		rotr64(xh, xl, 1)
-		var s0h = R64_H
-		var s0l = R64_L
-		rotr64(xh, xl, 8)
-		s0h = s0h ^ R64_H
-		s0l = s0l ^ R64_L
-		shr64(xh, xl, 7)
-		s0h = s0h ^ R64_H
-		s0l = s0l ^ R64_L
+		var xh = wh[i - 15]
+		var xl = wl[i - 15]
+		rotr64(o, xh, xl, 1)
+		var s0h = o[0]
+		var s0l = o[1]
+		rotr64(o, xh, xl, 8)
+		s0h = s0h ^ o[0]
+		s0l = s0l ^ o[1]
+		shr64(o, xh, xl, 7)
+		s0h = s0h ^ o[0]
+		s0l = s0l ^ o[1]
 
-		var yh = S5_WH[i - 2]
-		var yl = S5_WL[i - 2]
-		rotr64(yh, yl, 19)
-		var s1h = R64_H
-		var s1l = R64_L
-		rotr64(yh, yl, 61)
-		s1h = s1h ^ R64_H
-		s1l = s1l ^ R64_L
-		shr64(yh, yl, 6)
-		s1h = s1h ^ R64_H
-		s1l = s1l ^ R64_L
+		var yh = wh[i - 2]
+		var yl = wl[i - 2]
+		rotr64(o, yh, yl, 19)
+		var s1h = o[0]
+		var s1l = o[1]
+		rotr64(o, yh, yl, 61)
+		s1h = s1h ^ o[0]
+		s1l = s1l ^ o[1]
+		shr64(o, yh, yl, 6)
+		s1h = s1h ^ o[0]
+		s1l = s1l ^ o[1]
 
-		add64(S5_WH[i - 16], S5_WL[i - 16], s0h, s0l)
-		add64(A64_H, A64_L, S5_WH[i - 7], S5_WL[i - 7])
-		add64(A64_H, A64_L, s1h, s1l)
-		S5_WH[i] = A64_H
-		S5_WL[i] = A64_L
+		add64(o, wh[i - 16], wl[i - 16], s0h, s0l)
+		add64(o, o[0], o[1], wh[i - 7], wl[i - 7])
+		add64(o, o[0], o[1], s1h, s1l)
+		wh[i] = o[0]
+		wl[i] = o[1]
 		i = i + 1
 	}
 
@@ -168,64 +163,64 @@ fn void block(int[:] hh, int[:] hl, int[:] m, int off){
 
 	i = 0
 	while i < 80 {
-		rotr64(eh, el, 14)
-		var s1h = R64_H
-		var s1l = R64_L
-		rotr64(eh, el, 18)
-		s1h = s1h ^ R64_H
-		s1l = s1l ^ R64_L
-		rotr64(eh, el, 41)
-		s1h = s1h ^ R64_H
-		s1l = s1l ^ R64_L
+		rotr64(o, eh, el, 14)
+		var s1h = o[0]
+		var s1l = o[1]
+		rotr64(o, eh, el, 18)
+		s1h = s1h ^ o[0]
+		s1l = s1l ^ o[1]
+		rotr64(o, eh, el, 41)
+		s1h = s1h ^ o[0]
+		s1l = s1l ^ o[1]
 
 		var chh = (eh & fh) ^ ((eh ^ 0xFFFFFFFF) & gh)
 		var chl = (el & fl) ^ ((el ^ 0xFFFFFFFF) & gl)
 
-		add64(h8h, h8l, s1h, s1l)
-		add64(A64_H, A64_L, chh, chl)
-		add64(A64_H, A64_L, S5_KH[i], S5_KL[i])
-		add64(A64_H, A64_L, S5_WH[i], S5_WL[i])
-		var t1h = A64_H
-		var t1l = A64_L
+		add64(o, h8h, h8l, s1h, s1l)
+		add64(o, o[0], o[1], chh, chl)
+		add64(o, o[0], o[1], S5_KH[i], S5_KL[i])
+		add64(o, o[0], o[1], wh[i], wl[i])
+		var t1h = o[0]
+		var t1l = o[1]
 
-		rotr64(ah, al, 28)
-		var s0h = R64_H
-		var s0l = R64_L
-		rotr64(ah, al, 34)
-		s0h = s0h ^ R64_H
-		s0l = s0l ^ R64_L
-		rotr64(ah, al, 39)
-		s0h = s0h ^ R64_H
-		s0l = s0l ^ R64_L
+		rotr64(o, ah, al, 28)
+		var s0h = o[0]
+		var s0l = o[1]
+		rotr64(o, ah, al, 34)
+		s0h = s0h ^ o[0]
+		s0l = s0l ^ o[1]
+		rotr64(o, ah, al, 39)
+		s0h = s0h ^ o[0]
+		s0l = s0l ^ o[1]
 
 		var majh = (ah & bh) ^ (ah & ch) ^ (bh & ch)
 		var majl = (al & bl) ^ (al & cl) ^ (bl & cl)
 
-		add64(s0h, s0l, majh, majl)
-		var t2h = A64_H
-		var t2l = A64_L
+		add64(o, s0h, s0l, majh, majl)
+		var t2h = o[0]
+		var t2l = o[1]
 
 		h8h = gh  h8l = gl
 		gh = fh   gl = fl
 		fh = eh   fl = el
-		add64(dh, dl, t1h, t1l)
-		eh = A64_H  el = A64_L
+		add64(o, dh, dl, t1h, t1l)
+		eh = o[0]  el = o[1]
 		dh = ch   dl = cl
 		ch = bh   cl = bl
 		bh = ah   bl = al
-		add64(t1h, t1l, t2h, t2l)
-		ah = A64_H  al = A64_L
+		add64(o, t1h, t1l, t2h, t2l)
+		ah = o[0]  al = o[1]
 		i = i + 1
 	}
 
-	add64(hh[0], hl[0], ah, al)   hh[0] = A64_H  hl[0] = A64_L
-	add64(hh[1], hl[1], bh, bl)   hh[1] = A64_H  hl[1] = A64_L
-	add64(hh[2], hl[2], ch, cl)   hh[2] = A64_H  hl[2] = A64_L
-	add64(hh[3], hl[3], dh, dl)   hh[3] = A64_H  hl[3] = A64_L
-	add64(hh[4], hl[4], eh, el)   hh[4] = A64_H  hl[4] = A64_L
-	add64(hh[5], hl[5], fh, fl)   hh[5] = A64_H  hl[5] = A64_L
-	add64(hh[6], hl[6], gh, gl)   hh[6] = A64_H  hl[6] = A64_L
-	add64(hh[7], hl[7], h8h, h8l) hh[7] = A64_H  hl[7] = A64_L
+	add64(o, hh[0], hl[0], ah, al)   hh[0] = o[0]  hl[0] = o[1]
+	add64(o, hh[1], hl[1], bh, bl)   hh[1] = o[0]  hl[1] = o[1]
+	add64(o, hh[2], hl[2], ch, cl)   hh[2] = o[0]  hl[2] = o[1]
+	add64(o, hh[3], hl[3], dh, dl)   hh[3] = o[0]  hl[3] = o[1]
+	add64(o, hh[4], hl[4], eh, el)   hh[4] = o[0]  hl[4] = o[1]
+	add64(o, hh[5], hl[5], fh, fl)   hh[5] = o[0]  hl[5] = o[1]
+	add64(o, hh[6], hl[6], gh, gl)   hh[6] = o[0]  hl[6] = o[1]
+	add64(o, hh[7], hl[7], h8h, h8l) hh[7] = o[0]  hl[7] = o[1]
 }
 
 fn int[:] digest(int[:] m, int off, int n, int[:] h0h, int[:] h0l, int outlen){

@@ -13,7 +13,10 @@ var MUL9: int[:] = []
 var MUL11: int[:] = []
 var MUL13: int[:] = []
 var MUL14: int[:] = []
-var READY: int = 0
+// 惰性初始化状态（单元素数组，好取地址）：0 未初始化 / 1 正在初始化 / 2 完成。
+// 用原子 CAS 抢占，别的线程等它变成 2 —— 多线程 / 协程下同时用到 AES 也不会
+// 看到半初始化的表。
+var READY: int[:] = [0]
 
 // x 乘以 2，模 x^8 + x^4 + x^3 + x + 1
 fn int xtime(int x){
@@ -36,7 +39,14 @@ fn int gmul(int a, int b){
 }
 
 fn void init_tables(){
-	if READY == 1 { return }
+	var st = os.addr(READY, 0)
+	if os.load(st) == 2 { return }
+	if !os.atomicCas(st, 0, 1) {
+		while os.load(st) != 2 {
+			os.futexWait(st, 1)
+		}
+		return
+	}
 	SBOX = bytes.new_bytes(256)
 	INV_SBOX = bytes.new_bytes(256)
 	MUL9 = bytes.new_bytes(256)
@@ -76,7 +86,8 @@ fn void init_tables(){
 		MUL14[i] = gmul(i, 14)
 		i = i + 1
 	}
-	READY = 1
+	os.store(st, 2)
+	os.futexWake(st, -1)
 }
 
 // 密钥扩展：16 字节密钥 -> 44 个 32 位字

@@ -1,0 +1,653 @@
+// ===================================================================
+// plat/linux/lrt_conc.pg — Linux 线程 / 协程运行时片段（无 libc，直接 syscall）
+//
+// 与 plat/win/rt_conc.pg 对应，片段入口约定相同：
+//   rax = arg1，rcx = arg2，rdx = arg3；结果在 rax。
+// 除 rax / r8-r11 外保持所有寄存器（用到的都压栈）。
+//
+// 线程控制块（TCB）：每线程一个 512 字节的块，fs 段基址就指向它
+// （主线程在入口桩里 arch_prctl(ARCH_SET_FS)；新线程 clone(CLONE_SETTLS)），
+// 所以 os.tcb() 就是一条 mov rax, fs:[0]。布局见 TCB_* 常量。
+//
+// 线程：clone(CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|CHILD_CLEARTID)，
+// 栈用 mmap（惰性提交）+ PROT_NONE 保护页；join 用 futex 等 TCB 里的 tid
+// 被内核清零（CLONE_CHILD_CLEARTID），然后 munmap 栈。
+// 协程切换必须保存全部通用寄存器：用户函数不保存任何被调用者寄存器。
+// ===================================================================
+
+import arch.asm
+import plat.linux.lrt
+
+// TCB 布局与 lrt.lrt_emit_tcb（取当前线程 TCB 地址）都在 plat.linux.lrt 里定义
+
+
+// syscall 号
+var SYS_THREAD_EXIT: int = 60
+var SYS_FUTEX: int = 202
+var SYS_CLONE: int = 56
+var SYS_MPROTECT: int = 10
+var SYS_MUNMAP: int = 11
+var SYS_ARCH_PRCTL: int = 158
+var SYS_GETTID: int = 186
+var SYS_NANOSLEEP: int = 35
+var SYS_CLOCK_GETTIME: int = 228
+var SYS_SCHED_GETAFFINITY: int = 204
+
+var FUTEX_WAIT_PRIVATE: int = 128
+var FUTEX_WAKE_PRIVATE: int = 129
+var ARCH_SET_FS: int = 0x1002
+// VM 0x100 | FS 0x200 | FILES 0x400 | SIGHAND 0x800 | THREAD 0x10000
+// | SYSVSEM 0x40000 | SETTLS 0x80000 | PARENT_SETTID 0x100000
+// | CHILD_CLEARTID 0x200000 | CHILD_SETTID 0x1000000
+// （由内核在唤醒子线程前写入 TCB_TID，避免父线程晚写盖掉子线程退出时的清零，
+// 也保证子线程首条指令即可读到非零 threadId）
+var CLONE_FLAGS: int = 0x13D0F00
+
+// 栈：线程 8MB + 保护页；协程同上（惰性提交，按需驻留）
+var STACK_BYTES: int = 0x800000
+var GUARD_BYTES: int = 0x1000
+var PROT_NONE: int = 0
+var MAP_PRIVATE_ANON: int = 0x22
+
+// 协程初始 sp 到栈顶的距离：帧本身需要 136（15 个寄存器 + fn + finish），
+// 取 152 让 finish 入口处的 [rbp+8] 仍落在映射内，且 sp0 ≡ 8 (mod 16)，
+// 入口函数的 rsp 与普通 call 进入时一致。
+var CO_TOP_GAP: int = 152
+
+// ------------------------------------------------------------------
+// TCB
+// ------------------------------------------------------------------
+
+
+// 入口桩：分配主线程 TCB，arch_prctl 把 fs 基址设成它，记下 tid。
+fn void lrt_conc_emit_tcb_init(Asm a){
+	asm.push_r(a, asm.RBX)
+	asm.mov_ri(a, asm.RAX, lrt.TCB_SIZE)
+	lrt.lrt_emit_alloc(a)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+	asm.mov_mr(a, asm.RBX, lrt.TCB_SELF, asm.RBX)
+	asm.mov_ri(a, asm.RCX, -1)
+	asm.mov_mr(a, asm.RBX, lrt.TCB_WORKER, asm.RCX)
+	asm.xor_rr(a, asm.RCX, asm.RCX)
+	asm.mov_mr(a, asm.RBX, lrt.TCB_STACK, asm.RCX)
+	asm.mov_mr(a, asm.RBX, lrt.TCB_RECVBUF, asm.RCX)
+	asm.mov_ri(a, asm.RAX, SYS_ARCH_PRCTL)
+	asm.mov_ri(a, asm.RDI, ARCH_SET_FS)
+	asm.mov_rr(a, asm.RSI, asm.RBX)
+	asm.syscall(a)
+	asm.mov_ri(a, asm.RAX, SYS_GETTID)
+	asm.syscall(a)
+	asm.mov_mr(a, asm.RBX, lrt.TCB_TID, asm.RAX)
+	asm.pop_r(a, asm.RBX)
+}
+
+// ------------------------------------------------------------------
+// 内存 / 原子操作 / futex
+// ------------------------------------------------------------------
+
+// os.addr(arr, i)：rax = arr，rcx = i -> rax = &arr[i]
+fn void lrt_conc_emit_addr(Asm a){
+	asm.mov_rm(a, asm.RAX, asm.RAX, 8)
+	asm.shl_ri(a, asm.RCX, 3)
+	asm.add_rr(a, asm.RAX, asm.RCX)
+}
+
+// os.load(p)：rax = p -> rax = [p]
+fn void lrt_conc_emit_load(Asm a){
+	asm.mov_rm(a, asm.RAX, asm.RAX, 0)
+}
+
+// os.store(p, v)：rax = p，rcx = v
+fn void lrt_conc_emit_store(Asm a){
+	asm.mov_mr(a, asm.RAX, 0, asm.RCX)
+}
+
+// os.atomicAdd(p, d)：rax = p，rcx = d -> rax = 旧值（lock xadd）
+fn void lrt_conc_emit_atomic_add(Asm a){
+	asm.b8(a, 0xF0)
+	asm.rex_w(a, 0, 0)
+	asm.b8(a, 0x0F)
+	asm.b8(a, 0xC1)
+	asm.b8(a, 0x08)                          // [rax], rcx
+	asm.mov_rr(a, asm.RAX, asm.RCX)
+}
+
+// os.atomicXchg(p, v)：rax = p，rcx = v -> rax = 旧值
+fn void lrt_conc_emit_atomic_xchg(Asm a){
+	asm.rex_w(a, 0, 0)
+	asm.b8(a, 0x87)
+	asm.b8(a, 0x08)
+	asm.mov_rr(a, asm.RAX, asm.RCX)
+}
+
+// os.atomicCas(p, expect, new)：rax = p，rcx = expect，rdx = new -> rax = 0/1
+fn void lrt_conc_emit_atomic_cas(Asm a){
+	asm.push_r(a, asm.RCX)
+	asm.push_r(a, asm.RDX)
+	asm.b8(a, 0x48)
+	asm.b8(a, 0x91)                       // xchg rax, rcx：rax = expect，rcx = p
+	asm.b8(a, 0x48)
+	asm.b8(a, 0x87)
+	asm.b8(a, 0xCA)                       // xchg rcx, rdx：rcx = new，rdx = p
+	asm.b8(a, 0xF0)
+	asm.rex_w(a, 0, 0)
+	asm.b8(a, 0x0F)
+	asm.b8(a, 0xB1)
+	asm.b8(a, 0x0A)                       // lock cmpxchg [rdx], rcx
+	asm.b8(a, 0x0F)
+	asm.b8(a, 0x94)
+	asm.b8(a, 0xC0)                       // sete al
+	asm.b8(a, 0x0F)
+	asm.b8(a, 0xB6)
+	asm.b8(a, 0xC0)                       // movzx eax, al
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RCX)
+}
+
+// os.futexWait(p, expect)：rax = p，rcx = expect -> rax = 0 被唤醒 / -1 出错
+// futex(p, FUTEX_WAIT_PRIVATE, expect, NULL, NULL, 0)
+fn void lrt_conc_emit_futex_wait(Asm a){
+	var ok = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RCX)
+	asm.mov_rr(a, asm.RDI, asm.RAX)
+	asm.mov_rr(a, asm.RDX, asm.RCX)
+	asm.mov_ri(a, asm.RSI, FUTEX_WAIT_PRIVATE)
+	asm.xor_rr(a, asm.R10, asm.R10)
+	asm.xor_rr(a, asm.R8, asm.R8)
+	asm.xor_rr(a, asm.R9, asm.R9)
+	asm.mov_ri(a, asm.RAX, SYS_FUTEX)
+	asm.syscall(a)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_GE, ok, 0)
+	asm.mov_ri(a, asm.RAX, -1)
+	asm.jmp_rel32(a, done, 0)
+	asm.asm_bind(a, ok)
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.asm_bind(a, done)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RDI)
+}
+
+// os.futexWaitMs(p, expect, ms)：rax = p，rcx = expect，rdx = 超时毫秒
+//   -> 0 被唤醒或值已变 / 1 超时 / -1 出错
+// futex(p, FUTEX_WAIT_PRIVATE, expect, &ts, NULL, 0)，ts 在栈上。
+fn void lrt_conc_emit_futex_wait_ms(Asm a){
+	var ok = asm.asm_label(a)
+	var tmo = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RCX)
+	asm.mov_rr(a, asm.RDI, asm.RAX)            // rdi = p（保存调用方的 rdi 之后）
+	// 栈：[rsp]=rcx(expect) [8]=rdx(ms) [16]=rsi [24]=rdi(调用方的) [32]=rbx
+	asm.sub_ri(a, asm.RSP, 16)                 // timespec{tv_sec, tv_nsec}
+	asm.mov_rm(a, asm.RAX, asm.RSP, 8 + 16)    // ms
+	var ms_ok = asm.asm_label(a)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_GE, ms_ok, 0)
+	asm.xor_rr(a, asm.RAX, asm.RAX)
+	asm.asm_bind(a, ms_ok)
+	asm.xor_rr(a, asm.RDX, asm.RDX)
+	asm.mov_ri(a, asm.RCX, 1000)
+	asm.idiv(a, asm.RCX)                       // rax = 秒, rdx = 毫秒余数
+	asm.mov_mr(a, asm.RSP, 0, asm.RAX)
+	asm.mov_ri(a, asm.RCX, 1000000)
+	asm.imul_rr(a, asm.RDX, asm.RCX)
+	asm.mov_mr(a, asm.RSP, 8, asm.RDX)
+	asm.mov_rr(a, asm.R10, asm.RSP)            // &ts
+	asm.mov_rm(a, asm.RDX, asm.RSP, 0 + 16)    // expect（rdi 里已经是 p）
+	asm.mov_ri(a, asm.RSI, FUTEX_WAIT_PRIVATE)
+	asm.xor_rr(a, asm.R8, asm.R8)
+	asm.xor_rr(a, asm.R9, asm.R9)
+	asm.mov_ri(a, asm.RAX, SYS_FUTEX)
+	asm.syscall(a)
+	asm.add_ri(a, asm.RSP, 16)
+	// 0 = 被唤醒；-EAGAIN(-11) = 值已变；-ETIMEDOUT(-110) = 超时；其它 = 出错
+	asm.cmp_ri(a, asm.RAX, -110)
+	asm.jcc(a, asm.CC_E, tmo, 0)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_GE, ok, 0)
+	asm.cmp_ri(a, asm.RAX, -11)
+	asm.jcc(a, asm.CC_E, ok, 0)
+	asm.mov_ri(a, asm.RAX, -1)
+	asm.jmp_rel32(a, done, 0)
+	asm.asm_bind(a, tmo)
+	asm.mov_ri(a, asm.RAX, 1)
+	asm.jmp_rel32(a, done, 0)
+	asm.asm_bind(a, ok)
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.asm_bind(a, done)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// os.futexWake(p, n)：rax = p，rcx = n（n<0 唤醒全部，n==0 不唤醒）-> rax = 唤醒数
+fn void lrt_conc_emit_futex_wake(Asm a){
+	var pos = asm.asm_label(a)
+	var ok = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RCX)
+	asm.mov_rr(a, asm.RDI, asm.RAX)
+	asm.mov_ri(a, asm.RSI, FUTEX_WAKE_PRIVATE)
+	asm.test_rr(a, asm.RCX, asm.RCX)
+	asm.jcc(a, asm.CC_NS, pos, 0)
+	asm.mov_ri(a, asm.RCX, 0x7FFFFFFF)
+	asm.asm_bind(a, pos)
+	asm.mov_rr(a, asm.RDX, asm.RCX)
+	asm.mov_ri(a, asm.RAX, SYS_FUTEX)
+	asm.syscall(a)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_GE, ok, 0)
+	asm.mov_ri(a, asm.RAX, -1)
+	asm.jmp_rel32(a, done, 0)
+	asm.asm_bind(a, ok)
+	asm.asm_bind(a, done)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RDI)
+}
+
+// ------------------------------------------------------------------
+// 线程
+// ------------------------------------------------------------------
+
+// os.threadId() -> rax
+fn void lrt_conc_emit_thread_id(Asm a){
+	lrt.lrt_emit_tcb(a)
+	asm.mov_rm32(a, asm.RAX, asm.RAX, lrt.TCB_TID)
+}
+
+// os.sleepMs(ms)：rax = ms（nanosleep）
+fn void lrt_conc_emit_sleep(Asm a){
+	var pos = asm.asm_label(a)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RCX)
+	asm.sub_ri(a, asm.RSP, 16)            // struct timespec { tv_sec, tv_nsec }
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_GE, pos, 0)
+	asm.xor_rr(a, asm.RAX, asm.RAX)
+	asm.asm_bind(a, pos)
+	asm.cdq(a)
+	asm.mov_ri(a, asm.RCX, 1000)
+	asm.idiv(a, asm.RCX)                  // rax = 秒，rdx = 毫秒余数
+	asm.mov_mr(a, asm.RSP, 0, asm.RAX)
+	asm.mov_ri(a, asm.RCX, 1000000)
+	asm.imul_rr(a, asm.RDX, asm.RCX)
+	asm.mov_mr(a, asm.RSP, 8, asm.RDX)
+	asm.mov_rr(a, asm.RDI, asm.RSP)
+	asm.xor_rr(a, asm.RSI, asm.RSI)
+	asm.mov_ri(a, asm.RAX, SYS_NANOSLEEP)
+	asm.syscall(a)
+	asm.add_ri(a, asm.RSP, 16)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RDI)
+	asm.mov_ri(a, asm.RAX, 0)
+}
+
+// os.nowMs() -> rax（CLOCK_MONOTONIC，毫秒）
+fn void lrt_conc_emit_now_ms(Asm a){
+	var ok = asm.asm_label(a)
+	var end = asm.asm_label(a)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RCX)
+	asm.sub_ri(a, asm.RSP, 16)
+	asm.mov_ri(a, asm.RDI, 1)
+	asm.mov_rr(a, asm.RSI, asm.RSP)
+	asm.mov_ri(a, asm.RAX, SYS_CLOCK_GETTIME)
+	asm.syscall(a)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, ok, 0)
+	asm.xor_rr(a, asm.RAX, asm.RAX)
+	asm.jmp_rel32(a, end, 0)
+	// 秒先乘好放进 r9：rax = 秒*1000 + 纳秒/1000000
+	asm.asm_bind(a, ok)
+	asm.mov_rm(a, asm.RAX, asm.RSP, 0)
+	asm.mov_ri(a, asm.RCX, 1000)
+	asm.imul_rr(a, asm.RAX, asm.RCX)
+	asm.mov_rr(a, asm.R9, asm.RAX)
+	asm.mov_rm(a, asm.RAX, asm.RSP, 8)
+	asm.xor_rr(a, asm.RDX, asm.RDX)
+	asm.mov_ri(a, asm.RCX, 1000000)
+	asm.idiv(a, asm.RCX)
+	asm.add_rr(a, asm.RAX, asm.R9)
+	asm.asm_bind(a, end)
+	asm.add_ri(a, asm.RSP, 16)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RDI)
+}
+
+// os.cpuCount() -> rax（sched_getaffinity 的置位数）
+fn void lrt_conc_emit_cpu_count(Asm a){
+	var ok = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	var lbyte = asm.asm_label(a)
+	var lbit = asm.asm_label(a)
+	var lnext = asm.asm_label(a)
+	var lend = asm.asm_label(a)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RCX)
+	asm.sub_ri(a, asm.RSP, 144)           // 128 字节掩码
+	asm.mov_rr(a, asm.RDX, asm.RSP)
+	asm.xor_rr(a, asm.RDI, asm.RDI)
+	asm.mov_ri(a, asm.RSI, 128)
+	asm.mov_ri(a, asm.RAX, SYS_SCHED_GETAFFINITY)
+	asm.syscall(a)
+	// 成功返回拷贝的字节数（正数），失败返回 -errno
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_GE, ok, 0)
+	asm.xor_rr(a, asm.RAX, asm.RAX)
+	asm.jmp_rel32(a, done, 0)
+	asm.asm_bind(a, ok)
+	asm.xor_rr(a, asm.R8, asm.R8)
+	asm.xor_rr(a, asm.R9, asm.R9)
+	asm.asm_bind(a, lbyte)
+	asm.cmp_ri(a, asm.R9, 128)
+	asm.jcc(a, asm.CC_GE, lend, 0)
+	asm.mov_rr(a, asm.RAX, asm.RSP)
+	asm.add_rr(a, asm.RAX, asm.R9)
+	asm.movzx_mem(a, asm.RCX, asm.RAX)
+	asm.asm_bind(a, lbit)
+	asm.test_rr(a, asm.RCX, asm.RCX)
+	asm.jcc(a, asm.CC_E, lnext, 0)
+	asm.mov_rr(a, asm.RDX, asm.RCX)
+	asm.and_ri(a, asm.RDX, 1)
+	asm.add_rr(a, asm.R8, asm.RDX)
+	asm.shr_ri(a, asm.RCX, 1)
+	asm.jmp_rel32(a, lbit, 0)
+	asm.asm_bind(a, lnext)
+	asm.inc_r(a, asm.R9)
+	asm.jmp_rel32(a, lbyte, 0)
+	asm.asm_bind(a, lend)
+	asm.mov_rr(a, asm.RAX, asm.R8)
+	asm.asm_bind(a, done)
+	asm.add_ri(a, asm.RSP, 144)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RDI)
+}
+
+// os.threadStart(fn, arg)：rax = fn，rcx = arg -> rax = tcb（0 = 失败）
+//
+// clone 之后的子线程从 syscall 的下一条指令继续，rsp 已是新栈顶。
+// 寄存器 rbx/r12/r13 跨 syscall 保持，所以 fn / arg / tcb 用它们带过去；
+// 但调用 fn 之后它们就不可信了，子线程重新从 fs:[0] 取 TCB。
+fn void lrt_conc_emit_thread_start(Asm a){
+	var child = asm.asm_label(a)
+	var fail = asm.asm_label(a)
+	var done = asm.asm_label(a)
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.R12)
+	asm.push_r(a, asm.R13)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+	asm.mov_rr(a, asm.R12, asm.RCX)
+	asm.mov_ri(a, asm.RAX, lrt.TCB_SIZE)
+	lrt.lrt_emit_alloc(a)
+	asm.mov_rr(a, asm.R13, asm.RAX)
+	asm.mov_mr(a, asm.R13, lrt.TCB_SELF, asm.R13)
+	asm.mov_ri(a, asm.RAX, -1)
+	asm.mov_mr(a, asm.R13, lrt.TCB_WORKER, asm.RAX)
+	asm.xor_rr(a, asm.RAX, asm.RAX)
+	asm.mov_mr(a, asm.R13, lrt.TCB_CUR, asm.RAX)
+	asm.mov_mr(a, asm.R13, lrt.TCB_TID, asm.RAX)
+	asm.mov_mr(a, asm.R13, lrt.TCB_RECVBUF, asm.RAX)
+	asm.mov_mr(a, asm.R13, 208, asm.RAX)       // TCB_TASK
+	asm.mov_mr(a, asm.R13, lrt.TCB_FN, asm.RBX)
+	asm.mov_mr(a, asm.R13, lrt.TCB_ARG, asm.R12)
+	// mmap(NULL, 8MB + 保护页, RW, PRIVATE|ANON, -1, 0)
+	asm.xor_rr(a, asm.RDI, asm.RDI)
+	asm.mov_ri(a, asm.RSI, STACK_BYTES + GUARD_BYTES)
+	asm.mov_ri(a, asm.RDX, 3)
+	asm.mov_ri(a, asm.R10, MAP_PRIVATE_ANON)
+	asm.mov_ri(a, asm.R8, -1)
+	asm.xor_rr(a, asm.R9, asm.R9)
+	asm.mov_ri(a, asm.RAX, 9)
+	asm.syscall(a)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_L, fail, 0)
+	asm.mov_mr(a, asm.R13, lrt.TCB_STACK, asm.RAX)
+	// mprotect(base, 4096, PROT_NONE)：栈溢出直接 SIGSEGV，不会踩坏邻居
+	asm.mov_rr(a, asm.RDI, asm.RAX)
+	asm.mov_ri(a, asm.RSI, GUARD_BYTES)
+	asm.mov_ri(a, asm.RDX, PROT_NONE)
+	asm.mov_ri(a, asm.RAX, SYS_MPROTECT)
+	asm.syscall(a)
+	// clone(flags, 栈顶, parent_tid, child_tid, tls)
+	// 内核的 x86-64 参数顺序是 rdx=parent_tid、r10=child_tid、r8=tls
+	// rdx 与 r10 均指 &TCB_TID，由内核在子线程运行前写入 tid、退出时清零并 futex 唤醒。
+	asm.mov_ri(a, asm.RDI, CLONE_FLAGS)
+	asm.mov_rm(a, asm.RSI, asm.R13, lrt.TCB_STACK)
+	asm.add_ri(a, asm.RSI, STACK_BYTES + GUARD_BYTES)
+	asm.mov_rr(a, asm.RDX, asm.R13)
+	asm.add_ri(a, asm.RDX, lrt.TCB_TID)
+	asm.mov_rr(a, asm.R10, asm.RDX)
+	asm.mov_rr(a, asm.R8, asm.R13)
+	asm.mov_ri(a, asm.RAX, SYS_CLONE)
+	asm.syscall(a)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_L, fail, 0)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, child, 0)
+	// 父线程：tid 已由内核通过 CLONE_PARENT_SETTID 写入，严禁再写（子线程可能已退出清零）
+	asm.mov_rr(a, asm.RAX, asm.R13)
+	asm.jmp_rel32(a, done, 0)
+	// 子线程：在新栈上，rsp ≡ 0 (mod 16)
+	asm.asm_bind(a, child)
+	asm.mov_rr(a, asm.RDI, asm.R12)
+	asm.call_r(a, asm.RBX)
+	// 退出只结束本线程；tid 由内核清零并唤醒 join 者
+	asm.mov_ri(a, asm.RAX, SYS_THREAD_EXIT)
+	asm.xor_rr(a, asm.RDI, asm.RDI)
+	asm.syscall(a)
+	asm.jmp_rel32(a, done, 0)
+	asm.asm_bind(a, fail)
+	asm.xor_rr(a, asm.RAX, asm.RAX)
+	asm.asm_bind(a, done)
+	asm.pop_r(a, asm.R13)
+	asm.pop_r(a, asm.R12)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// os.threadJoin(tcb)：rax = tcb（futex 等 tid 清零，再 munmap 线程栈）
+fn void lrt_conc_emit_thread_join(Asm a){
+	var wait = asm.asm_label(a)
+	var end = asm.asm_label(a)
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RCX)
+	asm.push_r(a, asm.R10)
+	asm.push_r(a, asm.R8)
+	asm.push_r(a, asm.R9)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+	asm.asm_bind(a, wait)
+	asm.mov_rm32(a, asm.RAX, asm.RBX, lrt.TCB_TID)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, end, 0)
+	asm.mov_rr(a, asm.RDI, asm.RBX)
+	asm.add_ri(a, asm.RDI, lrt.TCB_TID)
+	asm.mov_ri(a, asm.RSI, FUTEX_WAIT_PRIVATE)
+	// 期望值 = 刚读到的 tid：线程退出时内核把它清零并唤醒等在这个地址上的 futex。
+	//（以前这里传 0，futex_wait 立刻 EAGAIN，join 变成忙等）
+	asm.mov_rr(a, asm.RDX, asm.RAX)
+	asm.xor_rr(a, asm.R10, asm.R10)
+	asm.xor_rr(a, asm.R8, asm.R8)
+	asm.xor_rr(a, asm.R9, asm.R9)
+	asm.mov_ri(a, asm.RAX, SYS_FUTEX)
+	asm.syscall(a)
+	asm.jmp_rel32(a, wait, 0)
+	// tid 已清零：回收线程栈（主线程的 tcb 不会走到这里，它的 lrt.TCB_STACK 恒为 0）
+	asm.asm_bind(a, end)
+	var nomun = asm.asm_label(a)
+	asm.mov_rm(a, asm.RDI, asm.RBX, lrt.TCB_STACK)
+	asm.test_rr(a, asm.RDI, asm.RDI)
+	asm.jcc(a, asm.CC_E, nomun, 0)
+	asm.mov_ri(a, asm.RSI, STACK_BYTES + GUARD_BYTES)
+	asm.mov_ri(a, asm.RAX, SYS_MUNMAP)
+	asm.syscall(a)
+	asm.asm_bind(a, nomun)
+	asm.xor_rr(a, asm.RAX, asm.RAX)
+	asm.pop_r(a, asm.R9)
+	asm.pop_r(a, asm.R8)
+	asm.pop_r(a, asm.R10)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// ------------------------------------------------------------------
+// 协程
+// ------------------------------------------------------------------
+
+// os.callFn(fn, arg)：rax = fn，rcx = arg -> rax = 返回值
+fn void lrt_conc_emit_call_fn(Asm a){
+	// 调用点 rsp 奇偶未知：and 对齐，原 rsp 存进新分配区域的空闲槽
+	asm.mov_rr(a, asm.R11, asm.RSP)
+	asm.sub_ri(a, asm.RSP, 16)
+	asm.and_ri(a, asm.RSP, -16)
+	asm.mov_mr(a, asm.RSP, 8, asm.R11)
+	asm.mov_rr(a, asm.RDI, asm.RCX)
+	asm.call_r(a, asm.RAX)
+	asm.mov_rm(a, asm.RSP, asm.RSP, 8)
+}
+
+// os.coInit(fn, arg, finish)：rax = fn，rcx = arg，rdx = finish -> rax = 初始 sp（0 = 失败）
+//
+// 新栈自顶向下：[finish][fn][寄存器区]，寄存器区顺序（低地址在前）：
+// rax rcx rdx rbx rbp rsi rdi r8..r15，arg 放 rdi（SysV 第 1 个参数）。
+fn void lrt_conc_emit_co_init(Asm a){
+	var done = asm.asm_label(a)
+	var fail = asm.asm_label(a)
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RDX)                // [rsp+16] finish
+	asm.push_r(a, asm.RCX)                // [rsp+8] arg
+	asm.push_r(a, asm.RAX)                // [rsp] fn
+	asm.xor_rr(a, asm.RDI, asm.RDI)
+	asm.mov_ri(a, asm.RSI, STACK_BYTES + GUARD_BYTES)
+	asm.mov_ri(a, asm.RDX, 3)
+	asm.mov_ri(a, asm.R10, MAP_PRIVATE_ANON)
+	asm.mov_ri(a, asm.R8, -1)
+	asm.xor_rr(a, asm.R9, asm.R9)
+	asm.mov_ri(a, asm.RAX, 9)
+	asm.syscall(a)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_L, fail, 0)
+	asm.mov_rr(a, asm.RBX, asm.RAX)
+	asm.mov_rr(a, asm.RDI, asm.RAX)
+	asm.mov_ri(a, asm.RSI, GUARD_BYTES)
+	asm.mov_ri(a, asm.RDX, PROT_NONE)
+	asm.mov_ri(a, asm.RAX, SYS_MPROTECT)
+	asm.syscall(a)
+	// sp0 = 顶 - 136（新映射的页全 0，寄存器区只需填 arg）
+	asm.mov_rr(a, asm.RCX, asm.RBX)
+	asm.mov_ri(a, asm.RAX, STACK_BYTES + GUARD_BYTES - CO_TOP_GAP)
+	asm.add_rr(a, asm.RCX, asm.RAX)
+	// 保存帧布局（相对 sp0）：[0]=r15 [8]=r14 … [56]=r8 [64]=rdi [72]=rsi
+	// [80]=rbp [88]=rbx [96]=rdx [104]=rcx [112]=rax [120]=续跳/入口 [128]=fn 的返回地址
+	asm.mov_rm(a, asm.RDX, asm.RSP, 0)
+	asm.mov_mr(a, asm.RCX, 120, asm.RDX)       // ret -> fn
+	asm.mov_rm(a, asm.RDX, asm.RSP, 16)
+	asm.mov_mr(a, asm.RCX, 128, asm.RDX)       // fn 的返回地址 -> finish
+	asm.mov_rm(a, asm.RDX, asm.RSP, 8)
+	asm.mov_mr(a, asm.RCX, 64, asm.RDX)        // rdi = arg（SysV 第 1 参数）
+	asm.mov_rr(a, asm.RAX, asm.RCX)
+	asm.jmp_rel32(a, done, 0)
+	asm.asm_bind(a, fail)
+	asm.xor_rr(a, asm.RAX, asm.RAX)
+	asm.asm_bind(a, done)
+	asm.add_ri(a, asm.RSP, 24)
+	asm.pop_r(a, asm.RBX)
+}
+
+// os.coFree(sp)：rax = coInit 返回的 sp
+fn void lrt_conc_emit_co_free(Asm a){
+	asm.mov_rr(a, asm.RDI, asm.RAX)
+	asm.mov_ri(a, asm.RAX, CO_TOP_GAP - STACK_BYTES - GUARD_BYTES)
+	asm.add_rr(a, asm.RDI, asm.RAX)
+	asm.mov_ri(a, asm.RSI, STACK_BYTES + GUARD_BYTES)
+	asm.mov_ri(a, asm.RAX, SYS_MUNMAP)
+	asm.syscall(a)
+	asm.mov_ri(a, asm.RAX, 0)
+}
+
+// os.coSwitch(fromSp, toSp)：rax = fromSp 地址，rcx = toSp 地址
+//
+// 1) 入口处先让出一个槽（放续跳地址），再把全部通用寄存器压栈；
+// 2) *fromSp = 此时的 rsp；rsp = *toSp；
+// 3) 落到恢复段：pop 全部寄存器，ret 到续跳点（新协程则 ret 到入口函数）。
+// 切回来时 rsp 恰好回到片段入口处的值，栈不漂移。
+fn void lrt_conc_emit_co_switch(Asm a){
+	var cont = asm.asm_label(a)
+	asm.sub_ri(a, asm.RSP, 8)
+	asm.push_r(a, asm.RAX)
+	asm.push_r(a, asm.RCX)
+	asm.push_r(a, asm.RDX)
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RBP)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+	asm.push_r(a, asm.R8)
+	asm.push_r(a, asm.R9)
+	asm.push_r(a, asm.R10)
+	asm.push_r(a, asm.R11)
+	asm.push_r(a, asm.R12)
+	asm.push_r(a, asm.R13)
+	asm.push_r(a, asm.R14)
+	asm.push_r(a, asm.R15)
+	asm.mov_rm(a, asm.R10, asm.RSP, 14 * 8)    // 保存的 rax = fromSp
+	asm.mov_rm(a, asm.R11, asm.RSP, 13 * 8)    // 保存的 rcx = toSp（sp 槽的地址）
+	asm.mov_rm(a, asm.R11, asm.R11, 0)         // r11 = *toSp
+	asm.lea_rip(a, asm.RDX, cont, 0)
+	asm.mov_mr(a, asm.RSP, 15 * 8, asm.RDX)    // 续跳地址写进入口处让出的槽
+	asm.mov_mr(a, asm.R10, 0, asm.RSP)
+	asm.mov_rr(a, asm.RSP, asm.R11)
+	asm.pop_r(a, asm.R15)
+	asm.pop_r(a, asm.R14)
+	asm.pop_r(a, asm.R13)
+	asm.pop_r(a, asm.R12)
+	asm.pop_r(a, asm.R11)
+	asm.pop_r(a, asm.R10)
+	asm.pop_r(a, asm.R9)
+	asm.pop_r(a, asm.R8)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBP)
+	asm.pop_r(a, asm.RBX)
+	asm.pop_r(a, asm.RDX)
+	asm.pop_r(a, asm.RCX)
+	asm.pop_r(a, asm.RAX)
+	asm.ret(a)
+	asm.asm_bind(a, cont)
+}

@@ -7,6 +7,8 @@
 # 规则：
 #   - 收集 main.pg 与 src/**/*.pg、src/**/*.pgs（排除 src/core/embed.pg 自身）
 #   - 统一按 POSIX 相对路径字典序排列、行尾规范为 LF，保证跨平台输出逐字节一致
+#   - .pg 文件剥离字符串外的 // 行注释与行尾空白（保留空行以保持精确行号），再做 LZ77 压缩
+#     —— 减小体积以保证旧版 v0.1.8 Linux 引导编译器在 1MB .text 与 240KB readFile 限制内仍可自举
 #   - 逐文件使用纯可打印 ASCII 的 LZ77 无损压缩（转义符 '~'，90 字符表）
 #   - 同时支持 tools/win/gen-embed.ps1，二者产出 SHA256 完全相同
 # =====================================================================
@@ -191,6 +193,35 @@ def collect_files():
     return rels
 
 
+def strip_pg_comments(raw_bytes):
+    text = raw_bytes.decode('utf-8')
+    out = []
+    for line in text.split('\n'):
+        in_s = False
+        esc = False
+        cut = len(line)
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if in_s:
+                if esc:
+                    esc = False
+                elif ch == '\\':
+                    esc = True
+                elif ch == '"':
+                    in_s = False
+            else:
+                if ch == '"':
+                    in_s = True
+                elif ch == '/' and i + 1 < n and line[i + 1] == '/':
+                    cut = i
+                    break
+            i += 1
+        out.append(line[:cut].rstrip(' \t'))
+    return '\n'.join(out).encode('utf-8')
+
+
 def main():
     rels = collect_files()
     entries = []
@@ -199,6 +230,8 @@ def main():
     for rel in rels:
         full = os.path.join(ROOT, rel)
         raw = open(full, 'rb').read().replace(b'\r\n', b'\n')
+        if rel.endswith('.pg'):
+            raw = strip_pg_comments(raw)
         comp = compress_lz(raw)
         if decompress_lz(comp) != raw:
             sys.stderr.write('gen-embed: roundtrip failed for %s\n' % rel)
