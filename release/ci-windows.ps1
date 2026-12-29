@@ -318,7 +318,11 @@ fn void main(){
 	sched.wait_all()
 	var fv = (1.5 + 2.5) * 2.0
 	var host_ok = x509.match_pattern("*.pureg.test", "api.pureg.test")
-	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && cr == 15 && got == 1 && out[0] == 42 && fv == 8.0 && host_ok {
+	var pu = url.parse("https://example.com:8443/v1?k=1")
+	var lfd = tcp.listen("127.0.0.1", 0)
+	var lp = tcp.port(lfd)
+	tcp.close(lfd)
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && cr == 15 && got == 1 && out[0] == 42 && fv == 8.0 && host_ok && pu.ok && pu.port == 8443 && url.encode("a b") == "a%20b" && lp > 0 {
 		os.print("EMBED_OK\n")
 		return
 	}
@@ -360,7 +364,7 @@ Write-Host "== 浮点 / X.509 / 并发与网络调度测试（x86 + x64）==" -F
 
 foreach ($t in @('x86', 'x64')) {
     $exe = if ($t -eq 'x86') { $x86 } else { $x64 }
-    foreach ($c in @('float_t', 'x509_t', 'co', 'thread', 'sched', 'netpoll')) {
+    foreach ($c in @('float_t', 'x509_t', 'co', 'thread', 'sched', 'netpoll', 'http_t', 'tcp_proxy_t')) {
         $cExe = Join-Path $work "$c-$t.exe"
         Remove-Item $cExe -Force -ErrorAction SilentlyContinue
         $rc1 = Invoke-Captured -FilePath $exe -Arguments @("--target=$t", '-o', $cExe, "tests/$c.pg") -Tag "conc-build-$c-$t"

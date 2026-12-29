@@ -1,0 +1,224 @@
+// ===================================================================
+// tcp —— 面向服务端与代理的高级 TCP 工具库（三端通用，内置免 import）
+//
+// 能力：
+//   - tcp.listen(host, port)       绑定任意 IPv4（支持 "0.0.0.0" / "127.0.0.1" / "localhost"）
+//   - tcp.port(lfd)                查询实际监听端口（支持 port=0 临时端口）
+//   - tcp.accept / accept_sched    接受连接并自动开启 TCP_NODELAY
+//   - tcp.dial / dial_ip           带超时的非阻塞连接（超时返回 -1）并开启 TCP_NODELAY
+//   - tcp.peer_ip / peer_port / peer_addr  获取客户端来源地址
+//   - tcp.shutdown_write / read    TCP 半关闭（优雅冲刷双向流）
+//   - tcp.send_all / send_sb       可靠完整发送（处理部分写）
+//   - tcp.pump / relay             基于 OS 线程的零堆分配全双工转发（os.sendRecvBuf）
+//   - tcp.pump_sched / relay_sched 基于 conc.sched 协程的零堆分配全双工转发
+// ===================================================================
+import net.bytes
+import net.dns
+import conc.sched
+import conc.chan
+
+public fn int listen(string host, int port){
+	var ip = 0
+	var h = host.trim()
+	if h.len() == 0 || h == "0.0.0.0" || h == "*" {
+		ip = 0
+	} else {
+		var lit = bytes.parse_ip(h)
+		if lit != -1 {
+			ip = lit
+		} else {
+			ip = dns.resolve(h)
+			if ip == 0 { return -1 }
+		}
+	}
+	return os.listenIP(ip, port)
+}
+
+public fn int port(int lfd){
+	return os.localPort(lfd)
+}
+
+public fn int accept(int lfd){
+	var cfd = os.accept(lfd)
+	if cfd >= 0 { os.setNoDelay(cfd, 1) }
+	return cfd
+}
+
+public fn int accept_sched(int lfd, int timeout_ms){
+	var cfd = sched.accept(lfd, timeout_ms)
+	if cfd >= 0 { os.setNoDelay(cfd, 1) }
+	return cfd
+}
+
+public fn string peer_ip(int fd){
+	var ip = os.peerIP(fd)
+	if ip == 0 { return "" }
+	return bytes.ip_str(ip)
+}
+
+public fn int peer_port(int fd){
+	return os.peerPort(fd)
+}
+
+public fn string peer_addr(int fd){
+	var ip = peer_ip(fd)
+	var p = peer_port(fd)
+	if ip.len() == 0 || p < 0 { return "" }
+	return ip + ":" + p.str()
+}
+
+public fn int set_nodelay(int fd, bool on){
+	if on { return os.setNoDelay(fd, 1) }
+	return os.setNoDelay(fd, 0)
+}
+
+public fn int shutdown_read(int fd){
+	return os.shutdown(fd, 0)
+}
+
+public fn int shutdown_write(int fd){
+	return os.shutdown(fd, 1)
+}
+
+public fn void close(int fd){
+	if fd >= 0 { os.close(fd) }
+}
+
+public fn int dial_ip(int ip_be, int port, int timeout_ms){
+	if ip_be == 0 || port <= 0 || port > 65535 { return -1 }
+	var fd = os.socket()
+	if fd < 0 { return -1 }
+	var rc = 0
+	if timeout_ms > 0 {
+		rc = os.connectTimeout(fd, ip_be, port, timeout_ms)
+	} else {
+		rc = os.connectIP(fd, ip_be, port)
+	}
+	if rc != 0 {
+		os.close(fd)
+		return -1
+	}
+	os.setNoDelay(fd, 1)
+	return fd
+}
+
+public fn int dial(string host, int port, int timeout_ms){
+	var ip = dns.resolve(host)
+	if ip == 0 { return -1 }
+	return dial_ip(ip, port, timeout_ms)
+}
+
+public fn bool send_all(int fd, string s){
+	var total = s.len()
+	var off = 0
+	var sb = os.sb()
+	while off < total {
+		var chunk = total - off
+		if chunk > 16000 { chunk = 16000 }
+		sb.clear()
+		var i = 0
+		while i < chunk {
+			sb.pushChar(s.at(off + i))
+			i = i + 1
+		}
+		var n = os.sendBytes(fd, sb, sb.len())
+		if n <= 0 { return false }
+		off = off + n
+	}
+	return true
+}
+
+public fn bool send_sb(int fd, sb buf, int n){
+	if n <= 0 { return true }
+	if n > buf.len() { n = buf.len() }
+	var sent = os.sendBytes(fd, buf, n)
+	if sent == n { return true }
+	if sent <= 0 { return false }
+	// 发生部分写时将剩余字节拷贝到临时 sb 继续写完
+	var off = sent
+	var tmp = os.sb()
+	while off < n {
+		var chunk = n - off
+		if chunk > 16000 { chunk = 16000 }
+		tmp.clear()
+		var i = 0
+		while i < chunk {
+			tmp.pushChar(buf.at(off + i))
+			i = i + 1
+		}
+		var k = os.sendBytes(fd, tmp, tmp.len())
+		if k <= 0 { return false }
+		off = off + k
+	}
+	return true
+}
+
+// ===================================================================
+// 零堆分配单向/全双工转发（使用当前线程 TCB recvbuf + os.sendRecvBuf）
+// ===================================================================
+
+// OS 线程版单向转发：从 src 读并零拷贝写到 dst，读到 EOF 后半关闭 dst 写端
+public fn int pump(int src, int dst, int idle_ms){
+	var total = 0
+	while true {
+		if idle_ms > 0 {
+			var rdy = os.poll(src, idle_ms)
+			if rdy <= 0 { break }
+		}
+		var n = os.recv(src)
+		if n <= 0 { break }
+		var w = os.sendRecvBuf(dst, n)
+		if w != n { break }
+		total = total + n
+	}
+	os.shutdown(dst, 1)
+	return total
+}
+
+// sched 协程版单向转发：挂起时让出工作线程，唤醒后零堆分配转发
+public fn int pump_sched(int src, int dst, int idle_ms){
+	var total = 0
+	while true {
+		var n = sched.recv(src, idle_ms)
+		if n <= 0 { break }
+		var w = os.sendRecvBuf(dst, n)
+		if w != n { break }
+		total = total + n
+	}
+	os.shutdown(dst, 1)
+	return total
+}
+
+fn void relay_thread_worker(int arg){
+	var pair = os.arrayAt(arg)
+	pump(pair[0], pair[1], pair[2])
+}
+
+// OS 线程版全双工中继：转发完成后同时关闭 fd_a 与 fd_b
+public fn void relay(int fd_a, int fd_b, int idle_ms){
+	var args: int[:] = [fd_b, fd_a, idle_ms]
+	var th = os.threadStart(relay_thread_worker, os.handleOf(args))
+	pump(fd_a, fd_b, idle_ms)
+	if th != 0 { os.threadJoin(th) }
+	os.close(fd_a)
+	os.close(fd_b)
+}
+
+fn void relay_sched_worker(int arg){
+	var pair = os.arrayAt(arg)
+	pump_sched(pair[0], pair[1], pair[2])
+	var ch = os.arrayAt(pair[3])
+	chan.send(ch, 1)
+}
+
+// sched 协程版全双工中继：不额外开系统线程，适合高并发代理
+public fn void relay_sched(int fd_a, int fd_b, int idle_ms){
+	var done = chan.make(1)
+	var args: int[:] = [fd_b, fd_a, idle_ms, os.handleOf(done)]
+	sched.go(relay_sched_worker, os.handleOf(args))
+	pump_sched(fd_a, fd_b, idle_ms)
+	var tmp: int[:] = [0]
+	chan.recv(done, tmp)
+	os.close(fd_a)
+	os.close(fd_b)
+}

@@ -8,8 +8,8 @@
 // 返回的是「低字节在前」的 32 位整数，用 bytes.ip_str 转成点分十进制。
 // 解析失败返回 0。
 //
-// 编译运行：
-//   pg --target=x64 -I src -o net_dns.exe examples/net_dns.pg
+// 编译运行（内置网络库无需 -I src，支持 x86 / x64 / linux）：
+//   pg --target=x64 -o net_dns.exe examples/net_dns.pg
 //   ./net_dns.exe
 // ===================================================================
 import net.dns

@@ -163,7 +163,11 @@ fn void main(){
 	sched.wait_all()
 	var fv = (1.5 + 2.5) * 2.0
 	var host_ok = x509.match_pattern("*.pureg.test", "api.pureg.test")
-	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && cr == 15 && got == 1 && out[0] == 42 && fv == 8.0 && host_ok {
+	var pu = url.parse("https://example.com:8443/v1?k=1")
+	var lfd = tcp.listen("127.0.0.1", 0)
+	var lp = tcp.port(lfd)
+	tcp.close(lfd)
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && cr == 15 && got == 1 && out[0] == 42 && fv == 8.0 && host_ok && pu.ok && pu.port == 8443 && url.encode("a b") == "a%20b" && lp > 0 {
 		os.print("EMBED_OK\n")
 		return
 	}
@@ -184,7 +188,7 @@ echo "  OK"
 # ---------- 2.8 浮点 / X.509 / 并发与网络调度 ----------
 echo
 echo "== 浮点 / X.509 / 并发与网络调度测试 =="
-for c in float_t x509_t co thread sched netpoll; do
+for c in float_t x509_t co thread sched netpoll http_t tcp_proxy_t; do
   "$NEW_BIN" --target=linux -o "$WORK/$c.elf" "tests/$c.pg"
   chmod +x "$WORK/$c.elf"
   set +e

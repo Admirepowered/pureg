@@ -1,0 +1,570 @@
+// tests/tcp_proxy_t.pg — 代理级 TCP 原语 + 多线程/协程 HTTP/CONNECT/SOCKS5 代理端到端验证
+// 覆盖：
+//   1. tcp.listen("0.0.0.0", 0) / os.listenIP / tcp.port
+//   2. tcp.dial / os.connectTimeout（正常连接 + 拒连快速失败）
+//   3. tcp.peer_ip / tcp.peer_port / tcp.peer_addr / os.setNoDelay
+//   4. os.shutdown(fd, 1) 半关闭优雅冲刷双向流 + Linux MSG_NOSIGNAL（写断连 socket 不崩）
+//   5. os.sendRecvBuf / tcp.relay / tcp.relay_sched 零堆分配 64KB 全双工转发
+//   6. 多 worker sched 代理同时承载 SOCKS5（IPv4 & 域名）、HTTPS CONNECT 隧道、明文 HTTP 代理并发转发
+
+import net.tcp
+import net.bytes
+import net.dns
+import conc.sched
+import conc.sync
+
+var FAILS: int = 0
+var UP_LFD: int = -1
+var UP_PORT: int = 0
+var PX_LFD: int = -1
+var PX_PORT: int = 0
+var PROXY_STOP: int[:] = [0]
+var UP_STOP: int[:] = [0]
+var CONC_OK: int[:] = [0]
+
+fn void check(bool ok, string msg){
+	if !ok {
+		os.print("FAIL: " + msg + "\n")
+		FAILS = FAILS + 1
+	}
+}
+
+fn int find_str(string s, string needle){
+	var sl = s.len()
+	var nl = needle.len()
+	if nl == 0 { return 0 }
+	if nl > sl { return -1 }
+	var lim = sl - nl
+	var i = 0
+	while i <= lim {
+		var j = 0
+		var ok = true
+		while j < nl {
+			if s.at(i + j) != needle.at(j) {
+				ok = false
+				break
+			}
+			j = j + 1
+		}
+		if ok { return i }
+		i = i + 1
+	}
+	return -1
+}
+
+fn int parse_u16(string s){
+	var t = s.trim()
+	if t.len() == 0 { return -1 }
+	var v = 0
+	var i = 0
+	while i < t.len() {
+		var c = t.at(i)
+		if c < 48 || c > 57 { return -1 }
+		v = v * 10 + (c - 48)
+		i = i + 1
+	}
+	return v
+}
+
+// ===================================================================
+// 1. 原语专项测试：0.0.0.0 监听、peerIP/Port、connectTimeout、半关闭、MSG_NOSIGNAL
+// ===================================================================
+var HC_PORT: int = 0
+var HC_LFD: int = -1
+var HC_PEER_OK: int[:] = [0]
+
+fn void halfclose_server(int lfd){
+	// 连接 1：测半关闭（读完客户端全部数据直至 EOF，再回写全部汇总并关闭）
+	var c1 = tcp.accept(lfd)
+	if c1 >= 0 {
+		var pip = tcp.peer_ip(c1)
+		var ppt = tcp.peer_port(c1)
+		if pip == "127.0.0.1" && ppt > 0 {
+			os.store(os.addr(HC_PEER_OK, 0), 1)
+		}
+		var total = 0
+		while true {
+			var n = os.recv(c1)
+			if n <= 0 { break }
+			total = total + n
+		}
+		// 客户端已经 shutdown(SHUT_WR)，但它的读端仍开着：服务端此时还能完整回写！
+		tcp.send_all(c1, "TOTAL=" + total.str())
+		tcp.close(c1)
+	}
+	// 连接 2：服务端立刻关闭，测试客户端连续写入断连 socket（验证 Linux MSG_NOSIGNAL 不发 SIGPIPE）
+	var c2 = tcp.accept(lfd)
+	if c2 >= 0 {
+		tcp.close(c2)
+	}
+}
+
+fn void test_primitives(){
+	// 1) 绑定 0.0.0.0 临时端口
+	HC_LFD = tcp.listen("0.0.0.0", 0)
+	check(HC_LFD >= 0, "tcp.listen(0.0.0.0, 0)")
+	HC_PORT = tcp.port(HC_LFD)
+	check(HC_PORT > 0 && HC_PORT < 65536, "tcp.port=" + HC_PORT.str())
+
+	var th = os.threadStart(halfclose_server, HC_LFD)
+
+	// 2) 带超时连接 + 半关闭双向冲刷
+	var fd = tcp.dial("127.0.0.1", HC_PORT, 3000)
+	check(fd >= 0, "tcp.dial 127.0.0.1")
+	if fd >= 0 {
+		check(tcp.peer_port(fd) == HC_PORT && tcp.peer_ip(fd) == "127.0.0.1", "client peer_addr=" + tcp.peer_addr(fd))
+		check(tcp.set_nodelay(fd, true) == 0, "setNoDelay(1)")
+		var payload = os.sb()
+		var i = 0
+		while i < 8192 {
+			payload.pushChar(65 + (i % 26))
+			i = i + 1
+		}
+		check(tcp.send_sb(fd, payload, payload.len()), "send 8192B")
+		// 半关闭写端，让服务端读到 EOF，同时保持读端打开收响应
+		check(tcp.shutdown_write(fd) == 0, "shutdown_write")
+		var got = os.sb()
+		while true {
+			var rdy = os.poll(fd, 3000)
+			if rdy <= 0 { break }
+			var n = os.recv(fd)
+			if n <= 0 { break }
+			var j = 0
+			while j < n {
+				got.pushChar(os.recvByte(j))
+				j = j + 1
+			}
+		}
+		check(got.str() == "TOTAL=8192", "half-close response got=" + got.str())
+		tcp.close(fd)
+	}
+
+	// 3) 写入已关闭对端：验证 Linux MSG_NOSIGNAL 不导致 SIGPIPE 崩溃
+	var fd2 = tcp.dial("127.0.0.1", HC_PORT, 3000)
+	check(fd2 >= 0, "dial conn2")
+	if fd2 >= 0 {
+		os.sleepMs(40)
+		var k = 0
+		while k < 16 {
+			os.send(fd2, "trigger-broken-pipe-check-data")
+			k = k + 1
+		}
+		tcp.close(fd2)
+		check(true, "survived broken pipe write (MSG_NOSIGNAL)")
+	}
+
+	os.threadJoin(th)
+	check(os.load(os.addr(HC_PEER_OK, 0)) == 1, "server saw peer 127.0.0.1")
+	tcp.close(HC_LFD)
+
+	// 4) 连接已关闭端口：os.connectTimeout 应快速返回失败（-1）
+	var bad = tcp.dial("127.0.0.1", HC_PORT, 500)
+	check(bad < 0, "dial closed port fails cleanly")
+}
+
+// ===================================================================
+// 2. 上游回环服务（支持明文 HTTP GET 与流式回显 ECHO）
+// ===================================================================
+fn void upstream_conn(int cfd){
+	var rdy = sched.wait_read(cfd, 3000)
+	if rdy <= 0 {
+		tcp.close(cfd)
+		return
+	}
+	var n = os.recv(cfd)
+	if n <= 0 {
+		tcp.close(cfd)
+		return
+	}
+	var first = os.recvByte(0)
+	if first == 71 {
+		// "GET ..." -> 简单 HTTP 响应
+		tcp.send_all(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nUPSTREAM_OK")
+		tcp.close(cfd)
+		return
+	}
+	// 其余视为流式回显（原样用 sendRecvBuf 回写，直到客户端半关闭 EOF）
+	if os.sendRecvBuf(cfd, n) == n {
+		while true {
+			var m = sched.recv(cfd, 3000)
+			if m <= 0 { break }
+			if os.sendRecvBuf(cfd, m) != m { break }
+		}
+	}
+	tcp.shutdown_write(cfd)
+	tcp.close(cfd)
+}
+
+fn void upstream_accept_loop(int lfd){
+	while os.load(os.addr(UP_STOP, 0)) == 0 {
+		var cfd = tcp.accept_sched(lfd, 50)
+		if cfd >= 0 {
+			sched.go(upstream_conn, cfd)
+		}
+	}
+}
+
+// ===================================================================
+// 3. 嵌入式多协议代理（同端口自动识别 SOCKS5 + HTTP CONNECT + HTTP 转发）
+// ===================================================================
+fn int recv_exact(int fd, int[:] out, int want){
+	while out.len() < want {
+		var n = sched.recv(fd, 3000)
+		if n <= 0 { return -1 }
+		var i = 0
+		while i < n {
+			out.push(os.recvByte(i))
+			i = i + 1
+		}
+	}
+	return out.len()
+}
+
+fn void proxy_handle_socks5(int cfd, int[:] buf){
+	// 握手：VER(1)=5, NMETHODS(1), METHODS(N)
+	if recv_exact(cfd, buf, 2) < 0 { tcp.close(cfd)  return }
+	var nm = buf[1]
+	if recv_exact(cfd, buf, 2 + nm) < 0 { tcp.close(cfd)  return }
+	// 选无需认证 (0x00)
+	var rep = os.sb()
+	rep.pushChar(5)
+	rep.pushChar(0)
+	if !tcp.send_sb(cfd, rep, 2) { tcp.close(cfd)  return }
+
+	// 请求：VER(5) CMD(1=CONNECT) RSV(0) ATYP(1=IPv4 | 3=DOMAIN) DST.ADDR DST.PORT
+	var req = bytes.slice(buf, 2 + nm, buf.len() - (2 + nm))
+	if recv_exact(cfd, req, 4) < 0 { tcp.close(cfd)  return }
+	if req[0] != 5 || req[1] != 1 { tcp.close(cfd)  return }
+	var atyp = req[3]
+	var ip = 0
+	var port = 0
+	var consumed = 0
+	if atyp == 1 {
+		if recv_exact(cfd, req, 10) < 0 { tcp.close(cfd)  return }
+		ip = req[4] | (req[5] << 8) | (req[6] << 16) | (req[7] << 24)
+		port = (req[8] << 8) | req[9]
+		consumed = 10
+	} else if atyp == 3 {
+		if recv_exact(cfd, req, 5) < 0 { tcp.close(cfd)  return }
+		var dlen = req[4]
+		if recv_exact(cfd, req, 5 + dlen + 2) < 0 { tcp.close(cfd)  return }
+		var host = bytes.to_str_n(req, 5, dlen)
+		ip = dns.resolve(host)
+		port = (req[5 + dlen] << 8) | req[5 + dlen + 1]
+		consumed = 5 + dlen + 2
+	} else {
+		tcp.close(cfd)
+		return
+	}
+
+	var ufd = tcp.dial_ip(ip, port, 3000)
+	if ufd < 0 {
+		var fail = os.sb()
+		fail.pushChar(5)  fail.pushChar(5)  fail.pushChar(0)  fail.pushChar(1)
+		fail.pushChar(0)  fail.pushChar(0)  fail.pushChar(0)  fail.pushChar(0)
+		fail.pushChar(0)  fail.pushChar(0)
+		tcp.send_sb(cfd, fail, 10)
+		tcp.close(cfd)
+		return
+	}
+	var ok = os.sb()
+	ok.pushChar(5)  ok.pushChar(0)  ok.pushChar(0)  ok.pushChar(1)
+	ok.pushChar(0)  ok.pushChar(0)  ok.pushChar(0)  ok.pushChar(0)
+	ok.pushChar(0)  ok.pushChar(0)
+	if !tcp.send_sb(cfd, ok, 10) {
+		tcp.close(ufd)
+		tcp.close(cfd)
+		return
+	}
+	// 若客户端已附带首包数据，先转给上游
+	if req.len() > consumed {
+		var extra = os.sb()
+		var ei = consumed
+		while ei < req.len() { extra.pushChar(req[ei])  ei = ei + 1 }
+		tcp.send_sb(ufd, extra, extra.len())
+	}
+	tcp.relay_sched(cfd, ufd, 3000)
+}
+
+fn void proxy_handle_http(int cfd, int[:] buf){
+	// 读满 HTTP 请求头（\r\n\r\n）
+	var he = -1
+	while he < 0 {
+		var i = 0
+		while i + 3 < buf.len() {
+			if buf[i] == 13 {
+				if buf[i + 1] == 10 {
+					if buf[i + 2] == 13 {
+						if buf[i + 3] == 10 { he = i + 4  break }
+					}
+				}
+			}
+			i = i + 1
+		}
+		if he >= 0 { break }
+		if buf.len() > 16384 { tcp.close(cfd)  return }
+		var n = sched.recv(cfd, 3000)
+		if n <= 0 { tcp.close(cfd)  return }
+		var k = 0
+		while k < n { buf.push(os.recvByte(k))  k = k + 1 }
+	}
+
+	var head = bytes.to_str_n(buf, 0, he)
+	var eol = find_str(head, "\r\n")
+	if eol <= 0 { tcp.close(cfd)  return }
+	var line = head.sub(0, eol)
+	var sp1 = find_str(line, " ")
+	if sp1 <= 0 { tcp.close(cfd)  return }
+	var method = line.sub(0, sp1)
+	var rest = line.sub(sp1 + 1, line.len())
+	var sp2 = find_str(rest, " ")
+	if sp2 <= 0 { tcp.close(cfd)  return }
+	var target = rest.sub(0, sp2)
+	var proto = rest.sub(sp2 + 1, rest.len())
+
+	if method == "CONNECT" {
+		var col = find_str(target, ":")
+		if col <= 0 { tcp.close(cfd)  return }
+		var host = target.sub(0, col)
+		var port = parse_u16(target.sub(col + 1, target.len()))
+		var ufd = tcp.dial(host, port, 3000)
+		if ufd < 0 {
+			tcp.send_all(cfd, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			tcp.close(cfd)
+			return
+		}
+		if !tcp.send_all(cfd, "HTTP/1.1 200 Connection Established\r\n\r\n") {
+			tcp.close(ufd)
+			tcp.close(cfd)
+			return
+		}
+		if buf.len() > he {
+			var ex = os.sb()
+			var ei = he
+			while ei < buf.len() { ex.pushChar(buf[ei])  ei = ei + 1 }
+			tcp.send_sb(ufd, ex, ex.len())
+		}
+		tcp.relay_sched(cfd, ufd, 3000)
+		return
+	}
+
+	// 明文 HTTP 代理：GET http://host:port/path HTTP/1.1 -> GET /path HTTP/1.1
+	var s = target
+	if find_str(s, "http://") == 0 { s = s.sub(7, s.len()) }
+	var sl = find_str(s, "/")
+	var auth = s
+	var path = "/"
+	if sl >= 0 {
+		auth = s.sub(0, sl)
+		path = s.sub(sl, s.len())
+	}
+	var host2 = auth
+	var port2 = 80
+	var c2 = find_str(auth, ":")
+	if c2 >= 0 {
+		host2 = auth.sub(0, c2)
+		port2 = parse_u16(auth.sub(c2 + 1, auth.len()))
+	}
+	var ufd2 = tcp.dial(host2, port2, 3000)
+	if ufd2 < 0 {
+		tcp.send_all(cfd, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		tcp.close(cfd)
+		return
+	}
+	var rewritten = method + " " + path + " " + proto + head.sub(eol, head.len())
+	if !tcp.send_all(ufd2, rewritten) {
+		tcp.close(ufd2)
+		tcp.close(cfd)
+		return
+	}
+	if buf.len() > he {
+		var ex2 = os.sb()
+		var ei2 = he
+		while ei2 < buf.len() { ex2.pushChar(buf[ei2])  ei2 = ei2 + 1 }
+		tcp.send_sb(ufd2, ex2, ex2.len())
+	}
+	tcp.relay_sched(cfd, ufd2, 3000)
+}
+
+fn void proxy_conn(int cfd){
+	var n = sched.recv(cfd, 3000)
+	if n <= 0 { tcp.close(cfd)  return }
+	var buf = bytes.new_bytes(0)
+	var i = 0
+	while i < n { buf.push(os.recvByte(i))  i = i + 1 }
+	if buf[0] == 5 {
+		proxy_handle_socks5(cfd, buf)
+	} else {
+		proxy_handle_http(cfd, buf)
+	}
+}
+
+fn void proxy_accept_loop(int lfd){
+	while os.load(os.addr(PROXY_STOP, 0)) == 0 {
+		var cfd = tcp.accept_sched(lfd, 50)
+		if cfd >= 0 {
+			sched.go(proxy_conn, cfd)
+		}
+	}
+}
+
+// ===================================================================
+// 4. 客户端验证（SOCKS5 IPv4、SOCKS5 域名、HTTP CONNECT 64KB 隧道、HTTP 代理、并发）
+// ===================================================================
+fn string read_all_str(int fd){
+	var sb = os.sb()
+	while true {
+		var rdy = os.poll(fd, 3000)
+		if rdy <= 0 { break }
+		var n = os.recv(fd)
+		if n <= 0 { break }
+		var i = 0
+		while i < n { sb.pushChar(os.recvByte(i))  i = i + 1 }
+	}
+	return sb.str()
+}
+
+fn bool run_socks5_echo(bool use_domain, int nbytes){
+	var fd = tcp.dial("127.0.0.1", PX_PORT, 3000)
+	if fd < 0 { return false }
+	// 握手
+	var hs = os.sb()
+	hs.pushChar(5)  hs.pushChar(1)  hs.pushChar(0)
+	if !tcp.send_sb(fd, hs, 3) { tcp.close(fd)  return false }
+	if os.poll(fd, 3000) <= 0 || os.recv(fd) < 2 { tcp.close(fd)  return false }
+	if os.recvByte(0) != 5 || os.recvByte(1) != 0 { tcp.close(fd)  return false }
+
+	// CONNECT 请求
+	var req = os.sb()
+	req.pushChar(5)  req.pushChar(1)  req.pushChar(0)
+	if use_domain {
+		req.pushChar(3)
+		req.pushChar(9)
+		req.push("localhost")
+	} else {
+		req.pushChar(1)
+		req.pushChar(127)  req.pushChar(0)  req.pushChar(0)  req.pushChar(1)
+	}
+	req.pushChar((UP_PORT >>> 8) & 0xFF)
+	req.pushChar(UP_PORT & 0xFF)
+	if !tcp.send_sb(fd, req, req.len()) { tcp.close(fd)  return false }
+	if os.poll(fd, 3000) <= 0 || os.recv(fd) < 10 { tcp.close(fd)  return false }
+	if os.recvByte(1) != 0 { tcp.close(fd)  return false }
+
+	// 发送数据 + 半关闭 + 验证完整回显
+	var pay = os.sb()
+	var i = 0
+	while i < nbytes {
+		pay.pushChar(97 + (i % 26))
+		i = i + 1
+	}
+	var want = pay.str()
+	if !tcp.send_sb(fd, pay, pay.len()) { tcp.close(fd)  return false }
+	tcp.shutdown_write(fd)
+	var got = read_all_str(fd)
+	tcp.close(fd)
+	return got == want
+}
+
+fn bool run_http_connect_echo(int nbytes){
+	var fd = tcp.dial("127.0.0.1", PX_PORT, 3000)
+	if fd < 0 { return false }
+	var req = "CONNECT 127.0.0.1:" + UP_PORT.str() + " HTTP/1.1\r\nHost: 127.0.0.1:" + UP_PORT.str() + "\r\n\r\n"
+	if !tcp.send_all(fd, req) { tcp.close(fd)  return false }
+	if os.poll(fd, 3000) <= 0 { tcp.close(fd)  return false }
+	var n = os.recv(fd)
+	if n <= 0 { tcp.close(fd)  return false }
+	var line = os.recvbuf()
+	if find_str(line, "200 Connection Established") < 0 { tcp.close(fd)  return false }
+
+	var pay = os.sb()
+	var i = 0
+	while i < nbytes {
+		pay.pushChar(65 + (i % 26))
+		i = i + 1
+	}
+	var want = pay.str()
+	if !tcp.send_sb(fd, pay, pay.len()) { tcp.close(fd)  return false }
+	tcp.shutdown_write(fd)
+	var got = read_all_str(fd)
+	tcp.close(fd)
+	return got == want
+}
+
+fn bool run_http_forward(){
+	var fd = tcp.dial("127.0.0.1", PX_PORT, 3000)
+	if fd < 0 { return false }
+	var req = "GET http://127.0.0.1:" + UP_PORT.str() + "/hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+	if !tcp.send_all(fd, req) { tcp.close(fd)  return false }
+	var got = read_all_str(fd)
+	tcp.close(fd)
+	return find_str(got, "UPSTREAM_OK") >= 0
+}
+
+fn void conc_client_task(int id){
+	var ok = false
+	if id % 2 == 0 {
+		ok = run_socks5_echo(true, 4096)
+	} else {
+		ok = run_http_connect_echo(4096)
+	}
+	if ok {
+		os.atomicAdd(os.addr(CONC_OK, 0), 1)
+	}
+}
+
+fn void test_proxy(){
+	sched.set_workers(4)
+
+	UP_LFD = tcp.listen("127.0.0.1", 0)
+	check(UP_LFD >= 0, "upstream listen")
+	UP_PORT = tcp.port(UP_LFD)
+
+	PX_LFD = tcp.listen("0.0.0.0", 0)
+	check(PX_LFD >= 0, "proxy listen 0.0.0.0")
+	PX_PORT = tcp.port(PX_LFD)
+
+	sched.go(upstream_accept_loop, UP_LFD)
+	sched.go(proxy_accept_loop, PX_LFD)
+	os.sleepMs(20)
+
+	// 1) SOCKS5 (IPv4) 4KB 回显
+	check(run_socks5_echo(false, 4096), "SOCKS5 IPv4 4KB relay")
+
+	// 2) SOCKS5 (域名 localhost) 16KB 回显
+	check(run_socks5_echo(true, 16384), "SOCKS5 domain 16KB relay")
+
+	// 3) HTTP CONNECT 隧道 64KB 跨多缓冲全双工转发（零堆分配 sendRecvBuf）
+	check(run_http_connect_echo(65536), "HTTP CONNECT 64KB zero-alloc relay")
+
+	// 4) 明文 HTTP 代理转发
+	check(run_http_forward(), "HTTP forward proxy")
+
+	// 5) 8 路并发代理隧道同时穿越 4 worker 调度器
+	var ths: int[:] = []
+	var i = 0
+	while i < 8 {
+		ths.push(os.threadStart(conc_client_task, i))
+		i = i + 1
+	}
+	i = 0
+	while i < 8 {
+		os.threadJoin(ths[i])
+		i = i + 1
+	}
+	check(os.load(os.addr(CONC_OK, 0)) == 8, "8 concurrent proxy tunnels ok=" + os.load(os.addr(CONC_OK, 0)).str())
+
+	// 优雅停止监听循环并等待调度器排空
+	os.store(os.addr(PROXY_STOP, 0), 1)
+	os.store(os.addr(UP_STOP, 0), 1)
+	sched.wait_all()
+	tcp.close(PX_LFD)
+	tcp.close(UP_LFD)
+}
+
+fn void main(){
+	test_primitives()
+	test_proxy()
+	os.print("tcp_proxy_t: fails=" + FAILS.str() + "\n")
+	if FAILS != 0 { os.exit(1) }
+}

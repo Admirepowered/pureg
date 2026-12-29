@@ -1,0 +1,312 @@
+// ===================================================================
+// net_proxy —— PureG 多协议并发代理服务器（HTTP / HTTPS CONNECT / SOCKS5）
+//
+// 同端口自动识别协议：
+//   - 首字节 0x05 -> SOCKS5（RFC 1928，无认证，支持 IPv4 与域名 CONNECT）
+//   - HTTP CONNECT -> HTTPS / 任意 TCP 透明隧道
+//   - 普通 HTTP 请求 -> 明文 HTTP 正向代理
+//
+// 核心能力：
+//   - 支持绑定 0.0.0.0（供局域网/公网接入）或 127.0.0.1（仅本机）
+//   - 基于 conc.sched 多线程 + 协程调度并发接入，无每连接系统线程开销
+//   - 使用 tcp.relay_sched（os.sendRecvBuf）零堆分配全双工转发 + 半关闭冲刷
+//   - 自动 TCP_NODELAY、上游连接超时、Linux MSG_NOSIGNAL 防 SIGPIPE 崩溃
+//
+// 编译（内置网络与并发库，无需 -I src 或 import）：
+//   pg --target=x64   -o net_proxy.exe examples/net_proxy.pg
+//   pg --target=linux -o net_proxy.elf examples/net_proxy.pg
+//
+// 运行：
+//   ./net_proxy.exe                          默认监听 127.0.0.1:1080
+//   ./net_proxy.exe --listen=0.0.0.0:1080 --workers=4
+//
+// 验证：
+//   curl -x http://127.0.0.1:1080 https://www.baidu.com/
+//   curl --socks5-hostname 127.0.0.1:1080 https://www.baidu.com/
+// ===================================================================
+
+var DIAL_TIMEOUT_MS: int = 10000
+var IDLE_TIMEOUT_MS: int = 60000
+var CONN_SEQ: int[:] = [0]
+
+fn int find_str(string s, string needle){
+	var sl = s.len()
+	var nl = needle.len()
+	if nl == 0 { return 0 }
+	if nl > sl { return -1 }
+	var lim = sl - nl
+	var i = 0
+	while i <= lim {
+		var j = 0
+		var ok = true
+		while j < nl {
+			if s.at(i + j) != needle.at(j) {
+				ok = false
+				break
+			}
+			j = j + 1
+		}
+		if ok { return i }
+		i = i + 1
+	}
+	return -1
+}
+
+fn int parse_dec(string s){
+	var t = s.trim()
+	if t.len() == 0 { return -1 }
+	var v = 0
+	var i = 0
+	while i < t.len() {
+		var c = t.at(i)
+		if c < 48 || c > 57 { return -1 }
+		v = v * 10 + (c - 48)
+		i = i + 1
+	}
+	return v
+}
+
+fn int recv_exact(int fd, int[:] buf, int want){
+	while buf.len() < want {
+		var n = sched.recv(fd, DIAL_TIMEOUT_MS)
+		if n <= 0 { return -1 }
+		var i = 0
+		while i < n {
+			buf.push(os.recvByte(i))
+			i = i + 1
+		}
+	}
+	return buf.len()
+}
+
+fn void send_socks5_reply(int fd, int rep_code){
+	var sb = os.sb()
+	sb.pushChar(5)
+	sb.pushChar(rep_code)
+	sb.pushChar(0)
+	sb.pushChar(1)
+	sb.pushChar(0)  sb.pushChar(0)  sb.pushChar(0)  sb.pushChar(0)
+	sb.pushChar(0)  sb.pushChar(0)
+	tcp.send_sb(fd, sb, 10)
+}
+
+fn void handle_socks5(int cfd, int id, string peer, int[:] buf){
+	if recv_exact(cfd, buf, 2) < 0 { tcp.close(cfd)  return }
+	var nm = buf[1]
+	if recv_exact(cfd, buf, 2 + nm) < 0 { tcp.close(cfd)  return }
+	var mrep = os.sb()
+	mrep.pushChar(5)
+	mrep.pushChar(0)
+	if !tcp.send_sb(cfd, mrep, 2) { tcp.close(cfd)  return }
+
+	var req = bytes.slice(buf, 2 + nm, buf.len() - (2 + nm))
+	if recv_exact(cfd, req, 4) < 0 { tcp.close(cfd)  return }
+	if req[0] != 5 || req[1] != 1 {
+		send_socks5_reply(cfd, 7)
+		tcp.close(cfd)
+		return
+	}
+
+	var atyp = req[3]
+	var host = ""
+	var ip = 0
+	var port = 0
+	var consumed = 0
+	if atyp == 1 {
+		if recv_exact(cfd, req, 10) < 0 { tcp.close(cfd)  return }
+		ip = req[4] | (req[5] << 8) | (req[6] << 16) | (req[7] << 24)
+		host = bytes.ip_str(ip)
+		port = (req[8] << 8) | req[9]
+		consumed = 10
+	} else if atyp == 3 {
+		if recv_exact(cfd, req, 5) < 0 { tcp.close(cfd)  return }
+		var dlen = req[4]
+		if recv_exact(cfd, req, 5 + dlen + 2) < 0 { tcp.close(cfd)  return }
+		host = bytes.to_str_n(req, 5, dlen)
+		ip = dns.resolve(host)
+		port = (req[5 + dlen] << 8) | req[5 + dlen + 1]
+		consumed = 5 + dlen + 2
+	} else {
+		send_socks5_reply(cfd, 8)
+		tcp.close(cfd)
+		return
+	}
+
+	os.print("[#" + id.str() + "] SOCKS5  " + peer + " -> " + host + ":" + port.str() + "\n")
+	var ufd = tcp.dial_ip(ip, port, DIAL_TIMEOUT_MS)
+	if ufd < 0 {
+		send_socks5_reply(cfd, 5)
+		tcp.close(cfd)
+		return
+	}
+	send_socks5_reply(cfd, 0)
+	if req.len() > consumed {
+		var ex = os.sb()
+		var i = consumed
+		while i < req.len() { ex.pushChar(req[i])  i = i + 1 }
+		tcp.send_sb(ufd, ex, ex.len())
+	}
+	tcp.relay_sched(cfd, ufd, IDLE_TIMEOUT_MS)
+}
+
+fn void handle_http(int cfd, int id, string peer, int[:] buf){
+	var he = -1
+	while he < 0 {
+		var i = 0
+		while i + 3 < buf.len() {
+			if buf[i] == 13 {
+				if buf[i + 1] == 10 {
+					if buf[i + 2] == 13 {
+						if buf[i + 3] == 10 { he = i + 4  break }
+					}
+				}
+			}
+			i = i + 1
+		}
+		if he >= 0 { break }
+		if buf.len() > 32768 { tcp.close(cfd)  return }
+		var n = sched.recv(cfd, DIAL_TIMEOUT_MS)
+		if n <= 0 { tcp.close(cfd)  return }
+		var k = 0
+		while k < n { buf.push(os.recvByte(k))  k = k + 1 }
+	}
+
+	var head = bytes.to_str_n(buf, 0, he)
+	var eol = find_str(head, "\r\n")
+	if eol <= 0 { tcp.close(cfd)  return }
+	var line = head.sub(0, eol)
+	var sp1 = find_str(line, " ")
+	if sp1 <= 0 { tcp.close(cfd)  return }
+	var method = line.sub(0, sp1)
+	var rest = line.sub(sp1 + 1, line.len())
+	var sp2 = find_str(rest, " ")
+	if sp2 <= 0 { tcp.close(cfd)  return }
+	var target = rest.sub(0, sp2)
+	var proto = rest.sub(sp2 + 1, rest.len())
+
+	if method == "CONNECT" {
+		var host = target
+		var port = 443
+		var col = find_str(target, ":")
+		if col >= 0 {
+			host = target.sub(0, col)
+			port = parse_dec(target.sub(col + 1, target.len()))
+		}
+		os.print("[#" + id.str() + "] CONNECT " + peer + " -> " + host + ":" + port.str() + "\n")
+		var ufd = tcp.dial(host, port, DIAL_TIMEOUT_MS)
+		if ufd < 0 {
+			tcp.send_all(cfd, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			tcp.close(cfd)
+			return
+		}
+		if !tcp.send_all(cfd, "HTTP/1.1 200 Connection Established\r\n\r\n") {
+			tcp.close(ufd)
+			tcp.close(cfd)
+			return
+		}
+		if buf.len() > he {
+			var ex = os.sb()
+			var ei = he
+			while ei < buf.len() { ex.pushChar(buf[ei])  ei = ei + 1 }
+			tcp.send_sb(ufd, ex, ex.len())
+		}
+		tcp.relay_sched(cfd, ufd, IDLE_TIMEOUT_MS)
+		return
+	}
+
+	// 普通明文 HTTP 正向代理
+	var u = url.parse(target)
+	if !u.ok {
+		tcp.send_all(cfd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		tcp.close(cfd)
+		return
+	}
+	os.print("[#" + id.str() + "] HTTP    " + peer + " -> " + method + " " + u.host + ":" + u.port.str() + u.path + "\n")
+	var ufd2 = tcp.dial(u.host, u.port, DIAL_TIMEOUT_MS)
+	if ufd2 < 0 {
+		tcp.send_all(cfd, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		tcp.close(cfd)
+		return
+	}
+	var wire_head = method + " " + u.path + " " + proto + head.sub(eol, head.len())
+	if !tcp.send_all(ufd2, wire_head) {
+		tcp.close(ufd2)
+		tcp.close(cfd)
+		return
+	}
+	if buf.len() > he {
+		var ex2 = os.sb()
+		var ei2 = he
+		while ei2 < buf.len() { ex2.pushChar(buf[ei2])  ei2 = ei2 + 1 }
+		tcp.send_sb(ufd2, ex2, ex2.len())
+	}
+	tcp.relay_sched(cfd, ufd2, IDLE_TIMEOUT_MS)
+}
+
+fn void handle_client(int cfd){
+	var id = os.atomicAdd(os.addr(CONN_SEQ, 0), 1) + 1
+	var peer = tcp.peer_addr(cfd)
+	var n = sched.recv(cfd, DIAL_TIMEOUT_MS)
+	if n <= 0 { tcp.close(cfd)  return }
+	var buf = bytes.new_bytes(0)
+	var i = 0
+	while i < n { buf.push(os.recvByte(i))  i = i + 1 }
+	if buf[0] == 5 {
+		handle_socks5(cfd, id, peer, buf)
+	} else {
+		handle_http(cfd, id, peer, buf)
+	}
+}
+
+fn void accept_loop(int lfd){
+	while true {
+		var cfd = tcp.accept_sched(lfd, 1000)
+		if cfd >= 0 {
+			sched.go(handle_client, cfd)
+		}
+	}
+}
+
+fn void main(){
+	var bind_host = "127.0.0.1"
+	var bind_port = 1080
+	var workers = 4
+
+	var argc = os.argc()
+	var i = 1
+	while i < argc {
+		var a = os.arg(i)
+		if find_str(a, "--listen=") == 0 {
+			var hp = a.sub(9, a.len())
+			var col = find_str(hp, ":")
+			if col >= 0 {
+				bind_host = hp.sub(0, col)
+				var p = parse_dec(hp.sub(col + 1, hp.len()))
+				if p > 0 { bind_port = p }
+			} else {
+				var p2 = parse_dec(hp)
+				if p2 > 0 { bind_port = p2 }
+			}
+		} else if find_str(a, "--workers=") == 0 {
+			var w = parse_dec(a.sub(10, a.len()))
+			if w > 0 { workers = w }
+		} else if a == "-h" || a == "--help" {
+			os.print("usage: net_proxy [--listen=HOST:PORT] [--workers=N]\n")
+			os.print("  默认 --listen=127.0.0.1:1080 --workers=4\n")
+			os.print("  同端口支持 HTTP / HTTPS CONNECT / SOCKS5\n")
+			return
+		}
+		i = i + 1
+	}
+
+	var lfd = tcp.listen(bind_host, bind_port)
+	if lfd < 0 {
+		os.eprint("net_proxy: 监听失败 " + bind_host + ":" + bind_port.str())
+		os.exit(1)
+	}
+	var actual_port = tcp.port(lfd)
+	sched.set_workers(workers)
+	os.print("PureG Proxy listening on " + bind_host + ":" + actual_port.str() + " (workers=" + workers.str() + ", HTTP/CONNECT/SOCKS5)\n")
+	sched.go(accept_loop, lfd)
+	sched.wait_all()
+}

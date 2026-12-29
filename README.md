@@ -14,9 +14,10 @@ Windows PE32/PE32+、Linux ELF64 和裸机 ELF64，不依赖 gcc/ld 生成目标
 - `src/arch/pasm.pg`：文本汇编器（`.pgs` 汇编源）
 - `src/arch/`：x86/x64 与 SSE2 浮点编码（`asm.pg` / `flt.pg`）、PE/ELF 打包
 - `src/plat/win/`、`src/plat/linux/`、`src/plat/none/`：无 libc 运行时、网络与 `crypt32` 证书链校验、线程/协程运行时片段
-- `src/net/`：bytes、SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256/ECDSA、RSA、X.509（系统根证书链校验）、DNS、TLS 1.2/1.3
+- `src/net/`：bytes、SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256/ECDSA、RSA、X.509（系统根证书链校验）、DNS、TLS 1.2/1.3、统一 HTTP/HTTPS 客户端（`http` / `url`）、代理级 TCP 服务端与零分配转发（`tcp`）
 - `src/conc/`：有栈协程（`co`）、系统线程与同步原语（`sync`）、Channel（`chan`）、集成 `poll` 网络轮询的 Go 风格协作式调度器（`sched`）
-- `tests/`：语言、浮点、动态库（`dll_lib` / `dll_t`）、后端、网络、密码学、X.509 与并发/网络调度自检（含 `float_t` / `x509_t` / `co` / `thread` / `sched` / `netpoll`）
+- `examples/`：网络与代理示例（`net_https.pg`、`net_http.pg`、`net_proxy.pg`、`net_dns.pg`、`NET.md`）
+- `tests/`：语言、浮点、动态库（`dll_lib` / `dll_t`）、HTTP（`http_t`）、TCP 代理（`tcp_proxy_t`）、后端、网络、密码学、X.509 与并发/网络调度自检（含 `float_t` / `x509_t` / `co` / `thread` / `sched` / `netpoll`）
 - `src/plat/none/boot-none.pgs`：裸机引导的 `.pgs` 汇编源
 
 ## 编译链
@@ -72,7 +73,8 @@ build/pg-linux.elf src/plat/none/boot-none.pgs --base=0x101000 -o boot.bin
 os.print / printInt / printFloat / write / eprint
 os.readFile / writeFile / exists / run / argc / arg / exit
 os.sb / recvByte / getHostByName / connectIP / sendBytes / poll / pollFd
-os.socket / connect / listen / localPort / accept / send / recv / recvbuf / close
+os.socket / connect / connectTimeout / listen / listenIP / localPort / accept
+os.peerIP / peerPort / shutdown / setNoDelay / send / sendRecvBuf / recv / recvbuf / close
 os.verifyCertChain / rand / time / socketU / sendto
 os.addr / handleOf / arrayAt / load / store
 os.atomicAdd / atomicXchg / atomicCas / futexWait / futexWaitMs / futexWake
@@ -114,7 +116,7 @@ CI（`release/ci-linux.sh` / `release/ci-windows.ps1`）与
 - ✅ 裸机目标 `--target=none`（PVH ELF64，QEMU 可跑）
 - ✅ `.pgs` 文本汇编器（`arch/pasm.pg`）与内联汇编 `asm { ... }`
 - ✅ 构建时内置编译器及 `src/` 全部源码，内置网络与标准库模块无需 `-I src` 或显式 `import`
-- ✅ Windows x86 / x64 与 Linux 全端网络原语、SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256/ECDSA、RSA、X.509 系统证书链与 TLS 1.2 / TLS 1.3 完整签名校验
+- ✅ Windows x86 / x64 与 Linux 全端网络原语、SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256/ECDSA、RSA、X.509 系统证书链、TLS 1.2 / TLS 1.3 完整签名校验，统一 `url` / `http` 客户端，以及代理级 `tcp` 服务端与零堆分配中继（支持 `0.0.0.0`、超时建连、半关闭、`TCP_NODELAY`、Linux `MSG_NOSIGNAL`，内置 HTTP/CONNECT/SOCKS5 代理示例 `examples/net_proxy.pg`）
 - ✅ Windows x86 / x64 与 Linux 全端有栈协程（`co`）、1:1 系统线程与同步原语（`sync`）、Channel（`chan`）及集成 `poll` 网络 I/O 轮询的 Go 风格工作窃取调度器（`sched`）
 - ✅ 真 IEEE-754 SSE2 `float`（x64 / Linux 64 位 double，x86 32 位 float；精确十进制字面量、四则/比较/NaN/Inf、隐式 `int -> float` 提升与 `sqrt`/`str`/`toFloat`）
 - ✅ Windows x86 / x64 `.dll` 与 Linux ELF64 `.so` 动态库原生构建（`--shared` / `--dll` / `--so`，自动导出入口模块 `public fn`），以及 `os.dlopen`/`loadLibrary`、`dlsym`/`getProcAddress`、`dlclose`/`freeLibrary`、`os.call`（0..6 参 FFI）与 `os.cstr`，支持互调 PureG 动态库、系统库（`kernel32.dll` / `libc.so.6`）与 C/Python（`ctypes`）宿主

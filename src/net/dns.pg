@@ -217,6 +217,13 @@ fn bool k_lt(int a, int n){
 // ---- 公开入口 ----
 // resolve(host) -> 网络字节序的 IPv4，失败返回 0
 public fn int resolve(string host){
+	// 0. 字面 IPv4 与 localhost 直接返回（Linux 无 libc 的 gethostbyname）
+	var lit = bytes.parse_ip(host)
+	if lit != -1 { return lit }
+	if host == "localhost" || host == "LOCALHOST" || host == "localhost." {
+		return bytes.parse_ip("127.0.0.1")
+	}
+
 	// 1. 先试系统解析（Windows 有效；Linux 返回 0）
 	var ip = os.getHostByName(host)
 	if ip != 0 { return ip }

@@ -109,7 +109,7 @@ if ($Test) {
     New-Item -ItemType Directory -Path (Join-Path $Build 'rt') -Force | Out-Null
     foreach ($arch in @('x64', 'x86')) {
         $cc = Join-Path $Build "pg-$arch.exe"
-        foreach ($t in @('lpi', 'asm_t', 'i64', 'float_t', 'net_hash', 'net_aes', 'sb', 'x25519_t', 'hkdf_t', 'p256_t', 'p256e', 'x509_t', 'co', 'thread', 'sched', 'netpoll')) {
+        foreach ($t in @('lpi', 'asm_t', 'i64', 'float_t', 'net_hash', 'net_aes', 'sb', 'x25519_t', 'hkdf_t', 'p256_t', 'p256e', 'x509_t', 'co', 'thread', 'sched', 'netpoll', 'http_t', 'tcp_proxy_t')) {
             if ($arch -eq 'x86' -and $t -eq 'i64') { continue }
             $out = Join-Path $Build "rt\$t-$arch.exe"
             Remove-Item $out -Force -ErrorAction SilentlyContinue
@@ -164,7 +164,11 @@ fn void main(){
 	sched.wait_all()
 	var fv = (1.5 + 2.5) * 2.0
 	var host_ok = x509.match_pattern("*.pureg.test", "api.pureg.test")
-	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && bc.len() == 2 && cr == 15 && got == 1 && out[0] == 42 && fv == 8.0 && host_ok {
+	var pu = url.parse("https://example.com:8443/v1?k=1")
+	var lfd = tcp.listen("127.0.0.1", 0)
+	var lp = tcp.port(lfd)
+	tcp.close(lfd)
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && bc.len() == 2 && cr == 15 && got == 1 && out[0] == 42 && fv == 8.0 && host_ok && pu.ok && pu.port == 8443 && url.encode("a b") == "a%20b" && lp > 0 {
 		os.print("EMBED_OK\n")
 		return
 	}

@@ -736,6 +736,16 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				rt.rt_emit_listen(a, c.img, c.rti)
 				return
 			}
+			if m == "listenIP" {
+				rt.rt_emit_wsa_startup(a, c.img, c.rti)
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)                     // ip_be
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.mov_rr(a, asm.RDX, asm.RAX)            // port
+				asm.pop_r(a, asm.RCX)                      // ip_be
+				rt.rt_emit_listen_ip(a, c.img, c.rti)
+				return
+			}
 			if m == "localPort" {
 				gen_expr(c, ft, pgc.kid(e, 1))
 				asm.mov_rr(a, asm.RCX, asm.RAX)
@@ -746,6 +756,60 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				gen_expr(c, ft, pgc.kid(e, 1))
 				asm.mov_rr(a, asm.RCX, asm.RAX)
 				rt.rt_emit_accept(a, c.img, c.rti)
+				return
+			}
+			if m == "shutdown" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.mov_rr(a, asm.RDX, asm.RAX)
+				asm.pop_r(a, asm.RCX)
+				rt.rt_emit_shutdown(a, c.img, c.rti)
+				return
+			}
+			if m == "setNoDelay" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.mov_rr(a, asm.RDX, asm.RAX)
+				asm.pop_r(a, asm.RCX)
+				rt.rt_emit_set_nodelay(a, c.img, c.rti)
+				return
+			}
+			if m == "peerIP" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				rt.rt_emit_peer_info(a, c.img, c.rti, false)
+				return
+			}
+			if m == "peerPort" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				rt.rt_emit_peer_info(a, c.img, c.rti, true)
+				return
+			}
+			if m == "connectTimeout" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)                     // fd
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.push_r(a, asm.RAX)                     // ip_be
+				gen_expr(c, ft, pgc.kid(e, 3))
+				asm.push_r(a, asm.RAX)                     // port
+				gen_expr(c, ft, pgc.kid(e, 4))
+				asm.mov_rr(a, asm.RDI, asm.RAX)            // timeout_ms
+				asm.pop_r(a, asm.RSI)                      // port
+				asm.pop_r(a, asm.RDX)                      // ip_be
+				asm.pop_r(a, asm.RCX)                      // fd
+				rt.rt_emit_connect_timeout(a, c.img, c.rti)
+				return
+			}
+			if m == "sendRecvBuf" {
+				gen_expr(c, ft, pgc.kid(e, 1))
+				asm.push_r(a, asm.RAX)
+				gen_expr(c, ft, pgc.kid(e, 2))
+				asm.mov_rr(a, asm.RDX, asm.RAX)
+				asm.pop_r(a, asm.RCX)
+				rt.rt_emit_send_recvbuf(a, c.img, c.rti)
 				return
 			}
 			if m == "verifyCertChain" {
@@ -943,7 +1007,7 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 			if callee.sval == "clear" && argc == 0 {
 				gen_expr(c, ft, rcvb)
 				asm.mov_ri(a, asm.RCX, 0)
-				asm.mov_mr(a, asm.RAX, ARR_LEN_OFF, asm.RCX)
+				asm.mov_mr32(a, asm.RAX, ARR_LEN_OFF, asm.RCX)
 				asm.mov_ri(a, asm.RAX, 0)
 				return
 			}
@@ -1079,13 +1143,13 @@ fn void gen_call(Ctx c, FnTable ft, pgc.Node e){
 				return
 			}
 		}
-		if rcv.tname == "int" {
+		if rcv.tname == "int" || rcv.tname == "bool" {
 			if callee.sval == "str" && argc == 0 {
 				gen_expr(c, ft, rcv)
 				rt.rt_emit_itoa(a, c.img, c.rti)
 				return
 			}
-			if callee.sval == "float" && argc == 0 {
+			if rcv.tname == "int" && callee.sval == "float" && argc == 0 {
 				gen_expr(c, ft, rcv)
 				asm.sse_int_to_float_r(a, asm.RAX)
 				return

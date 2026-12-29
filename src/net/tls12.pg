@@ -31,9 +31,18 @@ import x509
 
 var T12_FD: int = -1
 var T12_INSECURE: bool = false
+var T12_TIMEOUT_MS: int = 0
 
 public fn void set_insecure(bool v){
 	T12_INSECURE = v
+}
+
+public fn bool get_insecure(){
+	return T12_INSECURE
+}
+
+public fn void set_timeout(int ms){
+	T12_TIMEOUT_MS = ms
 }
 var T12_KEY_C: int[:] = []
 var T12_IV_C: int[:] = []
@@ -59,6 +68,13 @@ fn void fail(string m){
 // ===================================================================
 fn bool fill_raw(int n){
 	while T12_RAW.len() - T12_RAWPOS < n {
+		if T12_TIMEOUT_MS > 0 {
+			var ready = os.poll(T12_FD, T12_TIMEOUT_MS)
+			if ready <= 0 {
+				if ready == 0 { fail("读取超时") }
+				return false
+			}
+		}
 		var got = os.recv(T12_FD)
 		if got <= 0 { return false }
 		var i = 0
@@ -325,7 +341,9 @@ fn int[:] build_client_hello(string host, int[:] pubkey, int[:] sid, int[:] rnd)
 	body.push(0x00)
 
 	var exts: int[:] = []
-	ext_sni(exts, host)
+	if host.len() > 0 && bytes.parse_ip(host) == -1 {
+		ext_sni(exts, host)
+	}
 	ext_groups(exts)
 	ext_ec_point_formats(exts)
 	ext_signature_algorithms(exts)
@@ -364,6 +382,7 @@ public fn bool connect(string host, int port, int[:] rnd){
 }
 
 public fn bool connect_to(string addr_host, string sni_host, int port, int[:] rnd){
+	if T12_FD >= 0 { os.close(T12_FD)  T12_FD = -1 }
 	T12_LAST_ERR = ""
 	T12_TRANSCRIPT = bytes.new_bytes(0)
 	T12_RAW = bytes.new_bytes(0)
@@ -387,10 +406,17 @@ public fn bool connect_to(string addr_host, string sni_host, int port, int[:] rn
 		fail("域名解析失败")
 		return false
 	}
-	if os.connectIP(T12_FD, ip, port) != 0 {
+	var crc12 = 0
+	if T12_TIMEOUT_MS > 0 {
+		crc12 = os.connectTimeout(T12_FD, ip, port, T12_TIMEOUT_MS)
+	} else {
+		crc12 = os.connectIP(T12_FD, ip, port)
+	}
+	if crc12 != 0 {
 		fail("connect 失败")
 		return false
 	}
+	os.setNoDelay(T12_FD, 1)
 
 	// 生成 P-256 密钥对
 	var priv = bytes.new_bytes(32)
@@ -635,7 +661,16 @@ public fn int[:] read_app(){
 }
 
 public fn bool write_app(int[:] data){
-	return rec_send(23, data)
+	var off = 0
+	var total = data.len()
+	if total == 0 { return true }
+	while off < total {
+		var chunk = total - off
+		if chunk > 16000 { chunk = 16000 }
+		if !rec_send(23, bytes.slice(data, off, chunk)) { return false }
+		off = off + chunk
+	}
+	return true
 }
 
 public fn string http_get(string host, string path, int maxlen){

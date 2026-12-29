@@ -46,7 +46,8 @@ x64 PE32+ 与 ELF64 的 `int` 为 64 位、`float` 为 64 位 IEEE-754 双精度
 ```text
 print / printInt / printFloat / printChar / write / eprint
 readFile / writeFile / exists / run / argc / arg / exit / now / time / rand
-sb / socket / connect / listen / localPort / accept / send / recv / recvbuf / close
+sb / socket / connect / connectTimeout / listen / listenIP / localPort / accept
+peerIP / peerPort / shutdown / setNoDelay / send / sendRecvBuf / recv / recvbuf / close
 recvByte / getHostByName / connectIP / sendBytes / poll / pollFd / verifyCertChain
 socketU / sendto
 addr / handleOf / arrayAt / load / store
@@ -114,17 +115,17 @@ src/plat/win/         Windows 无 libc 运行时、网络、crypt32 证书链校
 src/plat/linux/       Linux / 裸机（none）原生后端与运行时（emit_linux.pg / lrt.pg / lrt_conc.pg）
 src/plat/none/        裸机引导源（boot-none.pgs）与内嵌模块
 src/arch/             指令、SSE2 浮点（flt.pg）、PE、ELF 编码器、文本汇编器 pasm（.pgs，也用于 asm{} 内联汇编）
-src/net/              bytes、SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256/ECDSA、RSA、X.509、DNS、TLS 1.2/1.3
+src/net/              bytes、SHA-256/384/512、HMAC/HKDF、AES-128-GCM、X25519、P-256/ECDSA、RSA、X.509、DNS、TLS 1.2/1.3、统一 HTTP/HTTPS 客户端（http / url）、代理级 TCP 工具（tcp）
 src/conc/             有栈协程（co）、系统线程与同步原语（sync）、通道（chan）、集成 poll netpoller 的协作式调度器（sched）
 ```
 
 `src/net/bytes.pg` 提供字节数组、大小端读写、切片、拼接、比较和 hex 工具。
 SHA-2 遵循 FIPS 180-4；HMAC 遵循 FIPS 198-1；TLS PRF 使用 RFC 5246 的 P_SHA256；
-AES-128 遵循 FIPS 197；GCM 遵循 NIST SP 800-38D；X25519 / P-256 / RSA / X.509 与 TLS 1.3 / TLS 1.2 支持 x86、x64 与 Linux ELF64 目标，默认通过系统根证书库（Windows `crypt32.dll` / Linux 系统 CA PEM 束）校验证书链、主机名及握手签名（`CertificateVerify` / `ServerKeyExchange` / `Finished`）。
+AES-128 遵循 FIPS 197；GCM 遵循 NIST SP 800-38D；X25519 / P-256 / RSA / X.509 与 TLS 1.3 / TLS 1.2 支持 x86、x64 与 Linux ELF64 目标，默认通过系统根证书库（Windows `crypt32.dll` / Linux 系统 CA PEM 束）校验证书链、主机名及握手签名（`CertificateVerify` / `ServerKeyExchange` / `Finished`）。上层内置 `url` / `http` 客户端自动按 URL 协商 HTTP 或 HTTPS（优先 TLS 1.3，遇仅 1.2 站点自动回退 TLS 1.2），提供 `url.get`/`post`/`post_json`/`post_form`/`put`/`patch`/`delete`/`head`/`options`/`new_request`/`add_header`/`send` 与全局/单次跳过证书校验（`url.set_insecure(true)` / `req.insecure = true`）。
 `src/conc/` 提供 `co`（`create`/`resume`/`yield`/`status`/`destroy`）、`sync`（`thread_start`/`thread_join`/`mutex_*`/`cond_*`/`sem_*`/`once_*`/`wg_*`）、`chan`（`make`/`send`/`recv`/`try_send`/`try_recv`/`close`）与 `sched`（`go`/`yield`/`sleep_ms`/`wait_fd`/`wait_read`/`wait_write`/`recv`/`accept`/`wait_all`/`set_workers`），三端一致且协作式调度。编译器构建时会内嵌 `src/` 全部源码，用户程序可直接调用内置模块而无需 `-I src` 或显式 `import`。
 
 ---
 
 ## 6. 自举验收
 
-引导编译器来自上一版 Release 的二进制（不再有 C 引导链）；x86、x64、Linux 三端分别自举到 fixpoint（连续两代哈希相同）。网络冒烟、浮点、动态库、密码学向量、X.509 与并发/网络调度测试见 `tests/float_t.pg`、`tests/dll_lib.pg`、`tests/dll_t.pg`、`tests/netprim.pg`、`tests/net_hash.pg`、`tests/net_aes.pg`、`tests/x509_t.pg`、`tests/co.pg`、`tests/thread.pg`、`tests/sched.pg`、`tests/netpoll.pg`。
+引导编译器来自上一版 Release 的二进制（不再有 C 引导链）；x86、x64、Linux 三端分别自举到 fixpoint（连续两代哈希相同）。网络冒烟、浮点、动态库、HTTP、TCP 代理、密码学向量、X.509 与并发/网络调度测试见 `tests/float_t.pg`、`tests/dll_lib.pg`、`tests/dll_t.pg`、`tests/http_t.pg`、`tests/tcp_proxy_t.pg`、`tests/netprim.pg`、`tests/net_hash.pg`、`tests/net_aes.pg`、`tests/x509_t.pg`、`tests/co.pg`、`tests/thread.pg`、`tests/sched.pg`、`tests/netpoll.pg`。

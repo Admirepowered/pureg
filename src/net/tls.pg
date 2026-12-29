@@ -30,9 +30,28 @@ import x509
 // ---- 连接状态 ----
 var FD: int = -1
 var INSECURE: bool = false
+var TIMEOUT_MS: int = 0
+var CERT_FAILED: bool = false
+var NET_FAILED: bool = false
 
 public fn void set_insecure(bool v){
 	INSECURE = v
+}
+
+public fn bool get_insecure(){
+	return INSECURE
+}
+
+public fn void set_timeout(int ms){
+	TIMEOUT_MS = ms
+}
+
+public fn bool cert_failed(){
+	return CERT_FAILED
+}
+
+public fn bool net_failed(){
+	return NET_FAILED
 }
 var KEY_C: int[:] = []        // 客户端写密钥（加密我们发出的）
 var IV_C: int[:] = []
@@ -58,6 +77,13 @@ fn void fail(string m){
 // 确保 RAW 里至少有 n 个未消费字节
 fn bool fill_raw(int n){
 	while RAW.len() - RAWPOS < n {
+		if TIMEOUT_MS > 0 {
+			var ready = os.poll(FD, TIMEOUT_MS)
+			if ready <= 0 {
+				if ready == 0 { fail("读取超时") }
+				return false
+			}
+		}
 		var got = os.recv(FD)
 		if got <= 0 { return false }
 		// 把 recvbuf 的 got 字节追加到 RAW，并丢弃已消费部分
@@ -437,7 +463,9 @@ fn int[:] build_client_hello(string host, int[:] pubkey, int[:] session_id, int[
 	body.push(0x00)
 	// extensions
 	var exts: int[:] = []
-	ext_server_name(exts, host)
+	if host.len() > 0 && bytes.parse_ip(host) == -1 {
+		ext_server_name(exts, host)
+	}
 	ext_supported_versions(exts)
 	ext_supported_groups(exts)
 	ext_signature_algorithms(exts)
@@ -609,7 +637,10 @@ public fn bool connect(string host, int port, int[:] random){
 }
 
 public fn bool connect_to(string addr_host, string sni_host, int port, int[:] random){
+	if FD >= 0 { os.close(FD)  FD = -1 }
 	LAST_ERR = ""
+	CERT_FAILED = false
+	NET_FAILED = false
 	// 注意：不要写 xxx = []。空数组字面量赋给全局变量在某些路径上
 	// 会生成 NULL，后续 push 直接段错误。用 new_bytes(0) 拿到真正的空数组。
 	TRANSCRIPT = bytes.new_bytes(0)
@@ -621,25 +652,35 @@ public fn bool connect_to(string addr_host, string sni_host, int port, int[:] ra
 	RCVPOS = 0
 
 	FD = os.socket()
-	 if FD < 0 {
-	 	fail("socket 失败")
-	 	return false
-	 }
+	if FD < 0 {
+		NET_FAILED = true
+		fail("socket 失败")
+		return false
+	}
 
 	// 解析域名：先试字面 IP（32 位有符号下高八位 >= 128 会是负数，不能写 > 0）
 	var ip = 0
 	var literal = bytes.parse_ip(addr_host)
 	if literal != -1 { ip = literal }
 	if ip == 0 { ip = dns.resolve(addr_host) }
-	 if ip == 0 {
-	 	fail("域名解析失败")
-	 	return false
-	 }
+	if ip == 0 {
+		NET_FAILED = true
+		fail("域名解析失败")
+		return false
+	}
 
-	 if os.connectIP(FD, ip, port) != 0 {
-	 	fail("connect 失败")
-	 	return false
-	 }
+	var crc = 0
+	if TIMEOUT_MS > 0 {
+		crc = os.connectTimeout(FD, ip, port, TIMEOUT_MS)
+	} else {
+		crc = os.connectIP(FD, ip, port)
+	}
+	if crc != 0 {
+		NET_FAILED = true
+		fail("connect 失败")
+		return false
+	}
+	os.setNoDelay(FD, 1)
 
 	// 生成 x25519 密钥对（随机来自调用方传入的 random 缓冲）
 	var priv = bytes.new_bytes(32)
@@ -704,11 +745,13 @@ public fn bool connect_to(string addr_host, string sni_host, int port, int[:] ra
 			}
 			leaf = x509.parse_cert(certs.items[0].data)
 			if !leaf.ok {
+				CERT_FAILED = true
 				fail("服务端叶证书解析失败")
 				return false
 			}
 			if !INSECURE {
 				if !x509.verify_chain(sni_host, certs) {
+					CERT_FAILED = true
 					fail("证书链校验失败: " + x509.last_error())
 					return false
 				}
@@ -740,6 +783,7 @@ public fn bool connect_to(string addr_host, string sni_host, int port, int[:] ra
 			content.push(0)
 			bytes.push_bytes(content, th_before, 0, th_before.len())
 			if !x509.verify_tls_sig(leaf, scheme, content, sig) {
+				CERT_FAILED = true
 				fail("CertificateVerify 签名校验失败")
 				return false
 			}
@@ -811,9 +855,18 @@ public fn int[:] read_app(){
 	return bytes.new_bytes(0)
 }
 
-// 发一条应用数据
+// 发应用数据（按 TLS 记录上限自动分片，每片 <= 16000 字节）
 public fn bool write_app(int[:] data){
-	return rec_send(23, data)
+	var off = 0
+	var total = data.len()
+	if total == 0 { return true }
+	while off < total {
+		var chunk = total - off
+		if chunk > 16000 { chunk = 16000 }
+		if !rec_send(23, bytes.slice(data, off, chunk)) { return false }
+		off = off + chunk
+	}
+	return true
 }
 
 // 在已建立的 TLS 连接上发一个 HTTP/1.1 GET，返回响应（最多 maxlen 字节）

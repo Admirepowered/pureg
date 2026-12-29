@@ -1,0 +1,136 @@
+// ===================================================================
+// url —— 简洁的 URL 与 HTTP/HTTPS 请求门面（无需 import，直接 url.get(...)）
+//
+// 示例：
+//   var r = url.get("https://www.baidu.com/")
+//   var r2 = url.post("https://example.com/api", "{\"k\":1}")
+//   var r3 = url.put("https://example.com/api/1", "data")
+//   var r4 = url.delete("https://example.com/api/1")
+//
+// 跳过证书验证：
+//   1) 全局：url.set_insecure(true)
+//   2) 单次：var req = url.new_request("GET", "https://127.0.0.1:8443/")
+//            req.insecure = true
+//            var r = url.send(req)
+// ===================================================================
+import http
+
+// ---- 全局选项 ----
+public fn void set_insecure(bool v){
+	http.set_insecure(v)
+}
+
+public fn bool get_insecure(){
+	return http.get_insecure()
+}
+
+public fn void set_timeout(int ms){
+	http.set_timeout(ms)
+}
+
+public fn void set_max_redirects(int n){
+	http.set_max_redirects(n)
+}
+
+public fn void set_max_body(int n){
+	http.set_max_body(n)
+}
+
+public fn void set_user_agent(string ua){
+	http.set_user_agent(ua)
+}
+
+// ---- URL 解析与编解码 ----
+public fn Url parse(string raw){
+	return http.parse_url(raw)
+}
+
+public fn string resolve(Url base, string loc){
+	return http.resolve_url(base, loc)
+}
+
+public fn string encode(string s){
+	return http.url_encode(s)
+}
+
+public fn string decode(string s){
+	return http.url_decode(s)
+}
+
+// ---- 请求构造与响应读取 ----
+public fn Request new_request(string method, string target){
+	return http.new_request(method, target)
+}
+
+public fn void add_header(Request req, string name, string value){
+	http.add_header(req, name, value)
+}
+
+public fn void set_header(Request req, string name, string value){
+	http.set_header(req, name, value)
+}
+
+public fn Response send(Request req){
+	return http.send(req)
+}
+
+public fn string header(Response resp, string name){
+	return http.header(resp, name)
+}
+
+public fn bool is_ok(Response resp){
+	return http.is_ok(resp)
+}
+
+// ---- 常用 HTTP 方法 ----
+public fn Response request(string method, string target, string body){
+	return http.request(method, target, body)
+}
+
+public fn Response get(string target){
+	return http.get(target)
+}
+
+public fn Response head(string target){
+	return http.head(target)
+}
+
+public fn Response delete(string target){
+	return http.delete(target)
+}
+
+public fn Response del(string target){
+	return http.del(target)
+}
+
+public fn Response options(string target){
+	return http.options(target)
+}
+
+public fn Response post(string target, string body){
+	return http.post(target, body)
+}
+
+public fn Response post_json(string target, string json_body){
+	return http.post_json(target, json_body)
+}
+
+public fn Response post_form(string target, string form_body){
+	return http.post_form(target, form_body)
+}
+
+public fn Response put(string target, string body){
+	return http.put(target, body)
+}
+
+public fn Response put_json(string target, string json_body){
+	return http.put_json(target, json_body)
+}
+
+public fn Response patch(string target, string body){
+	return http.patch(target, body)
+}
+
+public fn Response patch_json(string target, string json_body){
+	return http.patch_json(target, json_body)
+}

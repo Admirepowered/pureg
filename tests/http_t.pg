@@ -1,0 +1,347 @@
+// tests/http_t.pg — 统一 HTTP/HTTPS 客户端（url.* / http.*）全面自检
+// 覆盖：URL 解析、相对跳转解析、百分号编解码、chunked 解码、
+//       本地回环 HTTP 服务器实测 GET / POST / POST_JSON / POST_FORM / PUT /
+//       PUT_JSON / PATCH / DELETE / HEAD / OPTIONS / 自定义头 / chunked /
+//       302 与 307 重定向 / 204 无正文 / 20KB 大请求体
+
+import net.url
+import net.http
+import net.bytes
+
+var FAILS: int = 0
+var LFD: int = -1
+var PORT: int = 0
+
+fn void check(bool ok, string msg){
+	if !ok {
+		os.print("FAIL: " + msg + "\n")
+		FAILS = FAILS + 1
+	}
+}
+
+fn int srv_find_hdr_end(int[:] buf){
+	var n = buf.len()
+	var i = 0
+	while i + 3 < n {
+		if buf[i] == 13 {
+			if buf[i + 1] == 10 {
+				if buf[i + 2] == 13 {
+					if buf[i + 3] == 10 { return i + 4 }
+				}
+			}
+		}
+		i = i + 1
+	}
+	return -1
+}
+
+fn int srv_parse_int(string s){
+	var t = s.trim()
+	var v = 0
+	var i = 0
+	while i < t.len() {
+		var c = t.at(i)
+		if c < 48 || c > 57 { return -1 }
+		v = v * 10 + (c - 48)
+		i = i + 1
+	}
+	return v
+}
+
+fn int srv_find(string s, string needle){
+	var sl = s.len()
+	var nl = needle.len()
+	if nl == 0 { return 0 }
+	if nl > sl { return -1 }
+	var lim = sl - nl
+	var i = 0
+	while i <= lim {
+		var j = 0
+		var ok = true
+		while j < nl {
+			if s.at(i + j) != needle.at(j) {
+				ok = false
+				break
+			}
+			j = j + 1
+		}
+		if ok { return i }
+		i = i + 1
+	}
+	return -1
+}
+
+fn string srv_find_header(string head, string want_low){
+	var pos = 0
+	var n = head.len()
+	while pos < n {
+		var end = pos
+		while end < n {
+			if head.at(end) == 10 { break }
+			end = end + 1
+		}
+		var lend = end
+		if lend > pos {
+			if head.at(lend - 1) == 13 { lend = lend - 1 }
+		}
+		var line = head.sub(pos, lend)
+		pos = end + 1
+		var col = srv_find(line, ":")
+		if col > 0 {
+			var k = line.sub(0, col).trim()
+			// 小写化比较
+			var sb = os.sb()
+			var j = 0
+			while j < k.len() {
+				var ch = k.at(j)
+				if ch >= 65 {
+					if ch <= 90 { ch = ch + 32 }
+				}
+				sb.pushChar(ch)
+				j = j + 1
+			}
+			if sb.str() == want_low {
+				return line.sub(col + 1, line.len()).trim()
+			}
+		}
+	}
+	return ""
+}
+
+fn void srv_send_all(int fd, string s){
+	var b = bytes.from_str(s)
+	var off = 0
+	while off < b.len() {
+		var chunk = b.len() - off
+		if chunk > 16000 { chunk = 16000 }
+		var sb = os.sb()
+		var i = 0
+		while i < chunk {
+			sb.pushChar(b[off + i])
+			i = i + 1
+		}
+		var n = os.sendBytes(fd, sb, sb.len())
+		if n <= 0 { break }
+		off = off + n
+	}
+}
+
+fn void http_server_thread(int lfd){
+	var handled = 0
+	while handled < 64 {
+		var cfd = os.accept(lfd)
+		if cfd < 0 { break }
+		handled = handled + 1
+
+		var buf = bytes.new_bytes(0)
+		var he = -1
+		var clen = 0
+		while true {
+			if he >= 0 {
+				if buf.len() - he >= clen { break }
+			}
+			var rdy = os.poll(cfd, 3000)
+			if rdy <= 0 { break }
+			var n = os.recv(cfd)
+			if n <= 0 { break }
+			var i = 0
+			while i < n {
+				buf.push(os.recvByte(i))
+				i = i + 1
+			}
+			if he < 0 {
+				he = srv_find_hdr_end(buf)
+				if he >= 0 {
+					var htxt = bytes.to_str_n(buf, 0, he)
+					var cls = srv_find_header(htxt, "content-length")
+					if cls.len() > 0 {
+						var v = srv_parse_int(cls)
+						if v > 0 { clen = v }
+					}
+				}
+			}
+		}
+
+		if he < 0 {
+			os.close(cfd)
+			continue
+		}
+
+		var head = bytes.to_str_n(buf, 0, he)
+		var cr = srv_find(head, "\r\n")
+		var rline = head
+		if cr >= 0 { rline = head.sub(0, cr) }
+		var sp1 = srv_find(rline, " ")
+		var method = ""
+		var path = ""
+		if sp1 > 0 {
+			method = rline.sub(0, sp1)
+			var rest = rline.sub(sp1 + 1, rline.len())
+			var sp2 = srv_find(rest, " ")
+			if sp2 > 0 { path = rest.sub(0, sp2) } else { path = rest }
+		}
+		var ct = srv_find_header(head, "content-type")
+		var tok = srv_find_header(head, "x-token")
+		var bl = buf.len() - he
+		if bl > clen { bl = clen }
+		var body = ""
+		if bl > 0 { body = bytes.to_str_n(buf, he, bl) }
+
+		if path == "/quit" {
+			srv_send_all(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbye")
+			os.close(cfd)
+			break
+		} else if method == "HEAD" {
+			srv_send_all(cfd, "HTTP/1.1 200 OK\r\nX-Head: yes\r\nContent-Length: 9999\r\nConnection: close\r\n\r\n")
+		} else if path == "/hello?a=1" {
+			srv_send_all(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Echo-Path: /hello?a=1\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-pureg")
+		} else if path == "/chunked" {
+			srv_send_all(cfd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n7;ext=1\r\n chunk!\r\n0\r\nX-Trail: ok\r\n\r\n")
+		} else if path == "/redir302" {
+			srv_send_all(cfd, "HTTP/1.1 302 Found\r\nLocation: /hello?a=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		} else if path == "/redir302post" {
+			srv_send_all(cfd, "HTTP/1.1 302 Found\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		} else if path == "/redir307" {
+			srv_send_all(cfd, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		} else if path == "/nocontent" {
+			srv_send_all(cfd, "HTTP/1.1 204 No Content\r\nX-Empty: 1\r\nConnection: close\r\n\r\n")
+		} else if path == "/continue" {
+			srv_send_all(cfd, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncreated")
+		} else {
+			var prev = body
+			if prev.len() > 24 { prev = prev.sub(0, 24) }
+			var out = method + "|" + path + "|" + ct + "|" + tok + "|" + body.len().str() + "|" + prev
+			srv_send_all(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + out.len().str() + "\r\nConnection: close\r\n\r\n" + out)
+		}
+		os.close(cfd)
+	}
+}
+
+fn void test_unit(){
+	// 1) URL 解析
+	var u1 = url.parse("https://Example.COM:8443/api/v1?x=1&y=2#top")
+	check(u1.ok, "parse https with port")
+	check(u1.scheme == "https" && u1.host == "Example.COM" && u1.port == 8443, "u1 fields")
+	check(u1.path == "/api/v1?x=1&y=2" && u1.query == "x=1&y=2", "u1 path/query")
+
+	var u2 = url.parse("http://localhost")
+	check(u2.ok && u2.scheme == "http" && u2.host == "localhost" && u2.port == 80 && u2.path == "/", "parse default http")
+
+	var u3 = url.parse("https://www.baidu.com?q=pureg")
+	check(u3.ok && u3.port == 443 && u3.path == "/?q=pureg" && u3.query == "q=pureg", "parse query without slash")
+
+	var ubad = url.parse("ftp://example.com/a")
+	check(!ubad.ok && ubad.error.len() > 0, "reject non-http scheme")
+
+	// 2) 相对重定向解析
+	var base = url.parse("https://api.test:8443/v1/items/list?p=1")
+	check(url.resolve(base, "/v2/ok") == "https://api.test:8443/v2/ok", "resolve root-relative")
+	check(url.resolve(base, "detail") == "https://api.test:8443/v1/items/detail", "resolve path-relative")
+	check(url.resolve(base, "//cdn.test/a.js") == "https://cdn.test/a.js", "resolve proto-relative")
+	check(url.resolve(base, "http://other.test/x") == "http://other.test/x", "resolve absolute")
+
+	// 3) 百分号编解码与 chunked 解码
+	var enc = url.encode("hello world/a=1&b=2")
+	check(enc == "hello%20world%2Fa%3D1%26b%3D2", "url.encode got=" + enc)
+	check(url.decode(enc) == "hello world/a=1&b=2", "url.decode roundtrip")
+	check(http.decode_chunked("4\r\nPure\r\n1;foo=bar\r\nG\r\n0\r\n\r\n") == "PureG", "decode_chunked")
+}
+
+fn void test_loopback(){
+	LFD = os.listen(0)
+	check(LFD >= 0, "os.listen(0)")
+	PORT = os.localPort(LFD)
+	check(PORT > 0, "os.localPort")
+	var th = os.threadStart(http_server_thread, LFD)
+	var base = "http://localhost:" + PORT.str()
+
+	// 1) url.get
+	var r1 = url.get(base + "/hello?a=1")
+	check(url.is_ok(r1) && r1.status == 200 && r1.body == "hello-pureg", "GET /hello body=" + r1.body + " err=" + r1.error)
+	check(url.header(r1, "x-echo-path") == "/hello?a=1", "case-insensitive header lookup")
+	check(r1.tls_version == "", "plain http tls_version empty")
+
+	// 2) url.post（自动识别 JSON Content-Type）与 url.post_form
+	var r2 = url.post(base + "/echo", "{\"k\":1}")
+	check(url.is_ok(r2) && r2.body == "POST|/echo|application/json||7|{\"k\":1}", "POST json got=" + r2.body)
+
+	var r2f = url.post_form(base + "/form", "a=1&b=2")
+	check(url.is_ok(r2f) && r2f.body == "POST|/form|application/x-www-form-urlencoded||7|a=1&b=2", "POST form got=" + r2f.body)
+
+	// 3) url.put / url.patch / url.delete / url.options / url.head
+	var r3 = url.put(base + "/item/1", "updated")
+	check(url.is_ok(r3) && r3.body == "PUT|/item/1|text/plain; charset=utf-8||7|updated", "PUT got=" + r3.body)
+
+	var r3j = url.put_json(base + "/item/2", "{\"ok\":true}")
+	check(url.is_ok(r3j) && r3j.body == "PUT|/item/2|application/json||11|{\"ok\":true}", "PUT json got=" + r3j.body)
+
+	var r4 = url.patch(base + "/item/1", "{\"v\":2}")
+	check(url.is_ok(r4) && r4.body == "PATCH|/item/1|application/json||7|{\"v\":2}", "PATCH got=" + r4.body)
+
+	var r5 = url.delete(base + "/item/1")
+	check(url.is_ok(r5) && r5.body == "DELETE|/item/1|||0|", "DELETE got=" + r5.body)
+
+	var r6 = url.options(base + "/api")
+	check(url.is_ok(r6) && r6.body == "OPTIONS|/api|||0|", "OPTIONS got=" + r6.body)
+
+	var r7 = url.head(base + "/hello")
+	check(url.is_ok(r7) && r7.status == 200 && r7.body == "" && url.header(r7, "X-Head") == "yes", "HEAD zero-body")
+
+	// 4) 自定义请求头 + 构造器（url.new_request / url.set_header / url.send）
+	var req = url.new_request("POST", base + "/custom")
+	req.body = "payload"
+	req.content_type = "application/octet-stream"
+	url.add_header(req, "X-Token", "old")
+	url.set_header(req, "x-token", "secret-42")
+	var r8 = url.send(req)
+	check(url.is_ok(r8) && r8.body == "POST|/custom|application/octet-stream|secret-42|7|payload", "custom headers got=" + r8.body)
+
+	// 5) Transfer-Encoding: chunked、204 No Content、100 Continue
+	var r9 = url.get(base + "/chunked")
+	check(url.is_ok(r9) && r9.body == "hello chunk!", "chunked body got=" + r9.body)
+
+	var r10 = url.get(base + "/nocontent")
+	check(r10.ok && r10.status == 204 && r10.body == "" && url.header(r10, "X-Empty") == "1", "204 No Content")
+
+	var r11 = url.post(base + "/continue", "x")
+	check(r11.ok && r11.status == 201 && r11.body == "created", "100 Continue + 201 got=" + r11.status.str() + "/" + r11.body)
+
+	// 6) 重定向：302 GET、302 POST->GET、307 POST 保留方法与正文
+	var r12 = url.get(base + "/redir302")
+	check(url.is_ok(r12) && r12.body == "hello-pureg" && r12.final_url == base + "/hello?a=1", "302 GET redirect")
+
+	var r13 = url.post(base + "/redir302post", "dropme")
+	check(url.is_ok(r13) && r13.body == "GET|/echo|||0|", "302 POST->GET got=" + r13.body)
+
+	var r14 = url.post(base + "/redir307", "keepme")
+	check(url.is_ok(r14) && r14.body == "POST|/echo|text/plain; charset=utf-8||6|keepme", "307 preserve POST got=" + r14.body)
+
+	// 禁用重定向
+	var rno = url.new_request("GET", base + "/redir302")
+	rno.max_redirects = 0
+	var r15 = url.send(rno)
+	check(r15.ok && r15.status == 302 && url.header(r15, "Location") == "/hello?a=1", "max_redirects=0")
+
+	// 7) 20 KB 大请求体分片发送
+	var big = os.sb()
+	var bi = 0
+	while bi < 20480 {
+		big.pushChar(65 + (bi % 26))
+		bi = bi + 1
+	}
+	var r16 = url.put(base + "/big", big.str())
+	check(url.is_ok(r16) && srv_find(r16.body, "|20480|ABCDEFGHIJKLMNOPQRSTUVWX") >= 0, "20KB PUT got=" + r16.body)
+
+	// 通知服务端退出并等待线程结束
+	var rq = url.get(base + "/quit")
+	check(rq.ok && rq.body == "bye", "server quit")
+	os.threadJoin(th)
+	os.close(LFD)
+}
+
+fn void main(){
+	test_unit()
+	test_loopback()
+	os.print("http_t: fails=" + FAILS.str() + "\n")
+	if FAILS != 0 { os.exit(1) }
+}

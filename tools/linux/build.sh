@@ -136,7 +136,7 @@ if [ "$TEST" = "1" ]; then
   mkdir -p build/rt
   # 说明：net_hash / net_aes 含超长数组字面量与巨型字符串常量，
   # Linux 目标编译器目前编它们会段错误（既有问题），暂不列入。
-  for t in lpi asm_t i64 float_t sb x25519_t hkdf_t p256_t p256e x509_t co thread sched netpoll; do
+  for t in lpi asm_t i64 float_t sb x25519_t hkdf_t p256_t p256e x509_t co thread sched netpoll http_t tcp_proxy_t; do
     out="build/rt/$t.elf"
     rm -f "$out"
     if ! ./build/pg-linux.elf --target=linux -o "$out" "tests/$t.pg" >/dev/null 2>&1; then
@@ -198,7 +198,11 @@ fn void main(){
 	sched.wait_all()
 	var fv = (1.5 + 2.5) * 2.0
 	var host_ok = x509.match_pattern("*.pureg.test", "api.pureg.test")
-	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && bc.len() == 2 && cr == 15 && got == 1 && out[0] == 42 && fv == 8.0 && host_ok {
+	var pu = url.parse("https://example.com:8443/v1?k=1")
+	var lfd = tcp.listen("127.0.0.1", 0)
+	var lp = tcp.port(lfd)
+	tcp.close(lfd)
+	if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && bytes.to_str(pt) == "hi" && bc.len() == 2 && cr == 15 && got == 1 && out[0] == 42 && fv == 8.0 && host_ok && pu.ok && pu.port == 8443 && url.encode("a b") == "a%20b" && lp > 0 {
 		os.print("EMBED_OK\n")
 		return
 	}

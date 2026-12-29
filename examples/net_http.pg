@@ -1,92 +1,27 @@
 // ===================================================================
-// net_http —— 明文 HTTP（TCP），不经过 TLS
+// net_http —— 统一 HTTP / HTTPS 请求示例（url.get / post / put / delete）
 //
-// 用到的原语：
-//   os.socket()                      新建 TCP 套接字
-//   os.connect(fd, "1.2.3.4", 80)    IP 必须是字面量
-//   os.connectIP(fd, ip, 80)         ip 可以是运行期的值（DNS 结果）
-//   os.sendBytes(fd, sb, n)          发送字节缓冲
-//   os.poll(fd, ms)                  等可读，>0 就绪 / 0 超时 / <0 出错
-//   os.recv(fd)                      收一次，返回字节数（进内部缓冲）
-//   os.recvByte(i)                   读内部缓冲的第 i 字节
-//   os.recvbuf()                     内部缓冲的首地址（当作字符串用）
-//   os.close(fd)                     关闭
+// 无需显式 import、无需 -I src，也无需区分 TLS 1.3 / TLS 1.2：
+//   url.get("http://...") / url.get("https://...")
+//   url.post(target, body) / url.put(target, body) / url.delete(target)
 //
 // 编译运行：
-//   pg --target=x64 -I src -o net_http.exe examples/net_http.pg
+//   pg --target=x64 -o net_http.exe examples/net_http.pg
 //   ./net_http.exe
 // ===================================================================
-import net.dns
-import net.bytes
-
-fn int connect_host(string host, int port){
-	var ip = 0
-	var lit = bytes.parse_ip(host)
-	if lit > 0 { ip = lit }
-	if ip == 0 { ip = dns.resolve(host) }
-	if ip == 0 { return -1 }
-
-	var fd = os.socket()
-	if fd < 0 { return -1 }
-	if os.connectIP(fd, ip, port) != 0 {
-		os.close(fd)
-		return -1
-	}
-	return fd
-}
 
 fn void main(){
-	var host = "www.baidu.com"
-	var fd = connect_host(host, 80)
-	if fd < 0 {
-		os.print("连接失败\n")
+	// 明文 HTTP GET（自动处理 301/302 重定向，若只想看 301 可设 max_redirects = 0）
+	var req = url.new_request("GET", "http://www.baidu.com/")
+	req.max_redirects = 0
+	var r = url.send(req)
+	if !r.ok {
+		os.eprint("请求失败: " + r.error)
 		return
 	}
-	os.print("已连接 ")
-	os.print(host)
-	os.print(":80\n")
-
-	// 构造请求：HTTP/1.0 让服务端回完就关，省得处理 chunked
-	var req = os.sb()
-	req.push("GET / HTTP/1.0\r\n")
-	req.push("Host: " + host + "\r\n")
-	req.push("User-Agent: pureg\r\n")
-	req.push("Connection: close\r\n")
-	req.push("\r\n")
-	os.sendBytes(fd, req, req.len())
-
-	// 等响应
-	var ready = os.poll(fd, 5000)
-	os.print("poll = ")
-	os.print(ready.str())
-	os.print("\n")
-	if ready <= 0 {
-		os.close(fd)
-		return
-	}
-
-	// 把收到的字节攒起来
-	var body = os.sb()
-	var total = 0
-	while true {
-		var n = os.recv(fd)
-		if n <= 0 { break }
-		var i = 0
-		while i < n {
-			body.pushChar(os.recvByte(i))
-			i = i + 1
-		}
-		total = total + n
-		if total > 4096 { break }
-	}
-	os.close(fd)
-
-	os.print("共收到 ")
-	os.print(total.str())
-	os.print(" 字节，前 400 字节：\n---\n")
-	var text = body.str()
-	var cut = text.len()
-	if cut > 400 { cut = 400 }
-	os.print(text.sub(0, cut))
-	os.print("\n---\n")
+	os.print("HTTP " + r.status.str() + " " + r.status_text + "\n")
+	os.print("Location: " + url.header(r, "Location") + "\n")
+	var cut = r.body.len()
+	if cut > 200 { cut = 200 }
+	os.print(r.body.sub(0, cut) + "\n")
 }

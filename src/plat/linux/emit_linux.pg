@@ -1464,6 +1464,18 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				lrt.lrt_emit_listen(a)
 				return
 			}
+			if m == "listenIP" {
+				var liMark = lslot_mark()
+				var liIP = lslot_add("$liIP")
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_mr(a, asm.RBP, liIP, asm.RAX)
+				lgen_expr(c, pgc.node_kid(e, 2))
+				asm.mov_rr(a, asm.RSI, asm.RAX)
+				asm.mov_rm(a, asm.RDI, asm.RBP, liIP)
+				lrt.lrt_emit_listen_ip(a)
+				lslot_release(liMark)
+				return
+			}
 			if m == "localPort" {
 				lgen_expr(c, pgc.node_kid(e, 1))
 				asm.mov_rr(a, asm.RDI, asm.RAX)
@@ -1474,6 +1486,74 @@ fn void lgen_call(LCtx c, pgc.Node e){
 				lgen_expr(c, pgc.node_kid(e, 1))
 				asm.mov_rr(a, asm.RDI, asm.RAX)
 				lrt.lrt_emit_accept(a)
+				return
+			}
+			if m == "shutdown" {
+				var shMark = lslot_mark()
+				var shFD = lslot_add("$shFD")
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_mr(a, asm.RBP, shFD, asm.RAX)
+				lgen_expr(c, pgc.node_kid(e, 2))
+				asm.mov_rr(a, asm.RSI, asm.RAX)
+				asm.mov_rm(a, asm.RDI, asm.RBP, shFD)
+				lrt.lrt_emit_shutdown(a)
+				lslot_release(shMark)
+				return
+			}
+			if m == "setNoDelay" {
+				var ndMark = lslot_mark()
+				var ndFD = lslot_add("$ndFD")
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_mr(a, asm.RBP, ndFD, asm.RAX)
+				lgen_expr(c, pgc.node_kid(e, 2))
+				asm.mov_rr(a, asm.RSI, asm.RAX)
+				asm.mov_rm(a, asm.RDI, asm.RBP, ndFD)
+				lrt.lrt_emit_set_nodelay(a)
+				lslot_release(ndMark)
+				return
+			}
+			if m == "peerIP" {
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				lrt.lrt_emit_peer_info(a, false)
+				return
+			}
+			if m == "peerPort" {
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_rr(a, asm.RDI, asm.RAX)
+				lrt.lrt_emit_peer_info(a, true)
+				return
+			}
+			if m == "connectTimeout" {
+				var ctMark = lslot_mark()
+				var ctFD = lslot_add("$ctFD")
+				var ctIP = lslot_add("$ctIP")
+				var ctPT = lslot_add("$ctPT")
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_mr(a, asm.RBP, ctFD, asm.RAX)
+				lgen_expr(c, pgc.node_kid(e, 2))
+				asm.mov_mr(a, asm.RBP, ctIP, asm.RAX)
+				lgen_expr(c, pgc.node_kid(e, 3))
+				asm.mov_mr(a, asm.RBP, ctPT, asm.RAX)
+				lgen_expr(c, pgc.node_kid(e, 4))
+				asm.mov_rr(a, asm.RCX, asm.RAX)
+				asm.mov_rm(a, asm.RDX, asm.RBP, ctPT)
+				asm.mov_rm(a, asm.RSI, asm.RBP, ctIP)
+				asm.mov_rm(a, asm.RDI, asm.RBP, ctFD)
+				lrt.lrt_emit_connect_timeout(a)
+				lslot_release(ctMark)
+				return
+			}
+			if m == "sendRecvBuf" {
+				var srMark = lslot_mark()
+				var srFD = lslot_add("$srFD")
+				lgen_expr(c, pgc.node_kid(e, 1))
+				asm.mov_mr(a, asm.RBP, srFD, asm.RAX)
+				lgen_expr(c, pgc.node_kid(e, 2))
+				asm.mov_rr(a, asm.RSI, asm.RAX)
+				asm.mov_rm(a, asm.RDI, asm.RBP, srFD)
+				lrt.lrt_emit_send_recvbuf(a)
+				lslot_release(srMark)
 				return
 			}
 			if m == "verifyCertChain" {
@@ -2050,10 +2130,129 @@ fn void lgen_call(LCtx c, pgc.Node e){
 			return
 		}
 		if mm == "trim" && argc == 0 {
-				lgen_expr(c, recv)
-				lgen_trim(c, asm.RAX)
-				return
+			lgen_expr(c, recv)
+			lgen_trim(c, asm.RAX)
+			return
+		}
+		if (mm == "indexOf" || mm == "contains") && argc == 1 {
+			// indexOf(sub) -> int (-1 未找到)；contains(sub) -> bool
+			lgen_expr(c, recv)
+			asm.push_r(a, asm.RAX)
+			lgen_expr(c, pgc.node_kid(e, 1))
+			asm.mov_rr(a, asm.RDI, asm.RAX)        // rdi = needle
+			asm.pop_r(a, asm.RSI)                  // rsi = haystack
+			// r8 = strlen(haystack)
+			asm.xor_rr(a, asm.R8, asm.R8)
+			var lh = asm.asm_label(a)
+			var dh = asm.asm_label(a)
+			asm.asm_bind(a, lh)
+			asm.mov_rr(a, asm.RAX, asm.RSI)
+			asm.add_rr(a, asm.RAX, asm.R8)
+			asm.movzx_mem(a, asm.RAX, asm.RAX)
+			asm.test_rr(a, asm.RAX, asm.RAX)
+			asm.jcc(a, asm.CC_E, dh, 0)
+			asm.inc_r(a, asm.R8)
+			asm.jmp_rel32(a, lh, 0)
+			asm.asm_bind(a, dh)
+			// r9 = strlen(needle)
+			asm.xor_rr(a, asm.R9, asm.R9)
+			var ln = asm.asm_label(a)
+			var dn = asm.asm_label(a)
+			asm.asm_bind(a, ln)
+			asm.mov_rr(a, asm.RAX, asm.RDI)
+			asm.add_rr(a, asm.RAX, asm.R9)
+			asm.movzx_mem(a, asm.RAX, asm.RAX)
+			asm.test_rr(a, asm.RAX, asm.RAX)
+			asm.jcc(a, asm.CC_E, dn, 0)
+			asm.inc_r(a, asm.R9)
+			asm.jmp_rel32(a, ln, 0)
+			asm.asm_bind(a, dn)
+			var l_zero = asm.asm_label(a)
+			var l_notfound = asm.asm_label(a)
+			var l_done = asm.asm_label(a)
+			asm.test_rr(a, asm.R9, asm.R9)
+			asm.jcc(a, asm.CC_E, l_zero, 0)
+			asm.cmp_rr(a, asm.R9, asm.R8)
+			asm.jcc(a, asm.CC_G, l_notfound, 0)
+			// r10 = r8 - r9（最大起点），rcx = i = 0
+			asm.mov_rr(a, asm.R10, asm.R8)
+			asm.sub_rr(a, asm.R10, asm.R9)
+			asm.xor_rr(a, asm.RCX, asm.RCX)
+			var l_out = asm.asm_label(a)
+			var l_in = asm.asm_label(a)
+			var l_next = asm.asm_label(a)
+			var l_found = asm.asm_label(a)
+			asm.asm_bind(a, l_out)
+			asm.cmp_rr(a, asm.RCX, asm.R10)
+			asm.jcc(a, asm.CC_G, l_notfound, 0)
+			asm.xor_rr(a, asm.RDX, asm.RDX)
+			asm.asm_bind(a, l_in)
+			asm.cmp_rr(a, asm.RDX, asm.R9)
+			asm.jcc(a, asm.CC_GE, l_found, 0)
+			asm.mov_rr(a, asm.RAX, asm.RSI)
+			asm.add_rr(a, asm.RAX, asm.RCX)
+			asm.add_rr(a, asm.RAX, asm.RDX)
+			asm.movzx_mem(a, asm.R11, asm.RAX)
+			asm.mov_rr(a, asm.RAX, asm.RDI)
+			asm.add_rr(a, asm.RAX, asm.RDX)
+			asm.movzx_mem(a, asm.RAX, asm.RAX)
+			asm.cmp_rr(a, asm.R11, asm.RAX)
+			asm.jcc(a, asm.CC_NE, l_next, 0)
+			asm.inc_r(a, asm.RDX)
+			asm.jmp_rel32(a, l_in, 0)
+			asm.asm_bind(a, l_next)
+			asm.inc_r(a, asm.RCX)
+			asm.jmp_rel32(a, l_out, 0)
+			asm.asm_bind(a, l_zero)
+			asm.xor_rr(a, asm.RCX, asm.RCX)
+			asm.asm_bind(a, l_found)
+			if mm == "contains" {
+				asm.mov_ri(a, asm.RAX, 1)
+			} else {
+				asm.mov_rr(a, asm.RAX, asm.RCX)
 			}
+			asm.jmp_rel32(a, l_done, 0)
+			asm.asm_bind(a, l_notfound)
+			if mm == "contains" {
+				asm.xor_rr(a, asm.RAX, asm.RAX)
+			} else {
+				asm.mov_ri(a, asm.RAX, -1)
+			}
+			asm.asm_bind(a, l_done)
+			return
+		}
+		if mm == "startsWith" && argc == 1 {
+			lgen_expr(c, recv)
+			asm.push_r(a, asm.RAX)
+			lgen_expr(c, pgc.node_kid(e, 1))
+			asm.mov_rr(a, asm.RDI, asm.RAX)        // rdi = pref
+			asm.pop_r(a, asm.RSI)                  // rsi = s
+			asm.xor_rr(a, asm.RCX, asm.RCX)
+			var l_sw = asm.asm_label(a)
+			var l_yes = asm.asm_label(a)
+			var l_no = asm.asm_label(a)
+			var l_sw_end = asm.asm_label(a)
+			asm.asm_bind(a, l_sw)
+			asm.mov_rr(a, asm.RAX, asm.RDI)
+			asm.add_rr(a, asm.RAX, asm.RCX)
+			asm.movzx_mem(a, asm.RDX, asm.RAX)
+			asm.test_rr(a, asm.RDX, asm.RDX)
+			asm.jcc(a, asm.CC_E, l_yes, 0)
+			asm.mov_rr(a, asm.RAX, asm.RSI)
+			asm.add_rr(a, asm.RAX, asm.RCX)
+			asm.movzx_mem(a, asm.RAX, asm.RAX)
+			asm.cmp_rr(a, asm.RAX, asm.RDX)
+			asm.jcc(a, asm.CC_NE, l_no, 0)
+			asm.inc_r(a, asm.RCX)
+			asm.jmp_rel32(a, l_sw, 0)
+			asm.asm_bind(a, l_yes)
+			asm.mov_ri(a, asm.RAX, 1)
+			asm.jmp_rel32(a, l_sw_end, 0)
+			asm.asm_bind(a, l_no)
+			asm.xor_rr(a, asm.RAX, asm.RAX)
+			asm.asm_bind(a, l_sw_end)
+			return
+		}
 		if mm == "truncate" && argc == 1 {
 			// 数组截断：只改头里的 len 字段，不释放内存
 			var trMark = lslot_mark()
@@ -2748,9 +2947,9 @@ fn int build_common(string entry, string out_path){
 		mi = mi + 1
 	}
 
-	// 内嵌源码的编译器本体 .text 会接近或超过 1MB，在生成任何指令前把 .data RVA
-	// 抬高到 2MB，确保 .text 绝不覆盖 .data；普通程序与裸机保持 1MB 布局不变。
-	if !LBARE && LPool.len() > 65536 {
+	// 内嵌源码的编译器本体或引入完整 HTTPS/TLS/X.509 栈的程序 .text 会接近或超过 1MB，
+	// 在生成任何指令前把 .data RVA 抬高到 2MB，确保 .text 绝不覆盖 .data；小体量程序与裸机保持 1MB 布局不变。
+	if !LBARE && (LPool.len() > 65536 || pgc.fns.items.len() > 160) {
 		elf.elf_set_data_rva(0x200000)
 	} else {
 		elf.elf_set_data_rva(0x100000)

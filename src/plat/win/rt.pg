@@ -48,7 +48,11 @@ struct RtImports {
 	public int ws2_listen
 	public int ws2_accept
 	public int ws2_setsockopt
+	public int ws2_getsockopt
 	public int ws2_getsockname
+	public int ws2_getpeername
+	public int ws2_shutdown
+	public int ws2_ioctlsocket
 	// UTF-8：把控制台输出代码页设为 65001
 	public int set_console_output_cp
 	// WSAStartup 自旋等待用（与 rt_conc 登记的是同一个导入项）
@@ -126,7 +130,11 @@ fn RtImports rt_imports(PeImage p){
 	r.ws2_listen = pe.pe_import_from(p, WS2_DLL, "listen")
 	r.ws2_accept = pe.pe_import_from(p, WS2_DLL, "accept")
 	r.ws2_setsockopt = pe.pe_import_from(p, WS2_DLL, "setsockopt")
+	r.ws2_getsockopt = pe.pe_import_from(p, WS2_DLL, "getsockopt")
 	r.ws2_getsockname = pe.pe_import_from(p, WS2_DLL, "getsockname")
+	r.ws2_getpeername = pe.pe_import_from(p, WS2_DLL, "getpeername")
+	r.ws2_shutdown = pe.pe_import_from(p, WS2_DLL, "shutdown")
+	r.ws2_ioctlsocket = pe.pe_import_from(p, WS2_DLL, "ioctlsocket")
 	r.bcrypt_gen_random = pe.pe_import_from(p, BCRYPT_DLL, "BCryptGenRandom")
 	r.get_sys_time = pe.pe_import(p, "GetSystemTimeAsFileTime")
 	r.get_std_handle = pe.pe_import(p, "GetStdHandle")
@@ -1959,10 +1967,10 @@ fn void rt_emit_poll_fd(Asm a, PeImage p, RtImports r){
 	asm.pop_r(a, asm.RBX)
 }
 
-// listen(port)：绑定 127.0.0.1:port（SO_REUSEADDR）并 listen(128)
-//   in:  rcx = host-order port (0 = 临时端口)
+// listenIP(ip_be, port)：绑定指定 IPv4:port（0 = 0.0.0.0，SO_REUSEADDR）并 listen(512)
+//   in:  rcx = network-order IPv4, rdx = host-order port (0 = 临时端口)
 //   out: rax = 监听 fd（失败返回 -1）
-fn void rt_emit_listen(Asm a, PeImage p, RtImports r){
+fn void rt_emit_listen_ip(Asm a, PeImage p, RtImports r){
 	var l_close_fail = asm.asm_label(a)
 	var l_fail = asm.asm_label(a)
 	var l_done = asm.asm_label(a)
@@ -1970,8 +1978,9 @@ fn void rt_emit_listen(Asm a, PeImage p, RtImports r){
 	asm.push_r(a, asm.RBX)
 	asm.push_r(a, asm.RSI)
 	asm.push_r(a, asm.RDI)
-	asm.mov_rr(a, asm.RSI, asm.RCX)               // rsi = port
 	asm.sub_ri(a, asm.RSP, 32)
+	asm.mov_mr32(a, asm.RSP, 24, asm.RCX)         // [rsp+24] = ip_be
+	asm.mov_rr(a, asm.RSI, asm.RDX)               // rsi = port
 
 	rt_emit_socket(a, p, r)
 	asm.mov_rr(a, asm.RBX, asm.RAX)               // rbx = fd
@@ -1988,7 +1997,7 @@ fn void rt_emit_listen(Asm a, PeImage p, RtImports r){
 	asm.win_arg_i(a, 4)
 	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_setsockopt), 5)
 
-	// sockaddr_in: 127.0.0.1:port
+	// sockaddr_in: ip_be:port
 	asm.mov_rr(a, asm.RAX, asm.RSI)
 	asm.and_ri(a, asm.RAX, 0xFF)
 	asm.shl_ri(a, asm.RAX, 8)
@@ -1998,7 +2007,8 @@ fn void rt_emit_listen(Asm a, PeImage p, RtImports r){
 	asm.shl_ri(a, asm.RAX, 16)
 	asm.add_ri(a, asm.RAX, 2)                     // AF_INET | (port_be << 16)
 	asm.mov_mr32(a, asm.RSP, 0, asm.RAX)
-	asm.mov_mi(a, asm.RSP, 4, 0x0100007F)         // 127.0.0.1
+	asm.mov_rm32(a, asm.RAX, asm.RSP, 24)
+	asm.mov_mr32(a, asm.RSP, 4, asm.RAX)          // sin_addr = ip_be
 	asm.mov_mi(a, asm.RSP, 8, 0)
 	asm.mov_mi(a, asm.RSP, 12, 0)
 
@@ -2012,7 +2022,7 @@ fn void rt_emit_listen(Asm a, PeImage p, RtImports r){
 	asm.jcc(a, asm.CC_NE, l_close_fail, 0)
 
 	asm.win_arg_r(a, asm.RBX)
-	asm.win_arg_i(a, 128)
+	asm.win_arg_i(a, 512)
 	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_listen), 2)
 	asm.sext_rax(a)
 	asm.test_rr(a, asm.RAX, asm.RAX)
@@ -2032,6 +2042,15 @@ fn void rt_emit_listen(Asm a, PeImage p, RtImports r){
 	asm.pop_r(a, asm.RDI)
 	asm.pop_r(a, asm.RSI)
 	asm.pop_r(a, asm.RBX)
+}
+
+// listen(port)：绑定 127.0.0.1:port（SO_REUSEADDR）并 listen(512)
+//   in:  rcx = host-order port (0 = 临时端口)
+//   out: rax = 监听 fd（失败返回 -1）
+fn void rt_emit_listen(Asm a, PeImage p, RtImports r){
+	asm.mov_rr(a, asm.RDX, asm.RCX)
+	asm.mov_ri(a, asm.RCX, 0x0100007F)
+	rt_emit_listen_ip(a, p, r)
 }
 
 // localPort(fd) -> 主机序端口号（失败返回 -1）
@@ -2079,6 +2098,242 @@ fn void rt_emit_accept(Asm a, PeImage p, RtImports r){
 	asm.win_arg_i(a, 0)
 	asm.win_arg_i(a, 0)
 	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_accept), 3)
+}
+
+// shutdown(fd, how) -> 0 成功 / -1 失败（0=RD, 1=WR, 2=RDWR）
+//   in: rcx = fd, rdx = how
+fn void rt_emit_shutdown(Asm a, PeImage p, RtImports r){
+	asm.win_arg_r(a, asm.RCX)
+	asm.win_arg_r(a, asm.RDX)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_shutdown), 2)
+	asm.sext_rax(a)
+}
+
+// setNoDelay(fd, on) -> 0 成功 / -1 失败（TCP_NODELAY）
+//   in: rcx = fd, rdx = on (0/1)
+fn void rt_emit_set_nodelay(Asm a, PeImage p, RtImports r){
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RDI)
+	asm.sub_ri(a, asm.RSP, 16)
+	asm.mov_rr(a, asm.RBX, asm.RCX)
+	asm.mov_mr32(a, asm.RSP, 0, asm.RDX)
+	asm.lea(a, asm.RDI, asm.RSP, 0)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_arg_i(a, 6)                           // IPPROTO_TCP
+	asm.win_arg_i(a, 1)                           // TCP_NODELAY
+	asm.win_arg_r(a, asm.RDI)
+	asm.win_arg_i(a, 4)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_setsockopt), 5)
+	asm.sext_rax(a)
+	asm.add_ri(a, asm.RSP, 16)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// peerIP / peerPort(fd)（getpeername）
+//   in: rcx = fd
+fn void rt_emit_peer_info(Asm a, PeImage p, RtImports r, bool want_port){
+	var l_fail = asm.asm_label(a)
+	var l_done = asm.asm_label(a)
+
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RDI)
+	asm.sub_ri(a, asm.RSP, 32)
+	asm.mov_mi(a, asm.RSP, 16, 16)
+	asm.mov_rr(a, asm.RBX, asm.RSP)
+	asm.lea(a, asm.RDI, asm.RSP, 16)
+	asm.win_arg_r(a, asm.RCX)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_arg_r(a, asm.RDI)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_getpeername), 3)
+	asm.sext_rax(a)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_NE, l_fail, 0)
+
+	if want_port {
+		asm.mov_rm32(a, asm.RAX, asm.RSP, 0)
+		asm.shr_ri(a, asm.RAX, 16)
+		asm.mov_rr(a, asm.RCX, asm.RAX)
+		asm.and_ri(a, asm.RCX, 0xFF)
+		asm.shl_ri(a, asm.RCX, 8)
+		asm.shr_ri(a, asm.RAX, 8)
+		asm.and_ri(a, asm.RAX, 0xFF)
+		asm.or_rr(a, asm.RAX, asm.RCX)
+	} else {
+		asm.mov_rm32(a, asm.RAX, asm.RSP, 4)
+	}
+	asm.jmp_rel32(a, l_done, 0)
+
+	asm.asm_bind(a, l_fail)
+	if want_port {
+		asm.mov_ri(a, asm.RAX, -1)
+	} else {
+		asm.mov_ri(a, asm.RAX, 0)
+	}
+	asm.asm_bind(a, l_done)
+	asm.add_ri(a, asm.RSP, 32)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// connectTimeout(fd, ip_be, port, timeout_ms) -> 0 成功 / -1 超时或失败
+//   in: rcx = fd, rdx = ip_be, rsi = port (host order), rdi = timeout_ms
+fn void rt_emit_connect_timeout(Asm a, PeImage p, RtImports r){
+	var l_ok = asm.asm_label(a)
+	var l_fail = asm.asm_label(a)
+	var l_restore = asm.asm_label(a)
+
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+	asm.sub_ri(a, asm.RSP, 48)
+
+	asm.mov_rr(a, asm.RBX, asm.RCX)               // rbx = fd
+	asm.mov_mr32(a, asm.RSP, 28, asm.RDI)         // [rsp+28] = timeout_ms
+
+	// sockaddr_in 放在 [rsp+0..15]
+	asm.mov_rr(a, asm.RAX, asm.RSI)
+	asm.and_ri(a, asm.RAX, 0xFF)
+	asm.shl_ri(a, asm.RAX, 8)
+	asm.shr_ri(a, asm.RSI, 8)
+	asm.and_ri(a, asm.RSI, 0xFF)
+	asm.or_rr(a, asm.RAX, asm.RSI)
+	asm.shl_ri(a, asm.RAX, 16)
+	asm.add_ri(a, asm.RAX, 2)                     // AF_INET | (port_be << 16)
+	asm.mov_mr32(a, asm.RSP, 0, asm.RAX)
+	asm.mov_mr32(a, asm.RSP, 4, asm.RDX)          // sin_addr = ip_be
+	asm.mov_mi(a, asm.RSP, 8, 0)
+	asm.mov_mi(a, asm.RSP, 12, 0)
+
+	// 1) ioctlsocket(fd, FIONBIO=0x8004667E, &1)
+	asm.mov_mi(a, asm.RSP, 16, 1)
+	asm.lea(a, asm.RDI, asm.RSP, 16)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_arg_i(a, 0x8004667E)
+	asm.win_arg_r(a, asm.RDI)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_ioctlsocket), 3)
+
+	// 2) 非阻塞 connect(fd, &sa, 16)
+	asm.mov_rr(a, asm.RDI, asm.RSP)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_arg_r(a, asm.RDI)
+	asm.win_arg_i(a, 16)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_connect), 3)
+	asm.sext_rax(a)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_E, l_ok, 0)
+
+	// 3) pollFd(fd, OUT=2, timeout_ms)
+	asm.mov_rr(a, asm.RCX, asm.RBX)
+	asm.mov_ri(a, asm.RDI, 2)
+	asm.mov_rm32(a, asm.RDX, asm.RSP, 28)
+	rt_emit_poll_fd(a, p, r)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_LE, l_fail, 0)
+	asm.test_ri8(a, asm.RAX, 4)                   // ERR | HUP | NVAL
+	asm.jcc(a, asm.CC_NE, l_fail, 0)
+	asm.test_ri8(a, asm.RAX, 2)                   // OUT
+	asm.jcc(a, asm.CC_E, l_fail, 0)
+
+	// 4) getsockopt(fd, SOL_SOCKET=0xFFFF, SO_ERROR=0x1007, &err, &len)
+	asm.mov_mi(a, asm.RSP, 20, 0)
+	asm.mov_mi(a, asm.RSP, 24, 4)
+	asm.lea(a, asm.RSI, asm.RSP, 20)
+	asm.lea(a, asm.RDI, asm.RSP, 24)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_arg_i(a, 0xFFFF)
+	asm.win_arg_i(a, 0x1007)
+	asm.win_arg_r(a, asm.RSI)
+	asm.win_arg_r(a, asm.RDI)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_getsockopt), 5)
+	asm.sext_rax(a)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_NE, l_fail, 0)
+	asm.mov_rm32(a, asm.RAX, asm.RSP, 20)
+	asm.test_rr(a, asm.RAX, asm.RAX)
+	asm.jcc(a, asm.CC_NE, l_fail, 0)
+
+	asm.asm_bind(a, l_ok)
+	asm.mov_ri(a, asm.RSI, 0)
+	asm.jmp_rel32(a, l_restore, 0)
+
+	asm.asm_bind(a, l_fail)
+	asm.mov_ri(a, asm.RSI, -1)
+
+	// 恢复阻塞模式
+	asm.asm_bind(a, l_restore)
+	asm.mov_mi(a, asm.RSP, 16, 0)
+	asm.lea(a, asm.RDI, asm.RSP, 16)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_arg_i(a, 0x8004667E)
+	asm.win_arg_r(a, asm.RDI)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_ioctlsocket), 3)
+
+	asm.mov_rr(a, asm.RAX, asm.RSI)
+	asm.add_ri(a, asm.RSP, 48)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
+}
+
+// sendRecvBuf(fd, n) -> 已发送总字节数（失败返回 -1），零堆分配直接发送本线程 TCB recvbuf
+//   in: rcx = fd, rdx = n
+fn void rt_emit_send_recvbuf(Asm a, PeImage p, RtImports r){
+	var l_zero = asm.asm_label(a)
+	var l_clamp = asm.asm_label(a)
+	var l_loop = asm.asm_label(a)
+	var l_err = asm.asm_label(a)
+	var l_done = asm.asm_label(a)
+	var l_exit = asm.asm_label(a)
+
+	asm.push_r(a, asm.RBX)
+	asm.push_r(a, asm.RSI)
+	asm.push_r(a, asm.RDI)
+	asm.mov_rr(a, asm.RBX, asm.RCX)               // rbx = fd
+	asm.mov_rr(a, asm.RSI, asm.RDX)               // rsi = rem
+
+	asm.cmp_ri(a, asm.RSI, 0)
+	asm.jcc(a, asm.CC_LE, l_zero, 0)
+	asm.cmp_ri(a, asm.RSI, RT_RECVBUF_SIZE)
+	asm.jcc(a, asm.CC_LE, l_clamp, 0)
+	asm.mov_ri(a, asm.RSI, RT_RECVBUF_SIZE)
+	asm.asm_bind(a, l_clamp)
+
+	asm.push_r(a, asm.RSI)                        // 保存总长度作返回值
+	rt_emit_recvbuf(a, p, r)
+	asm.mov_rr(a, asm.RDI, asm.RAX)               // rdi = cur_ptr
+
+	asm.asm_bind(a, l_loop)
+	asm.cmp_ri(a, asm.RSI, 0)
+	asm.jcc(a, asm.CC_LE, l_done, 0)
+	asm.win_arg_r(a, asm.RBX)
+	asm.win_arg_r(a, asm.RDI)
+	asm.win_arg_r(a, asm.RSI)
+	asm.win_arg_i(a, 0)
+	asm.win_call(a, pe.pe_iat_addr(p, r.ws2_send), 4)
+	asm.sext_rax(a)
+	asm.cmp_ri(a, asm.RAX, 0)
+	asm.jcc(a, asm.CC_LE, l_err, 0)
+	asm.add_rr(a, asm.RDI, asm.RAX)
+	asm.sub_rr(a, asm.RSI, asm.RAX)
+	asm.jmp_rel32(a, l_loop, 0)
+
+	asm.asm_bind(a, l_zero)
+	asm.mov_ri(a, asm.RAX, 0)
+	asm.jmp_rel32(a, l_exit, 0)
+
+	asm.asm_bind(a, l_err)
+	asm.pop_r(a, asm.RSI)
+	asm.mov_ri(a, asm.RAX, -1)
+	asm.jmp_rel32(a, l_exit, 0)
+
+	asm.asm_bind(a, l_done)
+	asm.pop_r(a, asm.RAX)
+
+	asm.asm_bind(a, l_exit)
+	asm.pop_r(a, asm.RDI)
+	asm.pop_r(a, asm.RSI)
+	asm.pop_r(a, asm.RBX)
 }
 
 // ==================================================================

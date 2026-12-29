@@ -1688,8 +1688,15 @@ fn string builtin_os_ret(string name){
 	if name == "poll" { return "int" }
 	if name == "pollFd" { return "int" }
 	if name == "listen" { return "int" }
+	if name == "listenIP" { return "int" }
 	if name == "localPort" { return "int" }
 	if name == "accept" { return "int" }
+	if name == "shutdown" { return "int" }
+	if name == "setNoDelay" { return "int" }
+	if name == "peerIP" { return "int" }
+	if name == "peerPort" { return "int" }
+	if name == "connectTimeout" { return "int" }
+	if name == "sendRecvBuf" { return "int" }
 	if name == "verifyCertChain" { return "int" }
 	if name == "rand" { return "int" }
 	if name == "time" { return "int" }

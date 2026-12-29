@@ -37,10 +37,10 @@ src/plat/linux/lrt.pg   Linux syscall 运行时、TCP/UDP/poll（栈/TCB/分配�
 src/plat/linux/lrt_conc.pg  Linux clone/futex/mmap 线程与协程运行时片段
 src/plat/linux/emit_linux.pg  Linux / none 原生代码生成
 src/plat/none/          裸机目标：boot-none.pgs + bootsrc.pg
-src/net/                 bytes、SHA-256/384/512、HMAC/HKDF、AES-GCM、X25519、P-256/ECDSA、RSA、X.509（系统根证书链校验）、DNS、TLS 1.2/1.3（三端通用，线程安全）
+src/net/                 bytes、SHA-256/384/512、HMAC/HKDF、AES-GCM、X25519、P-256/ECDSA、RSA、X.509（系统根证书链校验）、DNS、TLS 1.2/1.3、统一 HTTP/HTTPS 客户端（http / url）、代理级 TCP 服务端与零分配转发（tcp）
 src/conc/                并发标准库：co（有栈协程）、sync（线程/同步原语）、chan（通道）、sched（集成 poll netpoller 的协作式调度器）
-examples/                示例程序与模块
-tests/                    语言、浮点、动态库、后端、网络、密码学、X.509 与并发/网络调度自检（含 float_t / dll_lib / dll_t / x509_t / co / thread / sched / netpoll）
+examples/                示例程序与模块（含 net_https / net_http / net_proxy / net_dns 与 NET.md）
+tests/                    语言、浮点、动态库、HTTP、TCP 代理、后端、网络、密码学、X.509 与并发/网络调度自检（含 float_t / dll_lib / dll_t / http_t / tcp_proxy_t / x509_t / co / thread / sched / netpoll）
 tools/win/               Windows 构建脚本与开发工具
 tools/linux/             Linux/POSIX 构建脚本
 build.ps1                根目录薄入口，转发到 tools/win/build.ps1
@@ -328,3 +328,5 @@ Windows `WaitOnAddress(..., 4, ...)` 与 Linux `futex` 均只比较低 32 位，
 | [0020](AGENT/0020-concurrency.md) | 本轮 | 有栈协程、1:1 系统线程、同步原语、Channel、Go 风格调度器与三端线程安全整改 |
 | [0021](AGENT/0021-float-netpoll-x509.md) | 本轮 | 真 IEEE-754 SSE2 浮点、调度器 poll netpoller、Windows crypt32 / Linux 系统 CA 证书链与 RSA/ECDSA/TLS 签名校验 |
 | [0022](AGENT/0022-dll-so-dlopen.md) | 本轮 | Windows x64/x86 DLL 与 Linux ELF64 `.so` 动态库构建、`LoadLibrary`/`dlopen` 运行时加载与跨 ABI `os.call` FFI |
+| [0023](AGENT/0023-http-url-client.md) | 本轮 | 统一 HTTP/HTTPS 客户端（`url.get`/`post`/`put`/`patch`/`delete`/`head`）、自动 TLS 1.3/1.2 协商与跳过证书验证 |
+| [0024](AGENT/0024-tcp-proxy-and-examples.md) | 本轮 | 代理级 TCP 原语（`listenIP`/`shutdown`/`setNoDelay`/`peerIP`/`connectTimeout`/`sendRecvBuf`/Linux `MSG_NOSIGNAL`）、`net.tcp` 模块、多协议代理示例与 HTTPS 演示整理 |
